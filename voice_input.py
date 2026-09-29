@@ -90,14 +90,24 @@ def ensure_config_dir():
     _log("INIT", f"config dir ensured: {CONFIG_DIR}")
 
 
-def _cleanup_old_recordings(max_age_hours=2):
-    """Delete recording WAV files older than max_age_hours."""
-    cutoff = time.time() - max_age_hours * 3600
+def _cleanup_old_recordings(max_total_bytes=10 * 1024 ** 3):
+    """Keep all recordings (training data) until their total size exceeds
+    max_total_bytes, then delete the oldest ones until back under the cap."""
+    files = []
     for f in CONFIG_DIR.glob("recording_*.wav"):
         try:
-            if f.stat().st_mtime < cutoff:
-                f.unlink(missing_ok=True)
-                _log("CLEANUP", f"deleted stale recording: {f.name}")
+            st = f.stat()
+            files.append((st.st_mtime, st.st_size, f))
+        except OSError:
+            pass
+    total = sum(size for _, size, _ in files)
+    for _, size, f in sorted(files):
+        if total <= max_total_bytes:
+            break
+        try:
+            f.unlink(missing_ok=True)
+            total -= size
+            _log("CLEANUP", f"deleted oldest recording (total over cap): {f.name}")
         except OSError:
             pass
 
