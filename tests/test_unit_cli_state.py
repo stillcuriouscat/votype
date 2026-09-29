@@ -362,16 +362,26 @@ class TestStopRecording:
         monkeypatch.setattr("voice_input.ensure_config_dir", lambda: None)
         monkeypatch.setattr("voice_input.notify", MagicMock())
 
-        # Track all update_state calls
+        # Track all update_state / update_state_if_status calls. The final
+        # idle transition uses update_state_if_status (voice_input-2z7: it
+        # must not clobber a newer session), so both need tracking.
+        from state_db import update_state_if_status
+
         original_update = update_state
+        original_update_if_status = update_state_if_status
         update_calls = []
 
         def tracking_update(db_path=None, **kwargs):
             update_calls.append(kwargs)
             return original_update(db_path, **kwargs)
 
+        def tracking_update_if_status(db_path=None, expected_statuses=None, **kwargs):
+            update_calls.append(kwargs)
+            return original_update_if_status(db_path, expected_statuses, **kwargs)
+
         monkeypatch.setattr("voice_input.update_state", tracking_update)
         monkeypatch.setattr("state_db.update_state", original_update)
+        monkeypatch.setattr("voice_input.update_state_if_status", tracking_update_if_status)
 
         # Mock os.kill to succeed (process killed)
         monkeypatch.setattr("os.kill", MagicMock())

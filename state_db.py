@@ -11,6 +11,7 @@ DB path: ~/.config/voice-input/state.db
 
 import logging
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -187,3 +188,70 @@ def update_state(db_path: Optional[Path] = None, **kwargs: object) -> None:
 
     except (sqlite3.Error, OSError) as e:
         logger.error("update_state FAILED (data may be stale): %s — kwargs=%s", e, kwargs)
+
+
+def update_state_if_status(
+    db_path: Optional[Path],
+    expected_statuses: Iterable[str],
+    **kwargs: object,
+) -> bool:
+    """Compare-and-set: apply kwargs only if the current status is expected.
+
+    Guards against lost updates when a late writer from a finished session would
+    otherwise overwrite state owned by a newer one (e.g. the post-processing tail
+    writing status='idle' over a recording that has just started). The read and
+    the write share one BEGIN IMMEDIATE transaction, so no other writer can slip
+    in between them.
+
+    Returns True if the update was applied, False if it was skipped or failed.
+    """
+    if db_path is None:
+        db_path = DEFAULT_DB_PATH
+
+    invalid = set(kwargs.keys()) - _VALID_COLUMNS
+    if invalid:
+        valid_sorted = ", ".join(sorted(_VALID_COLUMNS))
+        raise ValueError(
+            f"Invalid column: {', '.join(sorted(invalid))}. "
+            f"Valid columns: {valid_sorted}"
+        )
+
+    if not kwargs:
+        return False
+
+    expected = frozenset(expected_statuses)
+
+    if "updated_at" not in kwargs:
+        kwargs["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    try:
+        set_clauses = ", ".join(f"{col} = ?" for col in kwargs)
+        values = list(kwargs.values())
+
+        conn = sqlite3.connect(str(db_path), timeout=5)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status FROM daemon_state WHERE id=1"
+            ).fetchone()
+            if row is None or row[0] not in expected:
+                conn.rollback()
+                logger.info(
+                    "[STATE-DB] conditional update skipped: status=%s not in %s",
+                    row[0] if row else None, sorted(expected),
+                )
+                return False
+            conn.execute(
+                f"UPDATE daemon_state SET {set_clauses} WHERE id=1",
+                values,
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    except (sqlite3.Error, OSError) as e:
+        logger.error(
+            "update_state_if_status FAILED (data may be stale): %s — kwargs=%s", e, kwargs
+        )
+        return False

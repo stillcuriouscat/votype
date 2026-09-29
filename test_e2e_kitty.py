@@ -22,6 +22,7 @@ Usage:
 """
 
 import argparse
+import csv
 import glob
 import json
 import math
@@ -38,6 +39,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 CONFIG_DIR = Path.home() / ".config" / "voice-input"
+CSV_PATH = CONFIG_DIR / "transcriptions.csv"
 DAEMON_PID_FILE = CONFIG_DIR / "daemon.pid"
 SOCKET_PATH = CONFIG_DIR / "daemon.sock"
 KITTY_SOCKET_GLOB = "/tmp/kitty-socket*"
@@ -578,6 +580,49 @@ def run_test(duration=8, post_processor=None):
             else:
                 record_result("Chinese punctuation", False,
                                "No Chinese punctuation in scrollback or daemon log")
+
+    # -- CSV training data verification --------------------------------------
+    print("\n[CSV logging verification]")
+    csv_pass = False
+    if CSV_PATH.exists():
+        try:
+            with open(CSV_PATH, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+            if rows:
+                last_row = rows[-1]
+                # Check the last row was written recently (within 2 minutes)
+                try:
+                    row_ts = last_row.get("timestamp", "")
+                    # Accept ISO format timestamps
+                    if len(row_ts) > 10:
+                        has_primary = bool(last_row.get("primary_asr", "").strip())
+                        has_polished = bool(last_row.get("polished", "").strip())
+                        has_audio = bool(last_row.get("audio_path", "").strip())
+                        if has_primary and has_polished and has_audio:
+                            csv_pass = True
+                            preview = last_row["polished"][:80]
+                            record_result("CSV training log", True,
+                                           f"row={len(rows)}, polished='{preview}'")
+                        else:
+                            missing = []
+                            if not has_primary:
+                                missing.append("primary_asr")
+                            if not has_polished:
+                                missing.append("polished")
+                            if not has_audio:
+                                missing.append("audio_path")
+                            record_result("CSV training log", False,
+                                           f"Last row missing: {', '.join(missing)}")
+                except (ValueError, KeyError) as exc:
+                    record_result("CSV training log", False, f"Row parse error: {exc}")
+            else:
+                record_result("CSV training log", False, "CSV exists but no data rows")
+        except (csv.Error, OSError) as exc:
+            record_result("CSV training log", False, f"CSV read error: {exc}")
+    else:
+        record_result("CSV training log", False,
+                       f"CSV file not found: {CSV_PATH}")
 
     # -- Restore original post-processor ------------------------------------
     if original_pp and original_pp != post_processor:

@@ -34,7 +34,7 @@ from pathlib import Path
 from model_configs import MODEL_PRESETS, DEFAULT_MODEL, DEVICE, HOTWORDS, ModelLoader, ModelInference
 from post_processor_presets import POST_PROCESSOR_PRESETS, DEFAULT_POST_PROCESSOR
 from post_processor_configs import PostProcessorLoader, PostProcessorInference
-from state_db import init_db, get_state, update_state
+from state_db import init_db, get_state, update_state, update_state_if_status
 
 # AppIndicator (system tray icon)
 try:
@@ -192,6 +192,53 @@ def notify(title, message, urgency="normal"):
         )
     except FileNotFoundError:
         pass
+
+
+# Statuses where the pipeline owns the state machine and a toggle must be refused.
+# 'polishing' belongs here too: it is a distinct status the daemon sets during the
+# LLM call, and leaving it out let a hotkey press start a recording mid-pipeline
+# that was then clobbered and orphaned (voice_input-2z7).
+BUSY_STATUSES = ("processing", "polishing")
+
+# argv markers used to confirm a stale PID really is one of our recorders before
+# signalling it — PIDs get recycled, and we must never SIGTERM a bystander.
+_RECORDER_MARKERS = ("pw-record", "arecord")
+
+
+def _is_recorder_process(pid):
+    """Check whether pid's command line looks like a recorder we spawned."""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+    return any(marker in cmdline for marker in _RECORDER_MARKERS)
+
+
+def _reap_stale_recorder():
+    """Terminate a live recorder still referenced by the DB before starting a new one.
+
+    Last line of defence against orphaned recorders holding the microphone open:
+    whatever race left a recorder unreferenced, the next recording reaps it.
+    """
+    state = get_state(STATE_DB_PATH)
+    stale_pid = state["recording_pid"]
+    if stale_pid is None:
+        return
+
+    try:
+        os.kill(stale_pid, 0)
+    except (ProcessLookupError, PermissionError, ValueError, TypeError):
+        return  # already gone, or not a signalable PID — nothing to reap
+
+    if not _is_recorder_process(stale_pid):
+        _log("PROC", f"stale recording_pid {stale_pid} is not a recorder, not reaping")
+        return
+
+    try:
+        os.kill(stale_pid, signal.SIGTERM)
+        _log("PROC", f"reaped orphan recorder PID {stale_pid} before starting new recording")
+    except (ProcessLookupError, PermissionError, ValueError, TypeError) as e:
+        _log("ERROR", f"reap orphan recorder PID {stale_pid} failed: {e}")
 
 
 def is_recording():
@@ -352,6 +399,10 @@ def start_recording():
         notify("⚠️ Voice Input", "Abnormal state: already recording\nPress the hotkey again to stop recording", "critical")
         return
 
+    # Reap any recorder the DB still points at — overwriting recording_pid below
+    # would otherwise leave it running with the microphone open (voice_input-2z7)
+    _reap_stale_recorder()
+
     # Generate timestamped filename for this recording
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     audio_file = CONFIG_DIR / f"recording_{ts}.wav"
@@ -464,9 +515,13 @@ def stop_recording():
         # No daemon is an abnormal situation (normally toggle starts the daemon first)
         notify("❌ Voice Input", "Service error\nRun voice-input daemon to start\nor check /tmp/voice-input-daemon.log", "critical")
 
-    # Set idle AFTER text has been pasted (icon stays orange during entire pipeline)
-    update_state(STATE_DB_PATH, status="idle")
-    _log("STATE", "status set to idle")
+    # Set idle AFTER text has been pasted (icon stays orange during entire pipeline).
+    # Conditional: if a newer session already owns the state, releasing to idle here
+    # would clobber it and orphan its recorder (voice_input-2z7).
+    if update_state_if_status(STATE_DB_PATH, BUSY_STATUSES, status="idle"):
+        _log("STATE", "status set to idle")
+    else:
+        _log("STATE", "idle write skipped: a newer session owns the state")
     _log_to_notify_file("processing complete")
 
     # Always clean up old recordings (>2h), regardless of transcription result
@@ -625,9 +680,9 @@ def toggle_recording():
     """Toggle recording state."""
     _log_to_notify_file("toggle_recording() called")
 
-    # Check if processing is in progress (ASR/Gemini/pasting) via DB
+    # Check if the pipeline is busy (ASR / LLM polishing / pasting) via DB
     state = get_state(STATE_DB_PATH)
-    if state["status"] == "processing":
+    if state["status"] in BUSY_STATUSES:
         updated_at = state["updated_at"]
         age = None
         if updated_at:
@@ -638,7 +693,7 @@ def toggle_recording():
             except (ValueError, TypeError):
                 pass
         if age is not None and age < 120:
-            _log_to_notify_file(f"processing in progress ({age:.1f}s), ignoring toggle")
+            _log_to_notify_file(f"pipeline busy: {state['status']} ({age:.1f}s), ignoring toggle")
             notify("⏳ Voice Input", "Processing in progress, please wait...")
             return
         else:
