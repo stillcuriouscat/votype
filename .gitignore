@@ -35,3 +35,6 @@ scripts/ralph/*.log
 .dolt/
 *.db
 .worktrees/
+
+# Local planning tickets (not published)
+.scratch/
