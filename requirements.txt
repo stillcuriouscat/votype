@@ -1,8 +1,0 @@
-funasr
-modelscope
-torch
-torchaudio
-sounddevice
-numpy
-transformers
-tiktoken
