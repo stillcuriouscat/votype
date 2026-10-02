@@ -8,7 +8,7 @@ import wave
 from dataclasses import replace
 from pathlib import Path
 
-from votype import config, daemon, pipeline, settings
+from votype import __version__, config, daemon, pipeline, settings
 from votype.desktop import NotifySendNotifier, XdotoolTyper
 from votype.http_client import ServiceError
 from votype.recorder import SubprocessRecorder
@@ -158,8 +158,11 @@ def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> in
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="votype", description="Global voice typing for Linux.")
+    parser.add_argument("--version", action="version", version=f"votype {__version__}")
     parser.add_argument("--root", type=Path, default=None,
-                        help=f"config root (default: ${config.CONFIG_ROOT_ENV} or {config.DEVELOPMENT_CONFIG_ROOT})")
+                        help=f"config root (default: ${config.CONFIG_ROOT_ENV}, else {config.PRODUCTION_CONFIG_ROOT} "
+                             f"when installed and {config.DEVELOPMENT_CONFIG_ROOT} otherwise; "
+                             f"a run that is not installed refuses the Production root)")
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_transcribe(subparsers)
     _add_settings(subparsers)
@@ -169,8 +172,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    config_root = config.ConfigRoot(config.resolve_config_root(args.root))
     try:
+        config_root = config.select_config_root(args.root)
         return args.handler(args, config_root)
     except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error, daemon.DaemonNotRunning) as exc:
         print(f"votype: {exc}", file=sys.stderr)

@@ -37,3 +37,6 @@ scripts/ralph/
 
 # Local planning tickets (not published)
 .scratch/
+
+# Built packages (scripts/build-deb.sh)
+dist/

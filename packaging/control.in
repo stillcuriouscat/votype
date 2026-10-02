@@ -1,0 +1,16 @@
+Package: votype
+Version: @VERSION@
+Architecture: all
+Maintainer: stillcuriouscat <stillcuriouscat@gmail.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: python3 (>= 3.12), python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, pipewire-bin, xdotool, xclip, libnotify-bin
+Section: utils
+Priority: optional
+Homepage: https://github.com/stillcuriouscat/votype
+Description: global voice typing for Linux (X11)
+ Press a hotkey, speak, press it again, and the polished text is typed into
+ the focused window. Votype is a thin orchestrator: it records with
+ pw-record, sends the Recording to two external ASR services, polishes the
+ text through an OpenAI-compatible endpoint and types it with xdotool.
+ .
+ The ASR services and the Polishing endpoint are not part of this package.

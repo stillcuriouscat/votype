@@ -65,7 +65,34 @@ Bind a desktop hotkey to the `toggle` command (for example in GNOME: Settings, K
 
 Everything Votype writes lives under one config root: `settings.db`, `errors.log`, and the Training data (`recording_YYYYMMDD_HHMMSS.wav` files, kept until they exceed 10 GiB in total, and one row per Recording in `transcriptions.csv`).
 
-The root is `--root DIR`, else `$VOTYPE_ROOT`, else `~/.config/votype-dev`. The installed Production package uses `~/.config/voice-input`; a source checkout never defaults to it. Daemons on different roots use different sockets and can run side by side.
+The root is `--root DIR`, else `$VOTYPE_ROOT`, else the channel's default:
+
+| Channel | What runs | Default root |
+|---|---|---|
+| `production` | the installed package (code under `/usr/share/votype`) | `~/.config/voice-input` |
+| `development` | the source checkout, or an extracted Candidate | `~/.config/votype-dev` |
+
+A development run refuses to start when its root is the Production root (or inside it), even when given explicitly. Daemons on different roots use different sockets and can run side by side. The first line of `votype status` shows `root=... channel=... socket=...`.
+
+## Packaging
+
+Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, and a systemd user unit `votype.service` that is not enabled automatically. Installing, upgrading or removing it never touches `~/.config/voice-input`.
+
+```bash
+scripts/build-deb.sh                          # -> dist/votype_<version>_all.deb (needs a clean checkout)
+scripts/run-candidate.sh dist/votype_<version>_all.deb status   # run it without installing
+```
+
+The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`.
+
+Deploy (installing a Candidate as Production) is done by hand:
+
+```bash
+sudo apt install ./dist/votype_<version>_all.deb
+systemctl --user enable --now votype
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/ command '/usr/bin/votype toggle'
+sudo apt install --allow-downgrades ./votype_<older version>_all.deb   # roll back, then: systemctl --user restart votype
+```
 
 ## Development
 
@@ -74,7 +101,8 @@ votype/              the package (CLI, daemon, tray, pipeline, service clients)
 votype/resources/    Polish system prompt, Term list, tray icons
 tests/thin/          test suite (fake HTTP services, fake recorder)
 docker-sandbox/      isolated test runner
-scripts/             git hook installer
+packaging/           .deb control template, launcher, systemd user unit
+scripts/             .deb build, Candidate runner, git hook installer
 ```
 
 Run the tests in the Docker sandbox (non-root, read-only source mount, no network, no host home):
