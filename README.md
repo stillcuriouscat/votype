@@ -5,7 +5,7 @@ Global voice typing for Linux. Press a hotkey, speak, press it again, and the po
 Votype is a thin orchestrator. It holds no speech model of its own:
 
 1. It records with `pw-record`.
-2. It sends the Recording to two ASR services at once: a primary (Chinese-strong) and a secondary (English-strong).
+2. It sends the Recording to two ASR services at once (or, with Polish off, to one chosen ASR service and types its text directly): a primary (Chinese-strong) and a secondary (English-strong).
 3. It sends both texts to an OpenAI-compatible Polishing endpoint in one request, together with a hand-maintained Term list.
 4. It types the result into the focused window (clipboard paste via `xdotool`, `Ctrl+Shift+V` in terminals).
 
@@ -21,7 +21,7 @@ On Ubuntu 24.04:
 
 ```bash
 sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 \
-    pipewire-bin xdotool xclip libnotify-bin
+    pipewire-bin xdotool xclip libnotify-bin libopencc1.1 libopencc-data
 ```
 
 The code uses only the Python standard library plus `gi`. There is no `pip install` step.
@@ -42,6 +42,8 @@ Votype expects three HTTP services. Running them is their own job (for example a
 
 The URLs and the Polishing model are user settings (see below).
 
+**Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or the dialog, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
+
 ## Usage
 
 Run from the source checkout with `python -m votype`:
@@ -57,9 +59,12 @@ python -m votype settings set polishing-model <model>   # checked against the en
 python -m votype settings set primary-asr http://127.0.0.1:8040/v1
 python -m votype settings models   # list the models the Polishing endpoint offers
 python -m votype settings dialog   # the tray's "Settings..." dialog
+python -m votype settings set polish off              # Polish off: one ASR service, no Polishing endpoint
+python -m votype settings set single-asr secondary-asr
+python -m votype settings asr      # list the ASR services by the model they report (* = Single ASR)
 ```
 
-Bind a desktop hotkey to the `toggle` command (for example in GNOME: Settings, Keyboard, Custom Shortcuts). Setting keys are `primary-asr`, `secondary-asr`, `polishing-endpoint` and `polishing-model`; changes apply to the next Recording without restarting the daemon.
+Bind a desktop hotkey to the `toggle` command (for example in GNOME: Settings, Keyboard, Custom Shortcuts). Setting keys are `primary-asr`, `secondary-asr`, `polishing-endpoint`, `polishing-model`, `polish` (`on`/`off`) and `single-asr`; changes apply to the next Recording without restarting the daemon.
 
 ### Config root
 

@@ -17,6 +17,8 @@ DEFAULT_LINES = [
     "secondary-asr = http://127.0.0.1:8050/v1 (default)",
     "polishing-endpoint = http://127.0.0.1:8317/v1 (default)",
     "polishing-model = gpt-5.6-terra (default)",
+    "polish = on (default)",
+    "single-asr = primary-asr (default)",
 ]
 
 

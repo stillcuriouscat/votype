@@ -20,7 +20,8 @@ API_KEY = "test-secret-key"
 SHORT_TIMEOUT_S = 0.3
 SLOW_DELAY_S = 1.0
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
-              "failed_step"]
+              "failed_step", "polish", "asr_service", "asr_model"]
+POLISH_ON_TAIL = ["on", "", ""]  # polish, asr_service, asr_model of a Polish-on row
 
 # Each failure kind: (fake service respond, delay) or None for "nobody listens".
 FAILURES = {
@@ -111,7 +112,7 @@ def test_polish_failure_outputs_primary_text(kind, fake_service, broken_service,
     assert_reported_once(notifications, config_root, "Polishing endpoint", EXPECTED_REASON[kind])
     rows = read_rows(config_root / "transcriptions.csv")
     assert rows[0] == CSV_HEADER
-    assert rows[1][2:] == ["主文本", "secondary text", "主文本", "gpt-x", "polish"]
+    assert rows[1][2:] == ["主文本", "secondary text", "主文本", "gpt-x", "polish", *POLISH_ON_TAIL]
     assert len(primary.requests) == 1 and len(secondary.requests) == 1
     if polishing is not None:
         assert len(polishing.requests) == 1
@@ -130,7 +131,7 @@ def test_length_guard_outputs_primary_text(fake_service, recording, config_root,
     assert exit_code == 0
     assert capsys.readouterr().out.strip() == "短句"
     assert_reported_once(notifications, config_root, "Polishing endpoint", "length guard")
-    assert read_rows(config_root / "transcriptions.csv")[1][-3:] == ["短句", "test-model", "polish"]
+    assert read_rows(config_root / "transcriptions.csv")[1][4:7] == ["短句", "test-model", "polish"]
     assert len(polishing.requests) == 1
 
 
@@ -154,7 +155,7 @@ def test_primary_failure_outputs_nothing(kind, fake_service, broken_service, rec
     if primary is not None:
         assert len(primary.requests) == 1
     rows = read_rows(config_root / "transcriptions.csv")
-    assert rows[1][2:] == ["", "secondary text", "", "test-model", "primary_asr"]
+    assert rows[1][2:] == ["", "secondary text", "", "test-model", "primary_asr", *POLISH_ON_TAIL]
     assert recording.exists()
 
 
@@ -194,7 +195,7 @@ def test_secondary_failure_polishes_primary_alone(kind, fake_service, broken_ser
     if secondary is not None:
         assert len(secondary.requests) == 1
     rows = read_rows(config_root / "transcriptions.csv")
-    assert rows[1][2:] == ["我用派森写代码", "", "我用 Python 写代码。", "gpt-x", "secondary_asr"]
+    assert rows[1][2:] == ["我用派森写代码", "", "我用 Python 写代码。", "gpt-x", "secondary_asr", *POLISH_ON_TAIL]
 
 
 def test_secondary_and_polish_fail_outputs_primary(fake_service, recording, config_root,
@@ -215,7 +216,7 @@ def test_secondary_and_polish_fail_outputs_primary(fake_service, recording, conf
     log = log_text(config_root)
     assert all(body in log for body in bodies)
     assert len(secondary.requests) == 1 and len(polishing.requests) == 1
-    assert read_rows(config_root / "transcriptions.csv")[1][-2:] == ["test-model", "secondary_asr+polish"]
+    assert read_rows(config_root / "transcriptions.csv")[1][5:7] == ["test-model", "secondary_asr+polish"]
 
 
 @pytest.mark.parametrize("silence", ["", "  \n"])
@@ -232,7 +233,7 @@ def test_silent_recording_types_nothing_and_reports_nothing(silence, fake_servic
     assert capsys.readouterr().out.strip() == ""
     assert notifications == []
     assert polishing.requests == []
-    assert read_rows(config_root / "transcriptions.csv")[1][-3:] == ["", "test-model", ""]
+    assert read_rows(config_root / "transcriptions.csv")[1][4:7] == ["", "test-model", ""]
 
 
 # --- success, secrets, log, CSV compatibility --------------------------------------------------
@@ -247,7 +248,7 @@ def test_success_sends_no_notification(fake_service, recording, config_root, api
 
     assert notifications == []
     assert not (config_root / "errors.log").exists()
-    assert read_rows(config_root / "transcriptions.csv")[1][-1] == ""
+    assert read_rows(config_root / "transcriptions.csv")[1][6] == ""
 
 
 def test_api_key_echoed_by_endpoint_is_redacted(fake_service, recording, config_root, api_key_file,
@@ -292,7 +293,7 @@ def test_log_is_appended_across_utterances(fake_service, recording, config_root,
 
 def test_legacy_csv_without_failed_step_gets_column_appended(fake_service, recording, config_root,
                                                              api_key_file):
-    legacy_header = CSV_HEADER[:-1]
+    legacy_header = CSV_HEADER[:6]
     legacy_row = ["2026-01-01 00:00:00", "/old.wav", "旧", "old", "旧。", "gemini-merge"]
     config_root.mkdir()
     with open(config_root / "transcriptions.csv", "w", newline="", encoding="utf-8") as f:
@@ -306,7 +307,7 @@ def test_legacy_csv_without_failed_step_gets_column_appended(fake_service, recor
     rows = read_rows(config_root / "transcriptions.csv")
     assert rows[0] == CSV_HEADER
     assert rows[1] == legacy_row
-    assert rows[2][-1] == "polish"
+    assert rows[2][6] == "polish"
     with open(config_root / "transcriptions.csv", newline="", encoding="utf-8") as f:
         records = list(csv.DictReader(f))
     assert records[0]["polished"] == "旧。" and records[1]["failed_step"] == "polish"

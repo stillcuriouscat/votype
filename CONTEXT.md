@@ -26,6 +26,14 @@ _Avoid_: model (on its own), speech model, weights
 Turning a Transcript into the final text with a single request to the Polishing endpoint.
 _Avoid_: post-processing, PP, merge, fix
 
+**Polish off**:
+The mode in which each Recording goes only to the Single ASR and its text, converted to Simplified Chinese, is typed without Polish. The Polishing model stays stored for when Polish is turned back on.
+_Avoid_: raw mode, no-polish mode, bypass
+
+**Single ASR**:
+The one ASR service, chosen by the user from those configured, that serves Polish off. When it fails, nothing is typed.
+_Avoid_: fallback ASR, default ASR
+
 **Polishing model**:
 The model name, chosen from those the Polishing endpoint offers, that performs Polish. Switchable from both the CLI and the settings dialog.
 _Avoid_: post-processor, preset, LLM

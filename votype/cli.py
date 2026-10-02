@@ -40,7 +40,8 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
             settings.validate_url(overrides[name])
     user_settings = replace(settings.load(config_root),
                             **{name: value for name, value in overrides.items() if value is not None})
-    pipeline_settings = pipeline.settings_from(user_settings, config.read_api_key(args.api_key_file))
+    api_key = config.read_api_key(args.api_key_file) if user_settings.polish_enabled else ""
+    pipeline_settings = pipeline.settings_from(user_settings, api_key)
     result = pipeline.run(args.recording, pipeline_settings, config_root)
     for failure in result.failures:
         print(f"votype: {failure.message}", file=sys.stderr)
@@ -51,10 +52,13 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
 
 
 def _add_settings(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("settings", help="show or change the ASR service URLs and the Polishing model")
+    parser = subparsers.add_parser("settings", help="show or change the service URLs, the Polishing model, "
+                                                    "Polish on/off and the single ASR")
     actions = parser.add_subparsers(dest="settings_command", required=True)
     actions.add_parser("show", help="print the current settings").set_defaults(handler=_run_settings_show)
-    set_parser = actions.add_parser("set", help="change one setting (polishing-model is checked against the endpoint)")
+    set_parser = actions.add_parser(
+        "set", help="change one setting (polishing-model is checked against the endpoint; "
+                    "polish takes on|off; single-asr takes primary-asr|secondary-asr)")
     set_parser.add_argument("key", choices=settings.KEYS)
     set_parser.add_argument("value")
     _add_api_key_file(set_parser)
@@ -62,6 +66,8 @@ def _add_settings(subparsers: argparse._SubParsersAction) -> None:
     models_parser = actions.add_parser("models", help="list the models the Polishing endpoint offers")
     _add_api_key_file(models_parser)
     models_parser.set_defaults(handler=_run_settings_models)
+    actions.add_parser("asr", help="list the ASR services for Polish off (* = the single ASR)").set_defaults(
+        handler=_run_settings_asr)
     dialog_parser = actions.add_parser("dialog", help="open the settings dialog (the tray's Settings... item)")
     _add_api_key_file(dialog_parser)
     dialog_parser.set_defaults(handler=_run_settings_dialog)
@@ -81,8 +87,10 @@ def _run_settings_set(args: argparse.Namespace, config_root: config.ConfigRoot) 
         endpoint = settings.load(config_root).polishing_endpoint
         available = settings.list_polishing_models(endpoint, config.read_api_key(args.api_key_file))
         updated = settings.set_polishing_model(config_root, args.value, available)
-    else:
+    elif args.key in settings.URL_KEYS:
         updated = settings.set_url(config_root, args.key, args.value)
+    else:
+        updated = settings.set_choice(config_root, args.key, args.value)
     print(f"{args.key} = {updated.get(args.key)}")
     return 0
 
@@ -91,6 +99,19 @@ def _run_settings_models(args: argparse.Namespace, config_root: config.ConfigRoo
     current = settings.load(config_root)
     for model in settings.list_polishing_models(current.polishing_endpoint, config.read_api_key(args.api_key_file)):
         print(f"{'*' if model == current.polishing_model else ' '} {model}")
+    return 0
+
+
+def _run_settings_asr(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    current = settings.load(config_root)
+    width = max(len(key) for key in settings.ASR_KEYS)
+    for choice in settings.list_asr_choices(current):
+        line = f"{'*' if choice.key == current.single_asr else ' '} {choice.key:<{width}}  {choice.label}"
+        if choice.label != choice.url:
+            line += f"  ({choice.url})"
+        if choice.error:
+            line += f"  [unreachable: {choice.error}]"
+        print(line)
     return 0
 
 

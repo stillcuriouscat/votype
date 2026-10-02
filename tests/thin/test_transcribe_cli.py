@@ -14,7 +14,8 @@ from votype import cli
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
-              "failed_step"]
+              "failed_step", "polish", "asr_service", "asr_model"]
+POLISH_ON_TAIL = ["on", "", ""]  # polish, asr_service, asr_model of a Polish-on row
 
 
 @pytest.fixture
@@ -107,9 +108,10 @@ def test_appends_csv_row_with_transcript_and_final_text(services, recording, con
     rows = read_rows(config_root / "transcriptions.csv")
     assert rows[0] == CSV_HEADER
     assert len(rows) == 2
-    _timestamp, audio_path, primary_asr, secondary_asr, polished, model, failed_step = rows[1]
+    _timestamp, audio_path, primary_asr, secondary_asr, polished, model, failed_step, *tail = rows[1]
     assert Path(audio_path) == recording.resolve()
     assert (primary_asr, secondary_asr, polished, model, failed_step) == ("主", "second", "终。", "gpt-x", "")
+    assert tail == POLISH_ON_TAIL
 
 
 def test_csv_is_appended_not_rebuilt(services, recording, config_root, api_key_file):
