@@ -1,0 +1,5 @@
+[Unit]
+Description=Gate X server (Xvfb :0)
+
+[Service]
+ExecStart=/usr/bin/Xvfb :0 -screen 0 1280x800x24 -nolisten tcp -noreset

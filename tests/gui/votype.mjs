@@ -1,4 +1,5 @@
-// Run votype from the source checkout against a throwaway config root (never the user's).
+// Run votype against a throwaway config root (never the user's): from the source checkout, or the
+// installed launcher named by VOTYPE_GUI_VOTYPE (the pre-deploy gate tests the installed Candidate).
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -9,6 +10,12 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const WINDOW_TIMEOUT_MS = 15_000;
 const FETCH_SETTLE_MS = 3_000; // the dialog fetches its model lists on a worker thread
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const LAUNCHER = process.env.VOTYPE_GUI_VOTYPE;
+
+/** [command, args] that run votype with these arguments. */
+function votypeCommand(args) {
+  return LAUNCHER ? [LAUNCHER, args] : ['python3', ['-m', 'votype', ...args]];
+}
 
 export function makeRoot() {
   const work = process.env.VOTYPE_GUI_WORK;
@@ -17,7 +24,8 @@ export function makeRoot() {
 }
 
 export function cli(root, ...args) {
-  return execFileSync('python3', ['-m', 'votype', '--root', root, ...args], { cwd: REPO, encoding: 'utf8' });
+  const [command, argv] = votypeCommand(['--root', root, ...args]);
+  return execFileSync(command, argv, { cwd: REPO, encoding: 'utf8' });
 }
 
 /** `votype settings show` as an object: { polish: 'on', 'single-asr': 'primary-asr', ... } */
@@ -39,8 +47,8 @@ export async function unusedPortUrl() {
 
 /** Start `votype settings dialog` and wait until its window is mapped and the lists are fetched. */
 export async function openDialog(root) {
-  const child = spawn('python3', ['-m', 'votype', '--root', root, 'settings', 'dialog'],
-    { cwd: REPO, stdio: ['ignore', 'inherit', 'inherit'] });
+  const [command, argv] = votypeCommand(['--root', root, 'settings', 'dialog']);
+  const child = spawn(command, argv, { cwd: REPO, stdio: ['ignore', 'inherit', 'inherit'] });
   const exited = new Promise((done) => child.once('exit', done));
   const deadline = Date.now() + WINDOW_TIMEOUT_MS;
   while (!windowShown()) {

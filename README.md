@@ -91,14 +91,36 @@ scripts/verify-deb-lifecycle.sh               # install/upgrade/downgrade/remove
 
 The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`.
 
-Deploy (installing a Candidate as Production) is done by hand:
+### Pre-deploy gate and Deploy
+
+Deploy (installing a Candidate as Production) goes only through `scripts/deploy`, and only for a .deb that passed the gate:
 
 ```bash
-sudo apt install ./dist/votype_<version>_all.deb
-systemctl --user enable --now votype
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/ command '/usr/bin/votype toggle'
-sudo apt install --allow-downgrades ./votype_<older version>_all.deb   # roll back, then: systemctl --user restart votype
+scripts/deploy --gate-only dist/votype_<version>_all.deb   # run the gate; writes a pass stamp keyed by the .deb's sha256
+scripts/deploy dist/votype_<version>_all.deb               # Deploy: needs the stamp, a terminal and typing "deploy"
 ```
+
+The gate refuses a checkout with uncommitted changes in `votype/ packaging/ scripts/ tests/` or a .deb built from other packaged sources. It then runs the sandbox tests, the desktop test below and `scripts/verify-deb-lifecycle.sh`. If all of them pass, it writes `~/.local/share/votype-releases/gate/<sha256>.ok`. Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gate/logs/`.
+
+**Desktop test** (`tests/gate/`). The whole test runs in a container: Ubuntu 24.04 with systemd as PID 1, Xvfb + `gnome-shell --x11` + the ubuntu-appindicators extension + `gsd-media-keys`, Kitty, and Midscene. It installs the Candidate with a real `apt install` and drives it through its packaged `votype.service` user unit (started by a real user manager). It checks:
+
+- start, status (`channel=production`), restart and stop of the unit;
+- the tray icon and its Settings... item;
+- Super+R pressed on the virtual display, which records one real Recording (the fixture is played through the speakers and heard by the microphone) and types its text into Kitty, where it must match the fixture's reference text (character error rate at most 0.5; `VOTYPE_GATE_FIXTURE`, `VOTYPE_GATE_REPLAY`);
+- a GNOME notification when the primary ASR URL points to an unused port;
+- the settings dialog flow (`tests/gui/settings-dialog.test.mjs`).
+
+Each run makes 1 Polish call and at most 40 Midscene vision calls, and stops at the first 429 or `usage_limit_reached`.
+
+The container shares only what `scripts/deploy` lists in one comment:
+
+- the host's PulseAudio-protocol and PipeWire sockets. The fixture plays as its own `paplay` stream, named `votype-gate-smoke`. The default speaker is set to 100% and unmuted only while the fixture plays, then its exact volume and mute are restored (also on failure); this is the only host volume change. No audio server runs in the container, so the microphone is open only during a Recording.
+- `127.0.0.1:8040/8050/8317`, through a socat sidecar. The gate container itself has `--network none`, because `--network host` would also share the host's abstract Unix sockets (X11, D-Bus).
+- read-only: the .deb, `tests/`, the fixture and the API key file.
+
+Everything else is the container's own: `/tmp`, `/run`, home, D-Bus, dconf, at-spi, the display and systemd. The container is limited to 2 CPUs, 4 GB of memory and 512 tasks. systemd needs a writable cgroup, so the container gets a private cgroup namespace and `SYS_ADMIN` (with AppArmor unconfined) to remount it read-write.
+
+Deploy backs up `~/.config/voice-input`, stops the legacy daemon (after checking its `/proc/<pid>/cmdline`), runs `sudo apt install` on the stamped .deb, runs `systemctl --user enable --now votype`, sets the custom0 hotkey to `/usr/bin/votype toggle`, checks `votype status`, and prints the rollback commands.
 
 ## Development
 
@@ -106,9 +128,11 @@ sudo apt install --allow-downgrades ./votype_<older version>_all.deb   # roll ba
 votype/              the package (CLI, daemon, tray, pipeline, service clients)
 votype/resources/    Polish system prompt, Term list, tray icons
 tests/thin/          test suite (fake HTTP services, fake recorder)
+tests/gui/           Midscene GUI checks (settings dialog, tray, notification)
+tests/gate/          pre-deploy gate container (Dockerfile, session units, in-container desktop test)
 docker-sandbox/      isolated test runner
 packaging/           .deb control template, launcher, systemd user unit
-scripts/             .deb build, Candidate runner, git hook installer
+scripts/             .deb build, Candidate runner, pre-deploy gate + Deploy, git hook installer
 ```
 
 Run the tests in the Docker sandbox (non-root, read-only source mount, no network, no host home):
