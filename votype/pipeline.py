@@ -9,6 +9,7 @@ No step is retried and no other service is tried. Each failure is reported once
   - Polish fails: the final text is the primary text.
 """
 
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,8 +108,11 @@ def _polish_or_primary(settings: PipelineSettings, transcript: Transcript,
 
 
 def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
-        reporter: Reporter | None = None) -> PipelineResult:
-    """Run the whole pipeline once, report each failure, and append the Training data row."""
+        reporter: Reporter | None = None, on_polishing: Callable[[], None] | None = None) -> PipelineResult:
+    """Run the whole pipeline once, report each failure, and append the Training data row.
+
+    `on_polishing` is called right before the Polish request (the daemon shows it in the tray).
+    """
     reporter = reporter or _default_reporter(settings, config_root)
     recording = recording.resolve()
     wav_bytes = trim_leading_clipping(recording)
@@ -126,6 +130,8 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     if primary_text is not None:
         transcript = Transcript(primary=primary_text, secondary=secondary_text)
     if primary_text is not None and primary_text.strip():  # silence: nothing to polish or type
+        if on_polishing is not None:
+            on_polishing()
         final_text, polish_failure = _polish_or_primary(settings, transcript, reporter)
         if polish_failure is not None:
             failures.append(polish_failure)
