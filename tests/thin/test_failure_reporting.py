@@ -17,8 +17,8 @@ from tests.thin.conftest import asr_reply, polish_reply
 from votype import asr, cli, polish, reporting
 
 API_KEY = "test-secret-key"
-SHORT_TIMEOUT_S = 0.3
-SLOW_DELAY_S = 1.0
+SHORT_TIMEOUT_S = 1.0  # generous: a busy host must not turn a quick fake reply into a timeout
+SLOW_DELAY_S = 3.0
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
               "failed_step", "polish", "asr_service", "asr_model"]
 POLISH_ON_TAIL = ["on", "", ""]  # polish, asr_service, asr_model of a Polish-on row
