@@ -1,0 +1,5 @@
+Claude, Claude Code, Codex, Anthropic, Haiku, Sonnet, Opus, Gemini, Qwen, OpenAI, GPT
+Ralph, Skill, Agent, subagent, harness, Evaluator, Judge, Critic, adversarial review, E2E, end to end, unit test, integration test, clean room, prompt, token, context
+Python, JSON, JSONL, CSV, Markdown, Mermaid, React, SQL, PostgreSQL, RAG, LLM, ASR, API, API Key, CLI, SDK, SSH, sudo, symlink, tmux, Kitty, Linux, Git, GitHub, repo, Docker
+Oracle, Oracle Cloud, Vertex AI, OpenRouter, ModelScope, Hugging Face, NVIDIA, CUDA, VRAM, Chrome, Obsidian, VS Code, Discord, Twitter, Slack, Gmail
+SenseVoice, Faster Whisper, Votype, OpenCLI, OpenClaw, Beads, Playwright, Polymarket, newsletter, Rundown, Alpha Signal, KP

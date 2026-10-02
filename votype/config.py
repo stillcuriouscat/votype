@@ -1,0 +1,41 @@
+"""Config root and default settings.
+
+Every file Votype writes lives under one config root. Development defaults to
+its own root so that nothing run from the source checkout touches Production.
+"""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+CONFIG_ROOT_ENV = "VOTYPE_ROOT"
+DEVELOPMENT_CONFIG_ROOT = Path("~/.config/votype-dev")
+
+DEFAULT_PRIMARY_ASR_URL = "http://127.0.0.1:8040/v1"
+DEFAULT_PRIMARY_ASR_MODEL = "sensevoice-small"
+DEFAULT_SECONDARY_ASR_URL = "http://127.0.0.1:8050/v1"
+DEFAULT_SECONDARY_ASR_MODEL = "small"
+DEFAULT_POLISHING_ENDPOINT = "http://127.0.0.1:8317/v1"
+DEFAULT_POLISHING_MODEL = "gpt-5.6-terra"
+DEFAULT_API_KEY_FILE = Path("~/.config/cli-proxy-api/client_api_key")
+
+
+def resolve_config_root(explicit: Path | None) -> Path:
+    """Explicit root (--root), else $VOTYPE_ROOT, else the Development default."""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    from_env = os.environ.get(CONFIG_ROOT_ENV)
+    if from_env:
+        return Path(from_env).expanduser()
+    return DEVELOPMENT_CONFIG_ROOT.expanduser()
+
+
+@dataclass(frozen=True)
+class ConfigRoot:
+    """All paths under one config root."""
+
+    path: Path
+
+    @property
+    def training_csv(self) -> Path:
+        return self.path / "transcriptions.csv"
