@@ -13,8 +13,8 @@ things are the host audio sockets and the loopback ports of the three services. 
     speaker is at 100% only meanwhile, then restored exactly), Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
   - the settings dialog flow (tests/gui/settings-dialog.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
-  - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (the installed votype
-    finds it first on its PATH): a dead microphone (digital zero) and a recorder that dies mid-Recording
+  - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
+    first on the service's PATH): a dead microphone (digital zero) and a recorder that dies mid-Recording
     -> nothing typed, errors.log, and a Votype notification sent to the session's notification daemon.
 Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/deploy.
 """
@@ -45,6 +45,7 @@ UNIT_FILE = "/usr/lib/systemd/user/votype.service"
 HOTKEY_COMMAND = "'/usr/bin/votype toggle'"
 STUB_BIN = Path("/tmp/stub-bin")
 FAKE_RECORDER = Path("/gate/tests/thin/fake_recorder.py")
+STUB_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/gate-stub-recorder.conf"
 CUSTOM0 = ("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"
            "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/")
 SESSION_NAMES = ("org.gnome.Shell", "org.kde.StatusNotifierWatcher", "org.gnome.SettingsDaemon.MediaKeys")
@@ -111,32 +112,38 @@ def stub_recorders() -> list[str]:
     return run("pgrep", "-af", FAKE_RECORDER.name, check=False).stdout.splitlines()
 
 
-def manager_path() -> str:
-    env = run("systemctl", "--user", "show-environment").stdout
-    found = re.search(r"^PATH=(.*)$", env, re.M)
-    return found.group(1) if found else ""
-
-
 @contextmanager
 def stub_recorder(mode: str):
-    """Restart votype with a pw-record stand-in (fake_recorder.py in MODE) first on its PATH; undo after."""
+    """Restart votype with a pw-record stand-in (fake_recorder.py in MODE) first on its PATH; undo after.
+
+    A drop-in sets the service's own PATH (the user manager's environment does not reach it).
+    """
     STUB_BIN.mkdir(exist_ok=True)
     stub = STUB_BIN / "pw-record"
     stub.write_text(f'#!/bin/sh\nfor arg; do out="$arg"; done\n'
                     f'exec python3 {FAKE_RECORDER} --mode {mode} "$out"\n')
     stub.chmod(0o755)
-    original = manager_path()
-    run("systemctl", "--user", "set-environment", f"PATH={STUB_BIN}:{original or '/usr/bin:/bin'}")
+    STUB_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    STUB_DROPIN.write_text(f"[Service]\nEnvironment=PATH={STUB_BIN}:/usr/local/bin:/usr/bin:/bin\n")
+    run("systemctl", "--user", "daemon-reload")
     run("systemctl", "--user", "restart", "votype")
     try:
-        yield daemon_is("idle", 20)
+        yield daemon_is("idle", 20) and service_path().startswith(f"{STUB_BIN}:")
     finally:
-        if original:
-            run("systemctl", "--user", "set-environment", f"PATH={original}")
-        else:
-            run("systemctl", "--user", "unset-environment", "PATH")
+        STUB_DROPIN.unlink()
+        run("systemctl", "--user", "daemon-reload")
         run("systemctl", "--user", "restart", "votype")
         daemon_is("idle", 20)
+
+
+def service_path() -> str:
+    """PATH of the running votype daemon, read from its process environment."""
+    pid = unit_prop("MainPID")
+    try:
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return ""
+    return next((v[5:].decode() for v in environ if v.startswith(b"PATH=")), "")
 
 
 @contextmanager
@@ -387,7 +394,7 @@ class Gate:
 
     def stub_recording(self, mode: str, marker: str) -> tuple[dict, str]:
         with stub_recorder(mode) as idle, notifications_sent() as sent:
-            self.check(f"stub_recorder_{mode}_daemon_idle", idle, manager_path(), required=True)
+            self.check(f"stub_recorder_{mode}_on_daemon_path", idle, service_path(), required=True)
             r = self.hotkey_recording(marker, play=False)
             wait(lambda: '"Votype"' in sent(), 5)
             notified = sent()
