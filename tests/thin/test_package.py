@@ -79,7 +79,8 @@ def test_files_and_modes(deb):
                  "/usr/share/votype/votype/resources/polish-system.txt",
                  "/usr/share/votype/votype/resources/terms.txt",
                  "/usr/share/votype/votype/resources/icons/mic-idle.svg",
-                 "/usr/lib/systemd/user/votype.service", "/usr/share/doc/votype/copyright"):
+                 "/usr/lib/systemd/user/votype.service", "/usr/share/doc/votype/copyright",
+                 "/usr/share/doc/votype/changelog.gz"):
         assert entries[path] == "-rw-r--r-- root/root", path
     assert all(mode.split()[1] == "root/root" for mode in entries.values())
 

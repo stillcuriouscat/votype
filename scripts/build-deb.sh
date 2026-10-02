@@ -43,6 +43,12 @@ installed_size_kib() {
         | awk '{ total += ($1 == "f") ? int(($2 + 1023) / 1024) : 1 } END { print total }'
 }
 
+# Native-package changelog required by Debian policy: one entry for this build.
+write_changelog() {
+    printf 'votype (%s) unstable; urgency=medium\n\n  * Build of votype %s.\n\n -- %s  %s\n' \
+        "$1" "$1" "stillcuriouscat <stillcuriouscat@gmail.com>" "$(LC_ALL=C date -R)"
+}
+
 stage_package() {
     local pkg="$1" version="$2" init
     install -d "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/votype" \
@@ -55,6 +61,7 @@ stage_package() {
     install -m 0755 "$REPO_ROOT/packaging/votype" "$pkg/usr/bin/votype"
     install -m 0644 "$REPO_ROOT/packaging/votype.service" "$pkg/usr/lib/systemd/user/votype.service"
     install -m 0644 "$REPO_ROOT/packaging/copyright" "$pkg/usr/share/doc/votype/copyright"
+    write_changelog "$version" | gzip -9n > "$pkg/usr/share/doc/votype/changelog.gz"
     find "$pkg" -type d -exec chmod 0755 {} +
     find "$pkg/usr" -type f -exec chmod 0644 {} +
     chmod 0755 "$pkg/usr/bin/votype"
