@@ -1,0 +1,12 @@
+#!/bin/sh
+# Votype launcher. Runs the votype package that sits next to this script
+# (../share/votype) with the system Python, so the same files work installed
+# (/usr/bin -> /usr/share/votype) and extracted anywhere (a Candidate).
+#   -s  ignore the user's ~/.local site-packages
+#   -P  do not put the current directory on sys.path, so a source checkout
+#       there can never shadow the packaged code
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/../share/votype"
+export PYTHONPATH
+exec /usr/bin/python3 -s -P -m votype "$@"

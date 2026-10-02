@@ -63,9 +63,9 @@ def test_development_root_is_labelled_dev(tmp_path):
     assert root.display_name == "Votype (dev)"
 
 
-def test_production_root_is_labelled_plain(monkeypatch, tmp_path):
+def test_installed_package_is_labelled_plain(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
-    root = ConfigRoot(PRODUCTION_CONFIG_ROOT.expanduser())
+    root = ConfigRoot(PRODUCTION_CONFIG_ROOT.expanduser(), installed=True)
 
     assert root.channel == "production"
     assert root.display_name == "Votype"

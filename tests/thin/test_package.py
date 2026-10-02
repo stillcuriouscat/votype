@@ -1,0 +1,153 @@
+"""The .deb package: built by scripts/build-deb.sh, inspected and run without installing it."""
+
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-deb.sh"
+VERSION = "2.0.0~test1"
+REQUIRED_DEPENDS = (
+    "python3", "python3-gi", "gir1.2-gtk-3.0", "gir1.2-ayatanaappindicator3-0.1",
+    "pipewire-bin", "xdotool", "xclip", "libnotify-bin",
+)
+
+
+@pytest.fixture(scope="module")
+def deb(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("dist")
+    result = subprocess.run(["bash", str(BUILD_SCRIPT), "--version", VERSION, "--out", str(out)],
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    path = out / f"votype_{VERSION}_all.deb"
+    assert path.is_file()
+    assert result.stdout.strip().endswith(str(path))
+    return path
+
+
+@pytest.fixture(scope="module")
+def extracted(deb, tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("candidate") / "root"
+    subprocess.run(["dpkg-deb", "-x", str(deb), str(root)], check=True, timeout=60)
+    return root
+
+
+def control_field(deb: Path, name: str) -> str:
+    return subprocess.run(["dpkg-deb", "-f", str(deb), name], check=True, capture_output=True,
+                          text=True, timeout=30).stdout.strip()
+
+
+def listing(deb: Path) -> dict[str, str]:
+    """{path: "mode owner/group"} from `dpkg-deb -c`."""
+    lines = subprocess.run(["dpkg-deb", "-c", str(deb)], check=True, capture_output=True,
+                           text=True, timeout=30).stdout.splitlines()
+    entries = {}
+    for line in lines:
+        mode, owner, _size, _date, _time, path = line.split(maxsplit=5)
+        entries[path.removeprefix(".")] = f"{mode} {owner}"
+    return entries
+
+
+def run_extracted(extracted: Path, home: Path, *args: str) -> subprocess.CompletedProcess:
+    """Run the extracted package the way the launcher does: system-style isolated sys.path."""
+    env = {k: v for k, v in os.environ.items() if k not in ("VOTYPE_ROOT", "PYTHONPATH")}
+    env.update(HOME=str(home), PYTHONPATH=str(extracted / "usr" / "share" / "votype"))
+    return subprocess.run([sys.executable, "-s", "-P", "-m", "votype", *args], cwd=home, env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_control_fields(deb):
+    depends = [d.strip().split(" ")[0] for d in control_field(deb, "Depends").split(",")]
+
+    assert control_field(deb, "Package") == "votype"
+    assert control_field(deb, "Version") == VERSION
+    assert control_field(deb, "Architecture") == "all"
+    assert set(REQUIRED_DEPENDS) <= set(depends)
+    assert "python3-requests" not in depends
+    assert int(control_field(deb, "Installed-Size")) > 0
+
+
+def test_files_and_modes(deb):
+    entries = listing(deb)
+
+    assert entries["/usr/bin/votype"] == "-rwxr-xr-x root/root"
+    for path in ("/usr/share/votype/votype/cli.py", "/usr/share/votype/votype/__main__.py",
+                 "/usr/share/votype/votype/resources/polish-system.txt",
+                 "/usr/share/votype/votype/resources/terms.txt",
+                 "/usr/share/votype/votype/resources/icons/mic-idle.svg",
+                 "/usr/lib/systemd/user/votype.service", "/usr/share/doc/votype/copyright",
+                 "/usr/share/doc/votype/changelog.gz"):
+        assert entries[path] == "-rw-r--r-- root/root", path
+    assert all(mode.split()[1] == "root/root" for mode in entries.values())
+
+
+def test_only_runtime_files_are_shipped(deb):
+    paths = listing(deb)
+
+    assert not [p for p in paths if "__pycache__" in p or p.endswith(".pyc")]
+    assert not [p for p in paths if "/tests/" in p or "test_" in p]
+    parent_dirs = {"/", "/usr/", "/usr/share/", "/usr/share/doc/", "/usr/lib/", "/usr/lib/systemd/"}
+    owned = ("/usr/bin/", "/usr/share/votype/", "/usr/share/doc/votype/", "/usr/lib/systemd/user/")
+    assert [p for p in paths if p not in parent_dirs and not p.startswith(owned)] == []
+
+
+def test_no_maintainer_scripts(deb):
+    members = subprocess.run(["dpkg-deb", "--ctrl-tarfile", str(deb)], check=True,
+                             capture_output=True, timeout=30).stdout
+    names = subprocess.run(["tar", "-t"], input=members, check=True, capture_output=True,
+                           timeout=30).stdout.decode().split()
+
+    assert {n.removeprefix("./") for n in names} - {"", "control", "md5sums"} == set()
+
+
+def test_systemd_unit_runs_the_installed_command(extracted):
+    unit = (extracted / "usr" / "lib" / "systemd" / "user" / "votype.service").read_text()
+
+    assert "ExecStart=/usr/bin/votype daemon" in unit
+    assert "WantedBy=graphical-session.target" in unit
+
+
+def test_launcher_finds_the_package_next_to_itself(extracted):
+    launcher = extracted / "usr" / "bin" / "votype"
+
+    assert launcher.stat().st_mode & stat.S_IXUSR
+    text = launcher.read_text()
+    assert "/usr/bin/python3 -s -P -m votype" in text
+    assert "share/votype" in text
+
+
+def test_extracted_package_reports_the_stamped_version(extracted, tmp_path):
+    result = run_extracted(extracted, tmp_path, "--version")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"votype {VERSION}"
+
+
+def test_extracted_package_is_a_development_channel_on_its_explicit_root(extracted, tmp_path):
+    root = tmp_path / "candidate-config"
+
+    result = run_extracted(extracted, tmp_path, "--root", str(root), "status")
+
+    assert result.stdout.splitlines()[0].startswith(f"root={root} channel=development ")
+
+
+def test_extracted_package_refuses_production_root(extracted, tmp_path):
+    production = tmp_path / ".config" / "voice-input"
+
+    result = run_extracted(extracted, tmp_path, "--root", str(production), "status")
+
+    assert result.returncode == 1
+    assert "Production" in result.stderr
+    assert not production.exists()
+
+
+def test_rejects_an_invalid_version(tmp_path):
+    result = subprocess.run(["bash", str(BUILD_SCRIPT), "--version", "2.0 bad", "--out", str(tmp_path)],
+                            capture_output=True, text=True, timeout=60)
+
+    assert result.returncode != 0
+    assert not list(tmp_path.iterdir())
