@@ -98,7 +98,7 @@ def start_daemon(fake_service, tmp_path):
     roots = []
 
     def start(root=None, *, primary_reply=None, polished="打好的字。", polish_delay_s=0.0,
-              recorder_fails=False, max_recording_bytes=None, expect_ready=True):
+              recorder_mode="tone", max_recording_bytes=None, expect_ready=True):
         root = root or tmp_path / f"root-{len(processes)}"
         out_dir = tmp_path / f"out-{len(processes)}"
         out_dir.mkdir()
@@ -108,8 +108,7 @@ def start_daemon(fake_service, tmp_path):
         argv = [sys.executable, "-m", "tests.thin.daemon_harness", "--root", str(root),
                 "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
                 "--polishing-endpoint", polishing.base_url, "--out-dir", str(out_dir)]
-        if recorder_fails:
-            argv.append("--recorder-fails")
+        argv += ["--recorder-mode", recorder_mode]
         if max_recording_bytes is not None:
             argv += ["--max-recording-bytes", str(max_recording_bytes)]
         process = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -304,7 +303,7 @@ def test_back_to_back_rounds(start_daemon):
 # --- failures -------------------------------------------------------------------
 
 def test_recorder_start_failure_notifies_and_stays_idle(start_daemon):
-    under_test = start_daemon(recorder_fails=True)
+    under_test = start_daemon(recorder_mode="fail")
 
     reply = under_test.send("toggle")
 
@@ -343,6 +342,39 @@ def test_silence_types_nothing_and_reports_nothing(start_daemon):
 
     assert under_test.typed == []
     assert under_test.notified == []
+
+
+def test_dead_microphone_is_reported_once_and_types_nothing(start_daemon):
+    """The recorder delivers digital zero (wireless mic switched off): say so, call no service."""
+    under_test = start_daemon(recorder_mode="zeros")
+
+    toggle_round(under_test)
+
+    assert under_test.typed == []
+    assert len(under_test.notified) == 1, under_test.notified
+    assert "Microphone delivered no signal" in under_test.notified[0]["message"]
+    assert under_test.notified[0]["urgent"]
+    assert "Microphone delivered no signal" in (under_test.root / "errors.log").read_text(encoding="utf-8")
+    assert len(list(under_test.root.glob("recording_*.wav"))) == 1  # Recording kept
+
+
+def test_recorder_dying_mid_recording_reports_its_error(start_daemon):
+    """The recorder exits on its own while recording: report its exit code and stderr, type nothing."""
+    under_test = start_daemon(recorder_mode="dies")
+    assert under_test.send("toggle")["ok"]
+    wait_for(lambda: live_recorders(under_test.root) == [])
+
+    reply = under_test.send("toggle")
+
+    assert reply["ok"] is False
+    assert under_test.status() == "idle"
+    assert under_test.typed == []
+    assert len(under_test.notified) == 1, under_test.notified
+    message = under_test.notified[0]["message"]
+    assert "stopped while recording" in message and "code 3" in message and "device disappeared" in message
+    assert under_test.notified[0]["urgent"]
+    assert message in (under_test.root / "errors.log").read_text(encoding="utf-8")
+    toggle_round(start_daemon())  # an unrelated daemon still works: nothing global was left behind
 
 
 # --- retention ------------------------------------------------------------------

@@ -4,6 +4,10 @@ The recorder must never outlive the daemon. Each child gets PR_SET_PDEATHSIG, so
 the kernel sends it SIGTERM when the daemon dies, even by SIGKILL. PDEATHSIG fires
 when the *thread* that forked the child exits, so all children are forked from
 one long-lived owner thread instead of short-lived socket handler threads.
+
+The recorder's stderr goes to an anonymous temporary file, not a pipe: nobody reads it while
+recording, and a full pipe would stall the recorder. It is read when the recorder fails to start
+or stops on its own while recording, so the failure can be reported with the recorder's own words.
 """
 
 import ctypes
@@ -11,10 +15,11 @@ import os
 import queue
 import signal
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import IO, Callable
 
 PW_RECORD_ARGV = ["pw-record", "--format=s16", "--rate=16000", "--channels=1"]
 START_CHECK_S = 0.3  # a recorder that cannot open the microphone exits within this time
@@ -24,7 +29,15 @@ PR_SET_PDEATHSIG = 1
 
 
 class RecorderError(Exception):
-    """The recorder could not start."""
+    """The recorder could not start, or it stopped on its own while recording."""
+
+
+def _stderr_tail(stderr: IO[bytes]) -> str:
+    """The last STDERR_LIMIT bytes the recorder wrote (its final error), or a placeholder."""
+    size = stderr.seek(0, os.SEEK_END)
+    stderr.seek(max(0, size - STDERR_LIMIT))
+    text = stderr.read().decode("utf-8", "replace").strip()
+    return text or "no error output"
 
 
 def _die_with_parent(parent_pid: int, libc: ctypes.CDLL) -> Callable[[], None]:
@@ -63,22 +76,29 @@ class _SpawnThread:
 class ActiveRecording:
     process: subprocess.Popen
     stop_timeout_s: float
+    name: str
+    stderr: IO[bytes]
 
     @property
     def pid(self) -> int:
         return self.process.pid
 
     def stop(self) -> None:
-        """SIGTERM (pw-record then finalizes the WAV header), SIGKILL if it does not exit."""
-        if self.process.poll() is None:
+        """SIGTERM (pw-record then finalizes the WAV header), SIGKILL if it does not exit.
+
+        Raises RecorderError if the recorder had already exited on its own: the Recording ended early.
+        """
+        with self.stderr:
+            returncode = self.process.poll()
+            if returncode is not None:
+                raise RecorderError(f"{self.name} stopped while recording (exit code {returncode}): "
+                                    f"{_stderr_tail(self.stderr)}")
             self.process.terminate()
             try:
                 self.process.wait(timeout=self.stop_timeout_s)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
-        if self.process.stderr:
-            self.process.stderr.close()
 
 
 class SubprocessRecorder:
@@ -92,23 +112,25 @@ class SubprocessRecorder:
 
     def start(self, output: Path) -> ActiveRecording:
         argv = self._argv + [str(output)]
+        stderr = tempfile.TemporaryFile()
 
         def spawn() -> subprocess.Popen:
             return subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
                 preexec_fn=_die_with_parent(os.getpid(), self._libc),
             )
 
         try:
             process = self._spawner.run(spawn)
         except FileNotFoundError as exc:
+            stderr.close()
             raise RecorderError(f"recorder not found: {argv[0]}") from exc
         except OSError as exc:
+            stderr.close()
             raise RecorderError(f"recorder could not start: {exc}") from exc
         try:
             returncode = process.wait(timeout=START_CHECK_S)
         except subprocess.TimeoutExpired:
-            return ActiveRecording(process, self._stop_timeout_s)
-        stderr = process.stderr.read()[:STDERR_LIMIT].decode("utf-8", "replace").strip()
-        process.stderr.close()
-        raise RecorderError(f"{argv[0]} exited with code {returncode}: {stderr or 'no error output'}")
+            return ActiveRecording(process, self._stop_timeout_s, argv[0], stderr)
+        with stderr:
+            raise RecorderError(f"{argv[0]} exited with code {returncode}: {_stderr_tail(stderr)}")

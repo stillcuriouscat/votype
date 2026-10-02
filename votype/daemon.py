@@ -63,7 +63,7 @@ class DaemonNotRunning(Exception):
 class ActiveRecording(Protocol):
     pid: int
 
-    def stop(self) -> None: ...
+    def stop(self) -> None: ...  # raises RecorderError if the recorder had already exited on its own
 
 
 class Recorder(Protocol):
@@ -240,7 +240,10 @@ class Daemon:
         """Stop a running recorder so it never outlives the daemon."""
         with self._lock:
             if self._active is not None:
-                self._active.stop()
+                try:
+                    self._active.stop()
+                except RecorderError as exc:
+                    log.error("recorder at shutdown: %s", exc)
                 self._active = None
 
     def _set_status_locked(self, status: Status) -> None:
@@ -268,9 +271,15 @@ class Daemon:
         return {"ok": True, "status": Status.RECORDING.value, "message": f"recording to {path}"}
 
     def _stop_locked(self) -> dict:
-        self._active.stop()
-        self._active = None
+        active, self._active = self._active, None
         path, self._recording_path = self._recording_path, None
+        try:
+            active.stop()
+        except RecorderError as exc:  # the Recording ended early: report the recorder's error, type nothing
+            message = failure_reporter(self.root, self._components.notifier).report(
+                f"Recording failed: {exc}. Nothing was typed.")
+            self._set_status_locked(Status.IDLE)
+            return {"ok": False, "status": Status.IDLE.value, "message": message}
         self._set_status_locked(Status.PROCESSING)
         threading.Thread(target=self._process, args=(path,), name="pipeline", daemon=True).start()
         return {"ok": True, "status": Status.PROCESSING.value, "message": "recording stopped, processing"}

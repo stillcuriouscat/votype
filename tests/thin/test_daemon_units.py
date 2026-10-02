@@ -3,6 +3,7 @@
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -137,7 +138,35 @@ def test_recorder_writes_file_and_stops(in_repo, tmp_path):
 
 def test_recorder_start_failure_raises_with_reason(in_repo, tmp_path):
     with pytest.raises(RecorderError, match="no microphone"):
-        SubprocessRecorder(FAKE_RECORDER + ["--fail"]).start(tmp_path / "out.wav")
+        SubprocessRecorder(FAKE_RECORDER + ["--mode", "fail"]).start(tmp_path / "out.wav")
+
+
+def test_recorder_that_exited_while_recording_raises_on_stop(in_repo, tmp_path):
+    active = SubprocessRecorder(FAKE_RECORDER + ["--mode", "dies"]).start(tmp_path / "out.wav")
+    active.process.wait(timeout=10)
+
+    with pytest.raises(RecorderError, match="stopped while recording.*code 3.*device disappeared"):
+        active.stop()
+
+
+def test_recorder_stopped_normally_does_not_raise(in_repo, tmp_path):
+    active = SubprocessRecorder(FAKE_RECORDER).start(tmp_path / "out.wav")
+
+    active.stop()  # SIGTERM from us is not a failure, whatever the exit code
+
+
+def test_recorder_stderr_cannot_block_the_recorder(in_repo, tmp_path):
+    """Nobody reads stderr while recording: a chatty recorder must not stall on a full pipe."""
+    output = tmp_path / "out.wav"
+
+    active = SubprocessRecorder(FAKE_RECORDER + ["--mode", "noisy-stderr"]).start(output)
+    try:
+        deadline = time.monotonic() + 10
+        while not (output.exists() and output.stat().st_size > 44) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert output.exists() and output.stat().st_size > 44
+    finally:
+        active.stop()
 
 
 def test_missing_recorder_binary_raises(tmp_path):

@@ -12,7 +12,10 @@ things are the host audio sockets and the loopback ports of the three services. 
     starts a Recording, the fixture is played through the host speakers (its own paplay stream; the
     speaker is at 100% only meanwhile, then restored exactly), Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
   - the settings dialog flow (tests/gui/settings-dialog.test.mjs) on the installed launcher;
-  - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it.
+  - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
+  - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (the installed votype
+    finds it first on its PATH): a dead microphone (digital zero) and a recorder that dies mid-Recording
+    -> nothing typed, errors.log, and a Votype notification sent to the session's notification daemon.
 Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/deploy.
 """
 
@@ -40,6 +43,8 @@ PULSE_SERVER = "unix:/run/host-audio/pulse-native"
 PROD_ROOT = Path.home() / ".config/voice-input"
 UNIT_FILE = "/usr/lib/systemd/user/votype.service"
 HOTKEY_COMMAND = "'/usr/bin/votype toggle'"
+STUB_BIN = Path("/tmp/stub-bin")
+FAKE_RECORDER = Path("/gate/tests/thin/fake_recorder.py")
 CUSTOM0 = ("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"
            "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/")
 SESSION_NAMES = ("org.gnome.Shell", "org.kde.StatusNotifierWatcher", "org.gnome.SettingsDaemon.MediaKeys")
@@ -100,6 +105,54 @@ def daemon_is(wanted: str, timeout_s: float) -> bool:
 
 def recorders() -> list[str]:
     return run("pgrep", "-a", "pw-record", check=False).stdout.splitlines()
+
+
+def stub_recorders() -> list[str]:
+    return run("pgrep", "-af", FAKE_RECORDER.name, check=False).stdout.splitlines()
+
+
+def manager_path() -> str:
+    env = run("systemctl", "--user", "show-environment").stdout
+    found = re.search(r"^PATH=(.*)$", env, re.M)
+    return found.group(1) if found else ""
+
+
+@contextmanager
+def stub_recorder(mode: str):
+    """Restart votype with a pw-record stand-in (fake_recorder.py in MODE) first on its PATH; undo after."""
+    STUB_BIN.mkdir(exist_ok=True)
+    stub = STUB_BIN / "pw-record"
+    stub.write_text(f'#!/bin/sh\nfor arg; do out="$arg"; done\n'
+                    f'exec python3 {FAKE_RECORDER} --mode {mode} "$out"\n')
+    stub.chmod(0o755)
+    original = manager_path()
+    run("systemctl", "--user", "set-environment", f"PATH={STUB_BIN}:{original or '/usr/bin:/bin'}")
+    run("systemctl", "--user", "restart", "votype")
+    try:
+        yield daemon_is("idle", 20)
+    finally:
+        if original:
+            run("systemctl", "--user", "set-environment", f"PATH={original}")
+        else:
+            run("systemctl", "--user", "unset-environment", "PATH")
+        run("systemctl", "--user", "restart", "votype")
+        daemon_is("idle", 20)
+
+
+@contextmanager
+def notifications_sent():
+    """Collect the Notify calls on the session bus (yields a callable returning the monitor's text)."""
+    log = RESULTS / f"notify-{time.time_ns()}.log"
+    with open(log, "w") as out:
+        monitor = subprocess.Popen(["dbus-monitor", "--session",
+                                    "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"],
+                                   stdout=out, stderr=subprocess.STDOUT)
+    time.sleep(0.5)  # the monitor is subscribed before anything is sent
+    try:
+        yield lambda: text_of(log)
+    finally:
+        monitor.terminate()
+        monitor.wait(timeout=5)
 
 
 def text_of(path: Path) -> str:
@@ -332,6 +385,34 @@ class Gate:
         ok, _ = self.midscene("notification", "desktop-session.mjs", "notification")
         self.check("error_notification_shown_by_gnome_shell", ok, "Midscene aiAssert")
 
+    def stub_recording(self, mode: str, marker: str) -> tuple[dict, str]:
+        with stub_recorder(mode) as idle, notifications_sent() as sent:
+            self.check(f"stub_recorder_{mode}_daemon_idle", idle, manager_path(), required=True)
+            r = self.hotkey_recording(marker, play=False)
+            wait(lambda: '"Votype"' in sent(), 5)
+            notified = sent()
+        r["orphans"] = stub_recorders()
+        return r, notified
+
+    def dead_microphone(self) -> None:
+        r, notified = self.stub_recording("zeros", "<<GATE-NO-SIGNAL>>")
+        message = "Microphone delivered no signal"
+        row = r["rows"][-1] if r["rows"] else {}
+        self.check("dead_mic_reported_nothing_typed",
+                   r["idle"] and message in r["errors"] and not r["typed"] and not r["orphans"],
+                   f"{r['errors'][:160]} typed={r['typed'][:40]!r} orphans={r['orphans']}")
+        self.check("dead_mic_training_row_no_signal", row.get("failed_step") == "no_signal", row.get("failed_step"))
+        self.check("dead_mic_notification_sent", message in notified and '"Votype"' in notified, notified[-300:])
+
+    def recorder_died(self) -> None:
+        r, notified = self.stub_recording("dies", "<<GATE-RECORDER-DIED>>")
+        reason = "device disappeared"
+        self.check("recorder_death_reported_with_its_stderr",
+                   r["idle"] and "stopped while recording" in r["errors"] and reason in r["errors"]
+                   and not r["typed"] and not r["orphans"] and not r["rows"],
+                   f"{r['errors'][:160]} typed={r['typed'][:40]!r} rows={len(r['rows'])}")
+        self.check("recorder_death_notification_sent", reason in notified, notified[-300:])
+
     def settings_dialog(self) -> None:
         work = Path("/tmp/gui-work")
         work.mkdir(exist_ok=True)
@@ -362,7 +443,9 @@ class Gate:
             self.tray()
             self.real_mic_smoke()
             self.settings_dialog()
-            self.error_notification()  # last GUI step: a critical notification stays on screen
+            self.error_notification()  # last visual step: a critical notification stays on screen
+            self.dead_microphone()
+            self.recorder_died()
             self.systemd_stop()
         except Stop as exc:
             self.check("completed", False, f"stopped: {exc}")

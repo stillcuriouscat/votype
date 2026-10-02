@@ -12,6 +12,7 @@ import json
 import sys
 from pathlib import Path
 
+from tests.thin.fake_recorder import MODES as RECORDER_MODES
 from votype import daemon, settings
 from votype.config import ConfigRoot
 from votype.recorder import SubprocessRecorder
@@ -44,7 +45,7 @@ def main() -> int:
     parser.add_argument("--polishing-endpoint", required=True)
     parser.add_argument("--polishing-model", default="test-model")
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--recorder-fails", action="store_true")
+    parser.add_argument("--recorder-mode", choices=RECORDER_MODES, default="tone")
     parser.add_argument("--max-recording-bytes", type=int, default=daemon.MAX_RECORDING_BYTES)
     args = parser.parse_args()
 
@@ -60,9 +61,7 @@ def main() -> int:
     settings.set_polishing_model(root, args.polishing_model, [args.polishing_model])
     api_key_file = args.out_dir / "client_api_key"
     api_key_file.write_text("test-key\n")
-    recorder_argv = [sys.executable, "-m", "tests.thin.fake_recorder"]
-    if args.recorder_fails:
-        recorder_argv.append("--fail")
+    recorder_argv = [sys.executable, "-m", "tests.thin.fake_recorder", "--mode", args.recorder_mode]
     notifier = FakeNotifier(args.out_dir / "notified.jsonl")
     components = daemon.Components(
         recorder=SubprocessRecorder(recorder_argv),

@@ -7,6 +7,7 @@ Service URLs and models arrive as parameters; this module never decides where th
 
 No step is retried and no other service is tried. Each failure is reported once
 (notification + log) and the pipeline degrades as follows:
+  - the Recording is digital silence (dead microphone): no final text, no service is called;
   - primary ASR fails: no final text, no Polish request;
   - secondary ASR fails: Polish the primary text alone;
   - Polish fails: the final text is the primary text;
@@ -21,7 +22,7 @@ from pathlib import Path
 
 from votype import chinese, config, training_data
 from votype.asr import AsrService, transcribe
-from votype.audio import trim_leading_clipping
+from votype.audio import is_digital_silence, trim_leading_clipping
 from votype.config import ConfigRoot
 from votype.http_client import ServiceError
 from votype.polish import PolishingSettings, Transcript, default_system_prompt, polish
@@ -33,7 +34,8 @@ STEP_SECONDARY_ASR = "secondary_asr"
 STEP_POLISH = "polish"
 STEP_SINGLE_ASR = "single_asr"
 STEP_SIMPLIFY = "simplify"
-NO_OUTPUT_STEPS = (STEP_PRIMARY_ASR, STEP_SINGLE_ASR)
+STEP_NO_SIGNAL = "no_signal"
+NO_OUTPUT_STEPS = (STEP_PRIMARY_ASR, STEP_SINGLE_ASR, STEP_NO_SIGNAL)
 
 CONSEQUENCE = {
     STEP_PRIMARY_ASR: "Nothing was typed.",
@@ -41,7 +43,10 @@ CONSEQUENCE = {
     STEP_POLISH: "Using the primary ASR text unpolished.",
     STEP_SINGLE_ASR: "Nothing was typed.",
     STEP_SIMPLIFY: "Typing the ASR text unconverted.",
+    STEP_NO_SIGNAL: "Nothing was typed.",
 }
+NO_SIGNAL_MESSAGE = ("Microphone delivered no signal: every sample of the Recording is zero. "
+                     "Check that the microphone is switched on and connected.")
 
 
 @dataclass(frozen=True)
@@ -152,6 +157,20 @@ def _run_single_asr(recording: Path, wav_bytes: bytes, settings: PipelineSetting
     return result
 
 
+def _no_signal(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
+               reporter: Reporter) -> PipelineResult:
+    """Dead microphone: report it once and call no service (there is nothing to transcribe)."""
+    failure = Failure(step=STEP_NO_SIGNAL,
+                      message=reporter.report(f"{NO_SIGNAL_MESSAGE} {CONSEQUENCE[STEP_NO_SIGNAL]}"))
+    if settings.polish_enabled:
+        polishing_model, polish_state = settings.polishing.model, training_data.POLISH_ON
+    else:
+        polishing_model, polish_state = "", training_data.POLISH_OFF
+    training_data.append_row(config_root.training_csv, recording, "", "", "", polishing_model, STEP_NO_SIGNAL,
+                             polish=polish_state)
+    return PipelineResult(transcript=None, final_text="", failures=(failure,))
+
+
 def _report(reporter: Reporter, step: str, error: ServiceError) -> Failure:
     message = f"{error.service} failed: {error.reason}. {CONSEQUENCE[step]}"
     return Failure(step=step, message=reporter.report(message))
@@ -174,6 +193,8 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     reporter = reporter or _default_reporter(settings, config_root)
     recording = recording.resolve()
     wav_bytes = trim_leading_clipping(recording)
+    if is_digital_silence(wav_bytes):
+        return _no_signal(recording, settings, config_root, reporter)
     if not settings.polish_enabled:
         return _run_single_asr(recording, wav_bytes, settings, config_root, reporter)
     (primary_text, primary_error), (secondary_text, secondary_error) = transcribe_both(

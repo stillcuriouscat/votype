@@ -1,4 +1,4 @@
-"""Recording preprocessing: trim the recorder's startup clipping burst."""
+"""Recording preprocessing: trim the recorder's startup clipping burst; detect a dead microphone."""
 
 import array
 import io
@@ -60,3 +60,14 @@ def _to_wav_bytes(nchannels: int, sampwidth: int, framerate: int, frames: bytes)
         out.setframerate(framerate)
         out.writeframes(frames)
     return buffer.getvalue()
+
+
+def is_digital_silence(wav_bytes: bytes) -> bool:
+    """True if every sample is exactly zero: the microphone delivered no signal at all.
+
+    A quiet room is never exactly zero (its noise floor has an RMS of 10 or more), but a switched-off
+    wireless microphone whose receiver is still plugged in records pure digital zero.
+    """
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+        frames = wav.readframes(wav.getnframes())
+    return not frames.strip(b"\0")
