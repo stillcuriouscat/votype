@@ -26,10 +26,14 @@ async function step(name, body) {
   }
 }
 
-async function tap(target) {
-  await agent.aiTap(target);
+async function tap(target, options = {}) {
+  await agent.aiTap(target, options);
   await sleep(SETTLE_MS);
 }
+
+// Dropdown entries are narrow and stacked: a one-pass locate once hit the neighbouring model.
+// deepLocate crops around the first guess and locates again (one more model call).
+const tapListEntry = (target) => tap(target, { deepLocate: true });
 
 async function closeWithButton() {
   await tap('the "Close" button at the bottom of the dialog');
@@ -53,7 +57,7 @@ async function run() {
 
   await step('pick the Whisper (secondary-asr) entry', async () => {
     await tap('the dropdown in the "ASR when Polish is off" row');
-    await tap('the entry ending in "(secondary-asr)" in the open dropdown list');
+    await tapListEntry('the entry ending in "(secondary-asr)" in the open dropdown list');
   });
 
   await step('Save, then settings show: polish=off, single-asr=secondary-asr', async () => {
@@ -72,7 +76,7 @@ async function run() {
   await step('turn Polish on and choose gpt-5.6-luna', async () => {
     await tap('the on/off switch in the "Polish" row');
     await tap('the dropdown in the "Polishing model" row');
-    await tap('the entry "gpt-5.6-luna" in the open dropdown list');
+    await tapListEntry('the entry "gpt-5.6-luna" in the open dropdown list');
   });
 
   await step('Save, then settings show: polish=on, polishing-model=gpt-5.6-luna', async () => {
