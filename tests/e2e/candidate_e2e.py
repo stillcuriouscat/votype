@@ -36,6 +36,7 @@ REAL_URLS = {
 }
 QUOTA_MARKERS = ("429", "usage_limit_reached")
 IDLE_TIMEOUT_S = 120
+TEST_KITTY_SOCKET_DIR = "/tmp"
 TRADITIONAL_SAMPLE = set("這個們還會對說時麼為們個進現發點樣經過還與應當實")
 
 
@@ -54,6 +55,7 @@ class Env:
     kitty_socket: str = ""
     daemon: subprocess.Popen | None = None
     marker_n: int = 0
+    cleanup_paths: list = field(default_factory=list)
 
     def child_env(self) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
@@ -109,12 +111,18 @@ def setup(env: Env) -> None:
     log = open(env.out / "desktop.log", "w")
     env.procs.append(subprocess.Popen(["metacity", "--replace"], env=env.child_env(), stdout=log, stderr=log))
     time.sleep(1)
-    kitty = subprocess.Popen(["kitty", "--title", "e2e-target", "-o", "confirm_os_window_close=0", "cat"],
+    # Never under /tmp/kitty-socket*: the legacy Production daemon types into the first such
+    # socket in sort order, so a test kitty there steals the user's dictation (2026-10-02).
+    kitty = subprocess.Popen(["kitty", "--title", "e2e-target", "-o", "confirm_os_window_close=0",
+                              "-o", "allow_remote_control=yes",
+                              "-o", f"listen_on=unix:{TEST_KITTY_SOCKET_DIR}/votype-e2e-kitty-{{kitty_pid}}", "cat"],
                              env=env.child_env(), stdout=log, stderr=log)
     env.procs.append(kitty)
-    env.kitty_socket = f"unix:/tmp/kitty-socket-{kitty.pid}"
+    socket_path = Path(f"{TEST_KITTY_SOCKET_DIR}/votype-e2e-kitty-{kitty.pid}")
+    env.kitty_socket = f"unix:{socket_path}"
+    env.cleanup_paths.append(socket_path)
     for _ in range(40):
-        if Path(f"/tmp/kitty-socket-{kitty.pid}").is_socket():
+        if socket_path.is_socket():
             break
         time.sleep(0.25)
     active = run(["xdotool", "getactivewindow", "getwindowname"], env=env.child_env()).stdout.strip()
@@ -142,6 +150,24 @@ def teardown(env: Env) -> None:
             os.kill(proc, signal.SIGTERM)
         elif proc.poll() is None:
             proc.terminate()
+    time.sleep(0.5)
+    for path in env.cleanup_paths:
+        path.unlink(missing_ok=True)
+
+
+def foreign_kitty_sockets() -> list[str]:
+    """/tmp/kitty-socket* not owned by a kitty on the user's display: each one hijacks Production typing."""
+    foreign = []
+    for path in Path("/tmp").glob("kitty-socket*"):
+        pid = path.name.rsplit("-", 1)[-1]
+        try:
+            environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            foreign.append(f"{path} (no process)")
+            continue
+        if b"DISPLAY=:1" not in environ:
+            foreign.append(str(path))
+    return foreign
 
 
 # --- driving + reading state ------------------------------------------------------------------
@@ -360,6 +386,8 @@ def main() -> int:
     out = REPO / "local/e2e-results" / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
     pre_checks()
+    if foreign_kitty_sockets():
+        sys.exit(f"pre-check: foreign kitty sockets would steal Production typing: {foreign_kitty_sockets()}")
     prod_before = production_snapshot()
     env = Env(deb=deb, out=out)
     results: dict = {}
@@ -388,6 +416,7 @@ def main() -> int:
     finally:
         teardown(env)
     prod_after = production_snapshot()
+    results["no_foreign_kitty_socket_left"] = (not foreign_kitty_sockets(), str(foreign_kitty_sockets()))
     results["production_untouched"] = (prod_before == prod_after, f"{prod_before} -> {prod_after}")
 
     features = {"project": "votype", "last_run": datetime.now().isoformat(timespec="seconds"),
