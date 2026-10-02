@@ -1,7 +1,6 @@
 """Black-box tests for `votype settings ...` and for `transcribe` reading the stored settings."""
 
 import csv
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -277,12 +276,3 @@ def test_transcribe_rejects_malformed_override_url(stored_services, config_root,
     assert exit_code != 0
     assert primary.requests == [] and chat_requests(polishing) == []
 
-
-# --- SQLite storage ------------------------------------------------------------
-
-
-def test_database_uses_wal(config_root):
-    set_setting(config_root, "primary-asr", "http://127.0.0.1:1/v1")
-
-    with sqlite3.connect(config_root / "settings.db") as db:
-        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"

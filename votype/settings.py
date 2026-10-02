@@ -141,7 +141,6 @@ def _connect(root: ConfigRoot) -> sqlite3.Connection:
 def _store(root: ConfigRoot, key: str, value: str) -> None:
     root.path.mkdir(parents=True, exist_ok=True)
     with closing(_connect(root)) as db:
-        db.execute("PRAGMA journal_mode = WAL")
         db.execute(_SCHEMA)
         db.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
