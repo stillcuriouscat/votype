@@ -1,0 +1,142 @@
+"""Shared fixtures for the votype package tests.
+
+Run them in the Docker sandbox, which also sets ``--confcutdir=tests/thin``
+so the legacy ``tests/conftest.py`` is never loaded:
+
+    docker-sandbox/run-tests.sh
+"""
+
+import array
+import email
+import email.policy
+import json
+import math
+import threading
+import time
+import wave
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable
+
+import pytest
+
+SAMPLE_RATE = 16000
+
+
+@dataclass
+class RecordedRequest:
+    path: str
+    headers: dict
+    body: bytes
+
+    def json(self) -> dict:
+        return json.loads(self.body)
+
+    def multipart_fields(self) -> dict:
+        """Parse a multipart/form-data body into {name: bytes}."""
+        content_type = self.headers["Content-Type"]
+        raw = f"Content-Type: {content_type}\r\n\r\n".encode() + self.body
+        message = email.message_from_bytes(raw, policy=email.policy.HTTP)
+        return {
+            part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+            for part in message.iter_parts()
+        }
+
+
+@dataclass
+class FakeService:
+    """A fake HTTP service on a random local port that records every request."""
+
+    respond: Callable[[RecordedRequest], tuple]
+    delay_s: float = 0.0
+    requests: list = field(default_factory=list)
+    server: ThreadingHTTPServer | None = None
+
+    @property
+    def base_url(self) -> str:
+        host, port = self.server.server_address
+        return f"http://{host}:{port}/v1"
+
+
+def _make_handler(service: FakeService):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server naming
+            length = int(self.headers.get("Content-Length", 0))
+            request = RecordedRequest(self.path, dict(self.headers), self.rfile.read(length))
+            service.requests.append(request)
+            time.sleep(service.delay_s)
+            status, payload = service.respond(request)
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+@pytest.fixture
+def fake_service():
+    """Factory: fake_service(respond, delay_s=0) -> running FakeService."""
+    started = []
+
+    def start(respond, delay_s=0.0):
+        service = FakeService(respond=respond, delay_s=delay_s)
+        service.server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(service))
+        threading.Thread(target=service.server.serve_forever, args=(0.05,), daemon=True).start()
+        started.append(service)
+        return service
+
+    yield start
+    for service in started:
+        service.server.shutdown()
+        service.server.server_close()
+
+
+def asr_reply(text):
+    return lambda _request: (200, {"text": text})
+
+
+def polish_reply(text):
+    return lambda _request: (200, {"choices": [{"message": {"role": "assistant", "content": text}}]})
+
+
+def write_wav(path: Path, samples: list[int]) -> Path:
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(SAMPLE_RATE)
+        wav.writeframes(array.array("h", samples).tobytes())
+    return path
+
+
+def tone(seconds: float, amplitude: int) -> list[int]:
+    count = int(seconds * SAMPLE_RATE)
+    return [int(amplitude * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE)) for i in range(count)]
+
+
+def square(seconds: float, amplitude: int) -> list[int]:
+    count = int(seconds * SAMPLE_RATE)
+    return [amplitude if (i // 8) % 2 == 0 else -amplitude for i in range(count)]
+
+
+@pytest.fixture
+def recording(tmp_path) -> Path:
+    return write_wav(tmp_path / "recording.wav", tone(0.5, 3000))
+
+
+@pytest.fixture
+def api_key_file(tmp_path) -> Path:
+    path = tmp_path / "client_api_key"
+    path.write_text("test-secret-key\n")
+    return path
+
+
+@pytest.fixture
+def config_root(tmp_path) -> Path:
+    return tmp_path / "config-root"
