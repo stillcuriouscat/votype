@@ -29,6 +29,7 @@ class RecordedRequest:
     path: str
     headers: dict
     body: bytes
+    method: str = "POST"
 
     def json(self) -> dict:
         return json.loads(self.body)
@@ -61,9 +62,15 @@ class FakeService:
 
 def _make_handler(service: FakeService):
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server naming
+            self._handle("GET")
+
         def do_POST(self):  # noqa: N802 - http.server naming
+            self._handle("POST")
+
+        def _handle(self, method):
             length = int(self.headers.get("Content-Length", 0))
-            request = RecordedRequest(self.path, dict(self.headers), self.rfile.read(length))
+            request = RecordedRequest(self.path, dict(self.headers), self.rfile.read(length), method)
             service.requests.append(request)
             time.sleep(service.delay_s)
             status, payload = service.respond(request)
@@ -104,6 +111,16 @@ def asr_reply(text):
 
 def polish_reply(text):
     return lambda _request: (200, {"choices": [{"message": {"role": "assistant", "content": text}}]})
+
+
+def models_reply(model_ids):
+    return lambda _request: (200, {"object": "list", "data": [{"id": m, "object": "model"} for m in model_ids]})
+
+
+def openai_endpoint(polished_text, model_ids):
+    """One fake Polishing endpoint serving both GET /v1/models and POST /v1/chat/completions."""
+    models, chat = models_reply(model_ids), polish_reply(polished_text)
+    return lambda request: models(request) if request.method == "GET" else chat(request)
 
 
 def write_wav(path: Path, samples: list[int]) -> Path:

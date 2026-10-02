@@ -1,47 +1,86 @@
 """Command line interface. Each feature adds its own subcommand via a `_add_<name>` function."""
 
 import argparse
+import sqlite3
 import sys
 import wave
+from dataclasses import replace
 from pathlib import Path
 
-from votype import config, pipeline
-from votype.asr import AsrService
+from votype import config, pipeline, settings
 from votype.http_client import ServiceError
-from votype.polish import PolishingSettings, default_system_prompt
 
 
 def _add_transcribe(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser("transcribe", help="run the pipeline on a WAV Recording and print the final text")
     parser.add_argument("recording", type=Path, help="WAV file")
-    parser.add_argument("--primary-asr", default=config.DEFAULT_PRIMARY_ASR_URL, help="primary ASR service base URL")
-    parser.add_argument("--secondary-asr", default=config.DEFAULT_SECONDARY_ASR_URL,
-                        help="secondary ASR service base URL")
-    parser.add_argument("--polishing-endpoint", default=config.DEFAULT_POLISHING_ENDPOINT,
-                        help="Polishing endpoint base URL")
-    parser.add_argument("--polishing-model", default=config.DEFAULT_POLISHING_MODEL)
-    parser.add_argument("--api-key-file", type=Path, default=config.DEFAULT_API_KEY_FILE,
-                        help="file holding the Polishing endpoint API key")
+    parser.add_argument("--primary-asr", help="primary ASR service base URL (this run only; default: stored)")
+    parser.add_argument("--secondary-asr", help="secondary ASR service base URL (this run only; default: stored)")
+    parser.add_argument("--polishing-endpoint", help="Polishing endpoint base URL (this run only; default: stored)")
+    parser.add_argument("--polishing-model", help="Polishing model (this run only; default: stored)")
+    _add_api_key_file(parser)
     parser.set_defaults(handler=_run_transcribe)
 
 
-def _read_api_key(path: Path) -> str:
-    key = path.expanduser().read_text(encoding="utf-8").strip()
-    if not key:
-        raise ValueError(f"API key file is empty: {path}")
-    return key
+def _add_api_key_file(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--api-key-file", type=Path, default=config.DEFAULT_API_KEY_FILE,
+                        help="file holding the Polishing endpoint API key")
 
 
 def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    settings = pipeline.PipelineSettings(
-        primary=AsrService("primary ASR service", args.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL),
-        secondary=AsrService("secondary ASR service", args.secondary_asr, config.DEFAULT_SECONDARY_ASR_MODEL),
-        polishing=PolishingSettings(args.polishing_endpoint, args.polishing_model,
-                                    _read_api_key(args.api_key_file)),
-        system_prompt=default_system_prompt(),
-    )
-    result = pipeline.run(args.recording, settings, config_root)
+    overrides = {
+        "primary_asr": args.primary_asr, "secondary_asr": args.secondary_asr,
+        "polishing_endpoint": args.polishing_endpoint, "polishing_model": args.polishing_model,
+    }
+    for name in ("primary_asr", "secondary_asr", "polishing_endpoint"):
+        if overrides[name] is not None:
+            settings.validate_url(overrides[name])
+    user_settings = replace(settings.load(config_root),
+                            **{name: value for name, value in overrides.items() if value is not None})
+    pipeline_settings = pipeline.settings_from(user_settings, config.read_api_key(args.api_key_file))
+    result = pipeline.run(args.recording, pipeline_settings, config_root)
     print(result.final_text)
+    return 0
+
+
+def _add_settings(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser("settings", help="show or change the ASR service URLs and the Polishing model")
+    actions = parser.add_subparsers(dest="settings_command", required=True)
+    actions.add_parser("show", help="print the current settings").set_defaults(handler=_run_settings_show)
+    set_parser = actions.add_parser("set", help="change one setting (polishing-model is checked against the endpoint)")
+    set_parser.add_argument("key", choices=settings.KEYS)
+    set_parser.add_argument("value")
+    _add_api_key_file(set_parser)
+    set_parser.set_defaults(handler=_run_settings_set)
+    models_parser = actions.add_parser("models", help="list the models the Polishing endpoint offers")
+    _add_api_key_file(models_parser)
+    models_parser.set_defaults(handler=_run_settings_models)
+
+
+def _run_settings_show(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    current = settings.load(config_root)
+    for key in settings.KEYS:
+        value = current.get(key)
+        suffix = " (default)" if value == settings.DEFAULTS.get(key) else ""
+        print(f"{key} = {value}{suffix}")
+    return 0
+
+
+def _run_settings_set(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    if args.key == settings.POLISHING_MODEL:
+        endpoint = settings.load(config_root).polishing_endpoint
+        available = settings.list_polishing_models(endpoint, config.read_api_key(args.api_key_file))
+        updated = settings.set_polishing_model(config_root, args.value, available)
+    else:
+        updated = settings.set_url(config_root, args.key, args.value)
+    print(f"{args.key} = {updated.get(args.key)}")
+    return 0
+
+
+def _run_settings_models(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    current = settings.load(config_root)
+    for model in settings.list_polishing_models(current.polishing_endpoint, config.read_api_key(args.api_key_file)):
+        print(f"{'*' if model == current.polishing_model else ' '} {model}")
     return 0
 
 
@@ -51,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"config root (default: ${config.CONFIG_ROOT_ENV} or {config.DEVELOPMENT_CONFIG_ROOT})")
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_transcribe(subparsers)
+    _add_settings(subparsers)
     return parser
 
 
@@ -59,6 +99,6 @@ def main(argv: list[str] | None = None) -> int:
     config_root = config.ConfigRoot(config.resolve_config_root(args.root))
     try:
         return args.handler(args, config_root)
-    except (ServiceError, OSError, ValueError, wave.Error) as exc:
+    except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error) as exc:
         print(f"votype: {exc}", file=sys.stderr)
     return 1

@@ -39,3 +39,15 @@ class ConfigRoot:
     @property
     def training_csv(self) -> Path:
         return self.path / "transcriptions.csv"
+
+    @property
+    def settings_db(self) -> Path:
+        return self.path / "settings.db"
+
+
+def read_api_key(path: Path) -> str:
+    """The Polishing endpoint API key from its file. Never print it."""
+    key = Path(path).expanduser().read_text(encoding="utf-8").strip()
+    if not key:
+        raise ValueError(f"API key file is empty: {path}")
+    return key
