@@ -106,7 +106,7 @@ The gate refuses a checkout with uncommitted changes in `votype/ packaging/ scri
 
 - start, status (`channel=production`), restart and stop of the unit;
 - the tray icon and its Settings... item;
-- Super+R pressed on the virtual display, which records one real Recording (the fixture is played through the speakers and heard by the microphone) and types its text into Kitty;
+- Super+R pressed on the virtual display, which records one real Recording (the fixture is played through the speakers and heard by the microphone) and types its text into Kitty, where it must match the fixture's reference text (character error rate at most 0.5; `VOTYPE_GATE_FIXTURE`, `VOTYPE_GATE_REPLAY`);
 - a GNOME notification when the primary ASR URL points to an unused port;
 - the settings dialog flow (`tests/gui/settings-dialog.test.mjs`).
 

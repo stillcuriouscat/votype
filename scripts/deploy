@@ -14,7 +14,8 @@
 #   4. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
 #   5. pass stamp: ~/.local/share/votype-releases/gate/<sha256>.ok
 #
-# Env: VOTYPE_GATE_FIXTURE (the WAV played in step 3), VOTYPE_GATE_PLAY_VOLUME (its paplay stream
+# Env: VOTYPE_GATE_FIXTURE (the WAV played in step 3), VOTYPE_GATE_REPLAY (JSON list of
+# {"wav", "ref"}; the typed text must match the fixture's ref), VOTYPE_GATE_PLAY_VOLUME (its paplay stream
 # volume, default 65536 = 100%; no host volume is ever changed), VOTYPE_RELEASES_DIR.
 set -euo pipefail
 
@@ -22,6 +23,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RELEASES="${VOTYPE_RELEASES_DIR:-$HOME/.local/share/votype-releases}"
 GATE_DIR="$RELEASES/gate"
 FIXTURE="${VOTYPE_GATE_FIXTURE:-$REPO_ROOT/local/fixtures/audio/recording_20260929_153430.wav}"
+REPLAY="${VOTYPE_GATE_REPLAY:-$REPO_ROOT/local/fixtures/e2e_replay.json}"  # holds the fixture's reference text
 API_KEY_FILE="$HOME/.config/cli-proxy-api/client_api_key"
 HOST_RUNTIME="/run/user/$(id -u)"
 SERVICE_PORTS=(8040 8050 8317)
@@ -134,9 +136,19 @@ start_gate_container() {
     done
 }
 
+# The reference text of the fixture: the "ref" of the replay entry with the same file name.
+fixture_ref() {
+    python3 -c 'import json, os, sys
+items = json.load(open(sys.argv[1], encoding="utf-8"))
+print(next((i["ref"] for i in items if os.path.basename(i["wav"]) == os.path.basename(sys.argv[2])), ""))' \
+        "$REPLAY" "$FIXTURE"
+}
+
 desktop_test() {
-    local deb="$1" out="$2" image version uid out_apt rc=0
+    local deb="$1" out="$2" image version uid out_apt ref rc=0
     [ -f "$FIXTURE" ] || die "no fixture WAV $FIXTURE (set VOTYPE_GATE_FIXTURE)"
+    [ -f "$REPLAY" ] && ref="$(fixture_ref)" && [ -n "$ref" ] \
+        || die "no reference text for $(basename "$FIXTURE") in $REPLAY (set VOTYPE_GATE_REPLAY)"
     [ -S "$HOST_RUNTIME/pulse/native" ] && [ -S "$HOST_RUNTIME/pipewire-0" ] || die "no host audio sockets in $HOST_RUNTIME"
     image="$(gate_image)"
     version="$(dpkg-deb -f "$deb" Version)"
@@ -153,7 +165,7 @@ $out_apt"
         sleep 0.2
     done
     docker exec -u tester -e XDG_RUNTIME_DIR="/run/user/$uid" -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-        -e DISPLAY=:0 -e VOTYPE_GATE_PLAY_VOLUME="${VOTYPE_GATE_PLAY_VOLUME:-65536}" \
+        -e DISPLAY=:0 -e VOTYPE_GATE_FIXTURE_REF="$ref" -e VOTYPE_GATE_PLAY_VOLUME="${VOTYPE_GATE_PLAY_VOLUME:-65536}" \
         "$GATE_ID" python3 /gate/tests/gate/desktop_gate.py "$version" || rc=$?
     mkdir -p "$out"
     docker exec "$GATE_ID" tar -C /tmp/gate-results -cf - . | tar -C "$out" -xf - || true

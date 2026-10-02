@@ -46,6 +46,10 @@ KITTY_TITLE = "gate-target"
 VISION_BUDGET = int(os.environ.get("VOTYPE_GATE_VISION_BUDGET", "40"))
 PLAY_VOLUME = os.environ.get("VOTYPE_GATE_PLAY_VOLUME", "65536")  # paplay stream volume: 65536 = 100%
 PLAY_IDENTITY = "votype-gate-smoke"
+FIXTURE_REF = os.environ.get("VOTYPE_GATE_FIXTURE_REF", "")  # what the fixture says
+# Character error rate of the typed text against FIXTURE_REF. A clearly heard fixture types at
+# 0.1-0.2; above this the microphone heard fragments or the room, not the fixture.
+MAX_SMOKE_CER = 0.5
 STARTUP_TIMEOUT_S = 60
 PIPELINE_TIMEOUT_S = 120
 QUOTA_MARKERS = ("429", "usage_limit_reached")
@@ -107,6 +111,20 @@ def training_rows() -> list[dict]:
         return []
     with open(path, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
+
+
+def cer(ref: str, out: str) -> float:
+    """Character error rate, ignoring whitespace, punctuation and case (1.0 when ref is empty)."""
+    a, b = (re.sub(r"[\s\W_]+", "", text.lower()) for text in (ref, out))
+    if not a:
+        return 1.0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] / len(a)
 
 
 def wav_rms(path: Path) -> int | None:
@@ -261,8 +279,9 @@ class Gate:
         self.check("hotkey_super_r_starts_recording", r["recording"] and len(r["recorder"]) == 1, r["recorder"])
         self.check("hotkey_super_r_stops_back_to_idle_no_orphan", r["idle"] and not r["orphans"], r["orphans"])
         row = r["rows"][-1] if r["rows"] else {}
-        self.check("real_mic_text_typed_into_kitty", bool(r["typed"]),
-                   f"typed={r['typed'][:100]!r} primary={row.get('primary_asr', '')[:100]!r} "
+        error_rate = cer(FIXTURE_REF, r["typed"])
+        self.check("real_mic_fixture_text_typed_into_kitty", bool(FIXTURE_REF) and error_rate <= MAX_SMOKE_CER,
+                   f"CER={error_rate:.2f} (max {MAX_SMOKE_CER}) typed={r['typed'][:100]!r} "
                    f"recording RMS={wav_rms(Path(row.get('audio_path', '')))}")
         self.check("training_row_matches_typed_text",
                    len(r["rows"]) == 1 and "".join(row.get("polished", "").split()) == r["typed"],
