@@ -15,7 +15,10 @@ things are the host audio sockets and the loopback ports of the three services. 
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
   - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
     first on the service's PATH): a dead microphone (digital zero) and a recorder that dies mid-Recording
-    -> nothing typed, errors.log, and a Votype notification sent to the session's notification daemon.
+    -> nothing typed, errors.log, and a Votype notification sent to the session's notification daemon;
+  - clipboard paste into a GUI window that is not Kitty (tests/thin/paste_target.py, a GTK text box):
+    Super+R with the stand-in delivering the fixture and Polish off (no Polish call), the text must
+    arrive in the window (regression: every paste into Chrome/Obsidian timed out on 2026-10-02).
 Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/deploy.
 """
 
@@ -47,6 +50,9 @@ HOTKEY_COMMAND = "'/usr/bin/votype toggle'"
 # skipped in favour of the next pw-record on PATH (the real one).
 STUB_BIN = Path.home() / ".cache/votype-gate/stub-bin"
 FAKE_RECORDER = Path("/gate/tests/thin/fake_recorder.py")
+PASTE_TARGET = Path("/gate/tests/thin/paste_target.py")
+PASTE_TITLE = "gate-paste-target"
+PASTE_OUT = Path("/tmp/gate-paste.txt")
 STUB_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/gate-stub-recorder.conf"
 CUSTOM0 = ("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"
            "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/")
@@ -114,16 +120,21 @@ def stub_recorders() -> list[str]:
     return run("pgrep", "-af", FAKE_RECORDER.name, check=False).stdout.splitlines()
 
 
+def paste_windows() -> list[str]:
+    return run("xdotool", "search", "--name", f"^{PASTE_TITLE}$", check=False).stdout.split()
+
+
 @contextmanager
-def stub_recorder(mode: str):
+def stub_recorder(mode: str, source: Path | None = None):
     """Restart votype with a pw-record stand-in (fake_recorder.py in MODE) first on its PATH; undo after.
 
     A drop-in sets the service's own PATH (the user manager's environment does not reach it).
     """
     STUB_BIN.mkdir(parents=True, exist_ok=True)
     stub = STUB_BIN / "pw-record"
+    source_arg = f"--source {source} " if source else ""
     stub.write_text(f'#!/bin/sh\nfor arg; do out="$arg"; done\n'
-                    f'exec python3 {FAKE_RECORDER} --mode {mode} "$out"\n')
+                    f'exec python3 {FAKE_RECORDER} --mode {mode} {source_arg}"$out"\n')
     stub.chmod(0o755)
     STUB_DROPIN.parent.mkdir(parents=True, exist_ok=True)
     STUB_DROPIN.write_text(f"[Service]\nEnvironment=PATH={STUB_BIN}:/usr/local/bin:/usr/bin:/bin\n")
@@ -425,6 +436,38 @@ class Gate:
                    f"{r['errors'][:160]} typed={r['typed'][:40]!r} rows={len(r['rows'])}")
         self.check("recorder_death_notification_sent", reason in notified, notified[-300:])
 
+    def gui_paste(self) -> None:
+        """Super+R into a focused GTK window: the text arrives through the clipboard and Ctrl+V."""
+        run("systemd-run", "--user", "--unit", "gate-paste-target", "--",
+            "python3", str(PASTE_TARGET), PASTE_TITLE, str(PASTE_OUT))
+        found = wait(lambda: bool(paste_windows()), 20)
+        window = paste_windows()
+        self.check("gui_paste_target_window_ready", found and bool(window), window, required=True)
+        polish = re.search(r"^polish = (\w+)", run("votype", "settings", "show").stdout, re.M)
+        run("votype", "settings", "set", "polish", "off")
+        try:
+            with stub_recorder("copy", FIXTURE) as ready:
+                self.check("stub_recorder_copy_on_daemon_path", ready, service_path(), required=True)
+                run("xdotool", "windowactivate", "--sync", window[0], check=False)
+                focused = run("xdotool", "getactivewindow", "getwindowname", check=False).stdout.strip()
+                self.check("focused_gui_paste_target", focused == PASTE_TITLE, focused, required=True)
+                errors_before = len(text_of(PROD_ROOT / "errors.log"))
+                run("xdotool", "key", "super+r")
+                recording = daemon_is("recording", 10)
+                time.sleep(1.0)
+                run("xdotool", "key", "super+r")
+                idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
+                time.sleep(1.0)
+                errors = text_of(PROD_ROOT / "errors.log")[errors_before:].strip()
+        finally:
+            run("votype", "settings", "set", "polish", polish.group(1) if polish else "on")
+            run("systemctl", "--user", "stop", "gate-paste-target", check=False)
+        typed = text_of(PASTE_OUT)
+        error_rate = cer(FIXTURE_REF, typed)
+        self.check("gui_window_receives_pasted_text",
+                   recording and idle and not errors and error_rate <= MAX_SMOKE_CER,
+                   f"CER={error_rate:.2f} typed={typed[:80]!r} errors={errors[:160]!r}")
+
     def settings_dialog(self) -> None:
         work = Path("/tmp/gui-work")
         work.mkdir(exist_ok=True)
@@ -458,6 +501,7 @@ class Gate:
             self.error_notification()  # last visual step: a critical notification stays on screen
             self.dead_microphone()
             self.recorder_died()
+            self.gui_paste()
             self.systemd_stop()
         except Stop as exc:
             self.check("completed", False, f"stopped: {exc}")

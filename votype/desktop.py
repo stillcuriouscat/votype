@@ -9,6 +9,7 @@ Otherwise the text is pasted through the clipboard with an xdotool key press
 import json
 import logging
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,6 +42,28 @@ def _run(argv: list[str], input_bytes: bytes | None = None) -> str:
     except subprocess.TimeoutExpired as exc:
         raise TypingError(f"{argv[0]} timed out") from exc
     return result.stdout.decode("utf-8", "replace")
+
+
+def _set_clipboard(text: str) -> None:
+    """Hand `text` to xclip, which forks a child that keeps serving the clipboard after we return.
+
+    The child inherits our stdout/stderr, so they must not be pipes: subprocess.run() would wait
+    for the pipes to close, i.e. until the next clipboard owner replaces the child. xclip's own
+    errors come before the fork, so stderr goes to a file that is read only on failure.
+    """
+    argv = ["xclip", "-selection", "clipboard"]
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            subprocess.run(argv, input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=stderr,
+                           timeout=COMMAND_TIMEOUT_S, check=True)
+        except FileNotFoundError as exc:
+            raise TypingError("xclip is not installed") from exc
+        except subprocess.CalledProcessError as exc:
+            stderr.seek(0)
+            detail = stderr.read().decode("utf-8", "replace").strip()
+            raise TypingError(f"xclip failed: {detail or exc.returncode}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise TypingError("xclip timed out") from exc
 
 
 def kitty_window_for(kitty_ls: object, x_window_id: int) -> int | None:
@@ -109,12 +132,12 @@ class XdotoolTyper:
             previous = _run(["xclip", "-selection", "clipboard", "-o"])
         except TypingError:
             previous = None  # empty or non-text clipboard: nothing to restore
-        _run(["xclip", "-selection", "clipboard"], text.encode("utf-8"))
+        _set_clipboard(text)
         time.sleep(CLIPBOARD_SETTLE_S)
         _run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+v" if terminal else "ctrl+v"])
         time.sleep(PASTE_SETTLE_S)
         if previous:
-            _run(["xclip", "-selection", "clipboard"], previous.encode("utf-8"))
+            _set_clipboard(previous)
         log.info("typed via clipboard paste (%s)", "terminal" if terminal else "GUI")
 
 
