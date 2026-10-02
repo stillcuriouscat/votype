@@ -40,3 +40,7 @@ scripts/ralph/
 
 # Built packages (scripts/build-deb.sh)
 dist/
+
+# Midscene GUI tests: dependencies and reports (screenshots)
+tests/gui/node_modules/
+tests/gui/midscene_run/

@@ -1,0 +1,12 @@
+{
+  "name": "votype-gui-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "./run.sh settings-dialog.test.mjs",
+    "probe": "./run.sh probe.mjs"
+  },
+  "dependencies": {
+    "@midscene/computer": "^1.14.0"
+  }
+}
