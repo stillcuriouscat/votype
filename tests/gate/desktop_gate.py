@@ -43,7 +43,9 @@ PULSE_SERVER = "unix:/run/host-audio/pulse-native"
 PROD_ROOT = Path.home() / ".config/voice-input"
 UNIT_FILE = "/usr/lib/systemd/user/votype.service"
 HOTKEY_COMMAND = "'/usr/bin/votype toggle'"
-STUB_BIN = Path("/tmp/stub-bin")
+# Not under /tmp: the container's /tmp is a noexec tmpfs, and an unexecutable stub is silently
+# skipped in favour of the next pw-record on PATH (the real one).
+STUB_BIN = Path.home() / ".cache/votype-gate/stub-bin"
 FAKE_RECORDER = Path("/gate/tests/thin/fake_recorder.py")
 STUB_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/gate-stub-recorder.conf"
 CUSTOM0 = ("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"
@@ -118,7 +120,7 @@ def stub_recorder(mode: str):
 
     A drop-in sets the service's own PATH (the user manager's environment does not reach it).
     """
-    STUB_BIN.mkdir(exist_ok=True)
+    STUB_BIN.mkdir(parents=True, exist_ok=True)
     stub = STUB_BIN / "pw-record"
     stub.write_text(f'#!/bin/sh\nfor arg; do out="$arg"; done\n'
                     f'exec python3 {FAKE_RECORDER} --mode {mode} "$out"\n')
@@ -128,7 +130,8 @@ def stub_recorder(mode: str):
     run("systemctl", "--user", "daemon-reload")
     run("systemctl", "--user", "restart", "votype")
     try:
-        yield daemon_is("idle", 20) and service_path().startswith(f"{STUB_BIN}:")
+        yield (daemon_is("idle", 20) and service_path().startswith(f"{STUB_BIN}:")
+               and os.access(stub, os.X_OK))
     finally:
         STUB_DROPIN.unlink()
         run("systemctl", "--user", "daemon-reload")
@@ -396,6 +399,8 @@ class Gate:
         with stub_recorder(mode) as idle, notifications_sent() as sent:
             self.check(f"stub_recorder_{mode}_on_daemon_path", idle, service_path(), required=True)
             r = self.hotkey_recording(marker, play=False)
+            self.check(f"stub_recorder_{mode}_recorded_not_pw_record", not r["recorder"], r["recorder"],
+                       required=True)
             wait(lambda: '"Votype"' in sent(), 5)
             notified = sent()
         r["orphans"] = stub_recorders()
