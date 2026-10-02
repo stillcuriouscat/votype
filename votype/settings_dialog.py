@@ -6,6 +6,7 @@ saving go through model_picker, which uses the same store as the CLI.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import gi
@@ -15,7 +16,6 @@ from gi.repository import GLib, Gtk  # noqa: E402 - must follow require_version
 
 from votype import model_picker, settings  # noqa: E402
 from votype.config import ConfigRoot  # noqa: E402
-from votype.model_picker import PickerState  # noqa: E402
 
 BORDER_PX = 12
 SPACING_PX = 8
@@ -32,8 +32,12 @@ class SettingsDialog:
         self._window.set_border_width(BORDER_PX)
         self._window.set_resizable(False)
         self._window.connect("destroy", self._closed)
+        self._polish = Gtk.Switch(halign=Gtk.Align.START)
+        self._polish.connect("notify::active", lambda _switch, _param: self._refresh_buttons())
         self._combo = Gtk.ComboBoxText()
         self._combo.connect("changed", lambda _combo: self._refresh_buttons())
+        self._asr_combo = Gtk.ComboBoxText()
+        self._asr_combo.connect("changed", lambda _combo: self._refresh_buttons())
         self._message = Gtk.Label(xalign=0)
         self._message.set_line_wrap(True)
         self._message.set_max_width_chars(60)
@@ -50,9 +54,13 @@ class SettingsDialog:
 
     def _layout(self, close: Gtk.Button) -> Gtk.Box:
         grid = Gtk.Grid(row_spacing=SPACING_PX, column_spacing=SPACING_PX)
-        grid.attach(Gtk.Label(label="Polishing model", xalign=0), 0, 0, 1, 1)
-        grid.attach(self._combo, 1, 0, 1, 1)
-        for row, key in enumerate(settings.URL_KEYS, start=1):
+        grid.attach(Gtk.Label(label="Polish", xalign=0), 0, 0, 1, 1)
+        grid.attach(self._polish, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Polishing model", xalign=0), 0, 1, 1, 1)
+        grid.attach(self._combo, 1, 1, 1, 1)
+        grid.attach(Gtk.Label(label="ASR when Polish is off", xalign=0), 0, 2, 1, 1)
+        grid.attach(self._asr_combo, 1, 2, 1, 1)
+        for row, key in enumerate(settings.URL_KEYS, start=3):
             grid.attach(Gtk.Label(label=key, xalign=0), 0, row, 1, 1)
             grid.attach(self._url_labels[key], 1, row, 1, 1)
         note = Gtk.Label(label="Service URLs are changed with `votype settings set`.", xalign=0)
@@ -65,7 +73,7 @@ class SettingsDialog:
             box.pack_start(widget, False, False, 0)
         return box
 
-    def _apply(self, state: PickerState) -> bool:
+    def _apply(self, state: model_picker.PickerState) -> bool:
         """Show a state. Runs on the GTK main thread (via GLib.idle_add for fetched states)."""
         if self._destroyed:  # closed before the fetch finished
             return GLib.SOURCE_REMOVE
@@ -77,28 +85,43 @@ class SettingsDialog:
             self._combo.append_text(model)
         if state.selected_index is not None:
             self._combo.set_active(state.selected_index)
+        self._asr_combo.remove_all()
+        for choice in state.asr_choices:
+            self._asr_combo.append(choice.key, model_picker.asr_choice_text(choice))
+        if state.selected_asr_index is not None:
+            self._asr_combo.set_active(state.selected_asr_index)
+        self._polish.set_active(state.polish_enabled)
         if state.loading:
             self._message.set_text(model_picker.LOADING_MESSAGE)
         elif state.error:
             self._message.set_markup(f"<b>Error:</b> {GLib.markup_escape_text(state.error)}")
         else:
-            self._message.set_text(f"Current: {state.current_model}")
-        self._combo.set_sensitive(state.can_save)
+            self._message.set_text(model_picker.current_message(state))
         self._refresh_buttons()
         return GLib.SOURCE_REMOVE
 
     def _refresh_buttons(self) -> None:
-        self._save.set_sensitive(self._state.can_save and self._combo.get_active_text() is not None)
+        polish_on = self._polish.get_active()
+        self._polish.set_sensitive(not self._state.loading)
+        self._combo.set_sensitive(polish_on and self._state.can_save)  # greyed out, the stored model is kept
+        self._asr_combo.set_sensitive(not polish_on and self._state.can_save_polish_off)
+        if polish_on:
+            ready = self._state.can_save and self._combo.get_active_text() is not None
+        else:
+            ready = self._state.can_save_polish_off and self._asr_combo.get_active_id() is not None
+        self._save.set_sensitive(ready)
 
     def _on_save(self, _button: Gtk.Button) -> None:
         try:
-            updated = model_picker.save(self._root, self._state, self._combo.get_active_text())
+            updated = model_picker.save(self._root, self._state, self._combo.get_active_text(),
+                                        polish_enabled=self._polish.get_active(),
+                                        single_asr=self._asr_combo.get_active_id())
         except settings.InvalidSettingError as exc:
             self._message.set_markup(f"<b>Error:</b> {GLib.markup_escape_text(str(exc))}")
             return
-        self._apply(PickerState(current_model=updated.polishing_model, urls=self._state.urls,
-                                models=self._state.models))
-        self._message.set_text(f"Saved. The next Recording uses {updated.polishing_model}.")
+        self._apply(replace(self._state, current_model=updated.polishing_model,
+                            polish_enabled=updated.polish_enabled, single_asr=updated.single_asr))
+        self._message.set_text(model_picker.saved_message(updated))
 
     def present(self) -> None:
         self._window.present()

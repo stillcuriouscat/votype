@@ -9,10 +9,11 @@ import uuid
 class ServiceError(Exception):
     """An external service (an ASR service or the Polishing endpoint) failed."""
 
-    def __init__(self, service: str, reason: str) -> None:
+    def __init__(self, service: str, reason: str, status: int | None = None) -> None:
         super().__init__(f"{service}: {reason}")
         self.service = service
         self.reason = reason
+        self.status = status  # the HTTP status code, when the service answered with an error
 
 
 def encode_multipart(fields: dict[str, str], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
@@ -56,7 +57,7 @@ def _send(service: str, request: urllib.request.Request, timeout_s: float) -> di
             raw = response.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
-        raise ServiceError(service, f"HTTP {exc.code} from {url}: {detail}") from exc
+        raise ServiceError(service, f"HTTP {exc.code} from {url}: {detail}", exc.code) from exc
     except (urllib.error.URLError, OSError) as exc:
         if _is_timeout(exc):
             raise ServiceError(service, f"no response within {timeout_s:g} s from {url}") from exc

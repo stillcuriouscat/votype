@@ -1,4 +1,4 @@
-"""User settings: the two ASR service URLs, the Polishing endpoint URL and the Polishing model.
+"""User settings: the ASR service URLs, the Polishing endpoint and model, Polish on/off and the single ASR.
 
 Stored in SQLite under the config root and shared by the CLI and the settings dialog.
 Every `load` reads the database afresh, so a change applies to the next Recording
@@ -24,17 +24,27 @@ PRIMARY_ASR = "primary-asr"
 SECONDARY_ASR = "secondary-asr"
 POLISHING_ENDPOINT = "polishing-endpoint"
 POLISHING_MODEL = "polishing-model"
+POLISH = "polish"
+SINGLE_ASR = "single-asr"
 URL_KEYS = (PRIMARY_ASR, SECONDARY_ASR, POLISHING_ENDPOINT)
-KEYS = (*URL_KEYS, POLISHING_MODEL)
+ASR_KEYS = (PRIMARY_ASR, SECONDARY_ASR)
+KEYS = (*URL_KEYS, POLISHING_MODEL, POLISH, SINGLE_ASR)
+POLISH_ON = "on"
+POLISH_OFF = "off"
 
 _FIELDS = {
     PRIMARY_ASR: "primary_asr",
     SECONDARY_ASR: "secondary_asr",
     POLISHING_ENDPOINT: "polishing_endpoint",
     POLISHING_MODEL: "polishing_model",
+    POLISH: "polish",
+    SINGLE_ASR: "single_asr",
 }
+# Settings with a fixed set of values; a stored value outside it (from another version) is ignored.
+_CHOICES = {POLISH: (POLISH_ON, POLISH_OFF), SINGLE_ASR: ASR_KEYS}
 BUSY_TIMEOUT_S = 10.0
 MODELS_TIMEOUT_S = 15.0
+ASR_MODELS_TIMEOUT_S = 5.0
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS settings ("
     "key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
@@ -47,9 +57,15 @@ class Settings:
     secondary_asr: str
     polishing_endpoint: str
     polishing_model: str
+    polish: str = POLISH_ON  # "off": each Recording goes to the single ASR only, no Polish
+    single_asr: str = PRIMARY_ASR  # the ASR service (a key of ASR_KEYS) used when Polish is off
 
     def get(self, key: str) -> str:
         return getattr(self, _FIELDS[key])
+
+    @property
+    def polish_enabled(self) -> bool:
+        return self.polish != POLISH_OFF
 
 
 DEFAULTS = Settings(
@@ -99,7 +115,10 @@ def load(root: ConfigRoot) -> Settings:
     with closing(_connect(root)) as db:
         db.execute(_SCHEMA)  # the file may exist before its first writer created the table
         rows = db.execute("SELECT key, value FROM settings").fetchall()
-    stored = {_FIELDS[key]: value for key, value in rows if key in _FIELDS}
+    stored = {
+        _FIELDS[key]: value for key, value in rows
+        if key in _FIELDS and (key not in _CHOICES or value in _CHOICES[key])
+    }
     return replace(DEFAULTS, **stored)
 
 
@@ -109,6 +128,34 @@ def set_url(root: ConfigRoot, key: str, url: str) -> Settings:
         raise InvalidSettingError(f"not a URL setting: {key!r} (expected one of {', '.join(URL_KEYS)})")
     _store(root, key, validate_url(url))
     return load(root)
+
+
+def validate_choice(key: str, value: str) -> str:
+    """Return `value` if it is allowed for the fixed-choice setting `key`, else raise InvalidSettingError."""
+    if value not in _CHOICES[key]:
+        raise InvalidSettingError(f"invalid {key} {value!r} (expected one of {', '.join(_CHOICES[key])})")
+    return value
+
+
+def set_polish(root: ConfigRoot, enabled: bool) -> Settings:
+    """Turn Polish on or off. The stored Polishing model is kept either way."""
+    _store(root, POLISH, POLISH_ON if enabled else POLISH_OFF)
+    return load(root)
+
+
+def set_single_asr(root: ConfigRoot, key: str) -> Settings:
+    """Choose the ASR service (primary-asr or secondary-asr) used alone when Polish is off."""
+    _store(root, SINGLE_ASR, validate_choice(SINGLE_ASR, key))
+    return load(root)
+
+
+def set_choice(root: ConfigRoot, key: str, value: str) -> Settings:
+    """Store a fixed-choice setting given as text (`polish on|off`, `single-asr <ASR key>`)."""
+    if key == POLISH:
+        return set_polish(root, validate_choice(POLISH, value) == POLISH_ON)
+    if key == SINGLE_ASR:
+        return set_single_asr(root, value)
+    raise InvalidSettingError(f"not a choice setting: {key!r}")
 
 
 def set_polishing_model(root: ConfigRoot, model: str, available: Iterable[str]) -> Settings:
@@ -130,6 +177,36 @@ def list_polishing_models(endpoint: str, api_key: str) -> list[str]:
     if not isinstance(data, list) or not all(isinstance(m, dict) and isinstance(m.get("id"), str) for m in data):
         raise ServiceError(POLISHING_SERVICE_NAME, f"unexpected /models response: {str(reply)[:200]}")
     return [m["id"] for m in data]
+
+
+@dataclass(frozen=True)
+class AsrChoice:
+    """One configured ASR service as offered for Polish off.
+
+    `label` is the model id(s) the service reports on GET /models, or its base URL when it
+    reports none (whisper.cpp answers 404) or cannot be reached (then `error` says why).
+    """
+
+    key: str
+    url: str
+    label: str
+    error: str | None = None
+
+
+def _asr_choice(key: str, url: str) -> AsrChoice:
+    try:
+        reply = get(f"{key} service", f"{url.rstrip('/')}/models", {}, ASR_MODELS_TIMEOUT_S)
+    except ServiceError as exc:
+        return AsrChoice(key, url, url, None if exc.status == 404 else str(exc))
+    data = reply.get("data") if isinstance(reply, dict) else None
+    ids = [m["id"] for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)] \
+        if isinstance(data, list) else []
+    return AsrChoice(key, url, ", ".join(ids) or url)
+
+
+def list_asr_choices(current: Settings) -> list[AsrChoice]:
+    """The configured ASR services, labelled by what they report. Blocks on the network."""
+    return [_asr_choice(key, current.get(key)) for key in ASR_KEYS]
 
 
 def _connect(root: ConfigRoot) -> sqlite3.Connection:

@@ -106,9 +106,10 @@ def pipeline_transcriber(root: ConfigRoot, api_key_file: Path, notifier: Notifie
     """
 
     def transcribe(recording: Path, on_polishing: Callable[[], None]) -> str:
-        api_key = config.read_api_key(api_key_file)
-        pipeline_settings = pipeline.settings_from(settings.load(root), api_key)
-        reporter = failure_reporter(root, notifier, secrets=(api_key,))
+        current = settings.load(root)
+        api_key = config.read_api_key(api_key_file) if current.polish_enabled else ""
+        pipeline_settings = pipeline.settings_from(current, api_key)
+        reporter = failure_reporter(root, notifier, secrets=(api_key,) if api_key else ())
         return pipeline.run(recording, pipeline_settings, root, reporter=reporter,
                             on_polishing=on_polishing).final_text
 
