@@ -16,7 +16,9 @@
 #
 # Env: VOTYPE_GATE_FIXTURE (the WAV played in step 3), VOTYPE_GATE_REPLAY (JSON list of
 # {"wav", "ref"}; the typed text must match the fixture's ref), VOTYPE_GATE_PLAY_VOLUME (its paplay stream
-# volume, default 65536 = 100%; no host volume is ever changed), VOTYPE_RELEASES_DIR.
+# volume, default 65536 = 100%), VOTYPE_RELEASES_DIR. The only host volume change: the default
+# speaker is at 100% and unmuted while the fixture plays, then its exact volume and mute are
+# restored (voice_input-846.19 notes, "USER DECISION" 2026-10-02).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -84,17 +86,41 @@ gate_image() {
 GATE_ID=""
 SIDECAR_ID=""
 SERVICES_VOLUME=""
+SPEAKER=""
+
+# Exact default-sink state: "sink<TAB>raw volume per channel<TAB>mute".
+speaker_state() {
+    local sink
+    sink="$(pactl get-default-sink)"
+    printf '%s\t%s\t%s\n' "$sink" "$(pactl get-sink-volume "$sink" | grep -oE '[0-9]+ /' | tr -d ' /' | xargs)" \
+        "$(pactl get-sink-mute "$sink" | awk '{print $2}')"
+}
+
+# The smoke Recording raises the speaker to 100% and restores it itself (voice_input-846.19 notes,
+# "USER DECISION" 2026-10-02). If the container dies before it could, restore it from here.
+restore_speaker() {
+    local sink volumes mute
+    [ -n "$SPEAKER" ] && [ "$(speaker_state)" != "$SPEAKER" ] || return 0
+    IFS=$'\t' read -r sink volumes mute <<<"$SPEAKER"
+    # shellcheck disable=SC2086 # one raw volume per channel
+    pactl set-sink-volume "$sink" $volumes
+    pactl set-sink-mute "$sink" "$([ "$mute" = yes ] && echo 1 || echo 0)"
+    echo "speaker volume restored: $SPEAKER"
+}
 
 remove_containers() {
     [ -n "$GATE_ID" ] && docker rm -f "$GATE_ID" >/dev/null 2>&1 || true
     [ -n "$SIDECAR_ID" ] && docker rm -f "$SIDECAR_ID" >/dev/null 2>&1 || true
     [ -n "$SERVICES_VOLUME" ] && docker volume rm "$SERVICES_VOLUME" >/dev/null 2>&1 || true
     GATE_ID="" SIDECAR_ID="" SERVICES_VOLUME=""
+    restore_speaker
+    SPEAKER=""
 }
 
 # What the gate container shares with the host, and nothing else:
 #   - the host audio sockets: PulseAudio-protocol socket for paplay (the test's own stream, with
-#     its own application name and stream volume) and the PipeWire socket for pw-record. No
+#     its own application name) and pactl (the speaker at 100% only while the fixture plays, then
+#     restored exactly: voice_input-846.19 "USER DECISION"), and the PipeWire socket for pw-record. No
 #     audio server runs in the container, so the microphone is open only during a Recording.
 #   - 127.0.0.1:8040/8050/8317 (the two ASR services and the Polishing endpoint): the container
 #     has no network (--network none; --network host would also share the host's abstract Unix
@@ -153,6 +179,7 @@ desktop_test() {
     image="$(gate_image)"
     version="$(dpkg-deb -f "$deb" Version)"
     uid="$(id -u)"
+    SPEAKER="$(speaker_state)"
     trap remove_containers EXIT
     start_gate_container "$image" "$deb"
     echo "gate container ${GATE_ID:0:12} (image $image), sidecar ${SIDECAR_ID:0:12}"

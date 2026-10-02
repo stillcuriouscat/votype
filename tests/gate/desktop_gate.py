@@ -9,8 +9,8 @@ things are the host audio sockets and the loopback ports of the three services. 
   - systemd: start/status/restart (new MainPID)/stop of the packaged votype.service;
   - tray: one item registered with GNOME Shell; (Midscene) its menu's Settings... opens the dialog;
   - hotkey + real microphone: Super+R (xdotool -> gnome-shell -> gsd-media-keys -> votype toggle)
-    starts a Recording, the fixture is played through the host speakers (its own paplay stream;
-    no host volume is changed), Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
+    starts a Recording, the fixture is played through the host speakers (its own paplay stream; the
+    speaker is at 100% only meanwhile, then restored exactly), Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
   - the settings dialog flow (tests/gui/settings-dialog.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it.
 Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/deploy.
@@ -28,6 +28,7 @@ import subprocess
 import sys
 import time
 import wave
+from contextlib import contextmanager
 from pathlib import Path
 
 RESULTS = Path("/tmp/gate-results")
@@ -113,6 +114,33 @@ def training_rows() -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def pactl(*args: str) -> str:
+    return run("pactl", *args, PULSE_SERVER=PULSE_SERVER).stdout.strip()
+
+
+def sink_state() -> tuple[str, tuple[str, ...], str]:
+    """(default sink, raw volume per channel, mute) of the host."""
+    sink = pactl("get-default-sink")
+    volumes = tuple(re.findall(r"(\d+) /\s*\d+%", pactl("get-sink-volume", sink)))
+    return sink, volumes, pactl("get-sink-mute", sink).split()[-1]
+
+
+@contextmanager
+def speaker_at_full_volume():
+    """The default speaker at 100% and unmuted while the fixture plays, then exactly the previous
+    volume and mute again, also on failure. The user decided this (voice_input-846.19 notes,
+    "USER DECISION" 2026-10-02); it is the gate's only change to a host volume."""
+    before = sink_state()
+    sink, volumes, mute = before
+    try:
+        pactl("set-sink-mute", sink, "0")
+        pactl("set-sink-volume", sink, "100%")
+        yield before
+    finally:
+        pactl("set-sink-volume", sink, *volumes)
+        pactl("set-sink-mute", sink, "1" if mute == "yes" else "0")
+
+
 def cer(ref: str, out: str) -> float:
     """Character error rate, ignoring whitespace, punctuation and case (1.0 when ref is empty)."""
     a, b = (re.sub(r"[\s\W_]+", "", text.lower()) for text in (ref, out))
@@ -150,6 +178,7 @@ class Gate:
         self.results: dict[str, tuple[bool, str]] = {}
         self.vision_calls = 0
         self.kitty_socket = ""
+        self.speaker: tuple = ()
 
     def check(self, name: str, ok: bool, detail: str = "", required: bool = False) -> None:
         self.results[name] = (bool(ok), str(detail)[:300])
@@ -259,10 +288,12 @@ class Gate:
         recorder = recorders()
         time.sleep(0.5)
         if play:
-            # Its own stream identity: the host's WirePlumber remembers stream volumes per
-            # application, so this stream can never change how the user's own paplay sounds.
-            run("paplay", f"--volume={PLAY_VOLUME}", f"--property=application.name={PLAY_IDENTITY}",
-                f"--property=media.name={PLAY_IDENTITY}", str(FIXTURE), timeout=120, PULSE_SERVER=PULSE_SERVER)
+            with speaker_at_full_volume() as before:
+                self.speaker = before
+                # Its own stream identity: the host's WirePlumber remembers stream volumes per
+                # application, so this stream can never change how the user's own paplay sounds.
+                run("paplay", f"--volume={PLAY_VOLUME}", f"--property=application.name={PLAY_IDENTITY}",
+                    f"--property=media.name={PLAY_IDENTITY}", str(FIXTURE), timeout=120, PULSE_SERVER=PULSE_SERVER)
         time.sleep(1.0)
         run("xdotool", "key", "super+r")
         idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
@@ -279,6 +310,8 @@ class Gate:
         self.check("hotkey_super_r_starts_recording", r["recording"] and len(r["recorder"]) == 1, r["recorder"])
         self.check("hotkey_super_r_stops_back_to_idle_no_orphan", r["idle"] and not r["orphans"], r["orphans"])
         row = r["rows"][-1] if r["rows"] else {}
+        self.check("speaker_restored_after_smoke", bool(self.speaker) and sink_state() == self.speaker,
+                   f"{self.speaker}")
         error_rate = cer(FIXTURE_REF, r["typed"])
         self.check("real_mic_fixture_text_typed_into_kitty", bool(FIXTURE_REF) and error_rate <= MAX_SMOKE_CER,
                    f"CER={error_rate:.2f} (max {MAX_SMOKE_CER}) typed={r['typed'][:100]!r} "

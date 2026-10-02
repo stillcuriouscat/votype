@@ -114,7 +114,7 @@ Each run makes 1 Polish call and at most 40 Midscene vision calls, and stops at 
 
 The container shares only what `scripts/deploy` lists in one comment:
 
-- the host's PulseAudio-protocol and PipeWire sockets. The fixture plays as its own `paplay` stream, named `votype-gate-smoke`, and no host volume is changed. No audio server runs in the container, so the microphone is open only during a Recording.
+- the host's PulseAudio-protocol and PipeWire sockets. The fixture plays as its own `paplay` stream, named `votype-gate-smoke`. The default speaker is set to 100% and unmuted only while the fixture plays, then its exact volume and mute are restored (also on failure); this is the only host volume change. No audio server runs in the container, so the microphone is open only during a Recording.
 - `127.0.0.1:8040/8050/8317`, through a socat sidecar. The gate container itself has `--network none`, because `--network host` would also share the host's abstract Unix sockets (X11, D-Bus).
 - read-only: the .deb, `tests/`, the fixture and the API key file.
 
