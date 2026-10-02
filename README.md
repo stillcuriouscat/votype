@@ -81,6 +81,7 @@ Votype ships as one `Architecture: all` .deb with no bundled Python libraries: e
 ```bash
 scripts/build-deb.sh                          # -> dist/votype_<version>_all.deb (needs a clean checkout)
 scripts/run-candidate.sh dist/votype_<version>_all.deb status   # run it without installing
+scripts/verify-deb-lifecycle.sh               # install/upgrade/downgrade/remove in a clean ubuntu:24.04 container
 ```
 
 The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`.
