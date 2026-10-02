@@ -1,0 +1,61 @@
+# Votype
+
+Global voice typing for Linux: the user presses a hotkey, speaks, and the polished text is typed into the focused window. Votype only orchestrates: it sends each Recording to two ASR services at once, sends the Transcript to the Polishing endpoint, and types the result. When any of them fails, Votype reports the error; it does not retry, fall back to another service, or keep services alive. Two exceptions keep text flowing: when the secondary ASR service fails, Votype polishes the primary text alone; when Polish fails, Votype types the primary text. Both still report the error.
+
+## Language
+
+### Voice pipeline
+
+**Recording**:
+One audio capture, from the first hotkey press to the second.
+_Avoid_: clip, session
+
+**Transcript**:
+The pair of texts the two ASR services return for one Recording: the primary (Chinese-strong) and the secondary (English-strong).
+_Avoid_: ASR output, raw text
+
+**ASR service**:
+An external service, reached by base URL, that turns a Recording into text. Votype uses two: the primary and the secondary. Their base URLs are user settings, changeable from the CLI. Keeping it running is the service's own job, not Votype's.
+_Avoid_: ASR backend, ASR module, local model
+
+**ASR model**:
+The weights an ASR service runs. Owned and downloaded by the ASR service, never by Votype.
+_Avoid_: model (on its own), speech model, weights
+
+**Polish**:
+Turning a Transcript into the final text with a single request to the Polishing endpoint.
+_Avoid_: post-processing, PP, merge, fix
+
+**Polishing model**:
+The model name, chosen from those the Polishing endpoint offers, that performs Polish. Switchable from both the CLI and the settings dialog.
+_Avoid_: post-processor, preset, LLM
+
+**Polishing endpoint**:
+The OpenAI-compatible base URL that serves Polishing models. An external dependency, not part of this project.
+_Avoid_: proxy, tunnel, backend
+
+**Term list**:
+Hand-maintained spellings of names and jargon given to every Polish request.
+_Avoid_: vocab, glossary, hotwords
+
+**Training data**:
+The user's Recordings and the per-Recording log of Transcripts and final text, kept for future model training.
+_Avoid_: logs, history
+
+### Release lifecycle
+
+**Production**:
+The installed package the user runs daily through the hotkey, together with its configuration and Training data.
+_Avoid_: live, prod daemon, deployed copy
+
+**Development**:
+The source checkout and anything run from it. Never touches Production.
+_Avoid_: dev environment, workspace
+
+**Candidate**:
+A built package that is not yet installed, run in isolation for the final end-to-end test.
+_Avoid_: staging, test daemon, release
+
+**Deploy**:
+Installing a Candidate that passed its end-to-end test as the new Production. Only the user triggers it.
+_Avoid_: promote, release, cut over
