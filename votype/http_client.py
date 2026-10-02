@@ -38,7 +38,16 @@ def encode_multipart(fields: dict[str, str], files: dict[str, tuple[str, bytes, 
 
 def post(service: str, url: str, body: bytes, headers: dict[str, str], timeout_s: float) -> dict:
     """POST once (no retry) and return the decoded JSON response, or raise ServiceError."""
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    return _send(service, urllib.request.Request(url, data=body, headers=headers, method="POST"), timeout_s)
+
+
+def get(service: str, url: str, headers: dict[str, str], timeout_s: float) -> dict:
+    """GET once (no retry) and return the decoded JSON response, or raise ServiceError."""
+    return _send(service, urllib.request.Request(url, headers=headers, method="GET"), timeout_s)
+
+
+def _send(service: str, request: urllib.request.Request, timeout_s: float) -> dict:
+    url = request.full_url
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
             raw = response.read()

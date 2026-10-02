@@ -7,11 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from votype import training_data
+from votype import config, training_data
 from votype.asr import AsrService, transcribe
 from votype.audio import trim_leading_clipping
 from votype.config import ConfigRoot
-from votype.polish import PolishingSettings, Transcript, polish
+from votype.polish import PolishingSettings, Transcript, default_system_prompt, polish
+from votype.settings import Settings
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,17 @@ class PipelineSettings:
     secondary: AsrService
     polishing: PolishingSettings
     system_prompt: str
+
+
+def settings_from(user_settings: Settings, api_key: str) -> PipelineSettings:
+    """Pipeline settings for one Recording from the user settings (load them fresh per Recording)."""
+    return PipelineSettings(
+        primary=AsrService("primary ASR service", user_settings.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL),
+        secondary=AsrService("secondary ASR service", user_settings.secondary_asr,
+                             config.DEFAULT_SECONDARY_ASR_MODEL),
+        polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key),
+        system_prompt=default_system_prompt(),
+    )
 
 
 @dataclass(frozen=True)
