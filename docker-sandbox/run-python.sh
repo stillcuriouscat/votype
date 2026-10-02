@@ -1,18 +1,10 @@
-#!/bin/bash
-# Run Python scripts in sandbox (least privilege principle)
+#!/usr/bin/env bash
+# Run a Python command inside the Docker sandbox (see lib.sh for the guarantees).
+#
+# Usage: docker-sandbox/run-python.sh [python-args...]
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-cd "$(dirname "$0")/.."
-
-docker run --rm -it \
-  --user sandbox \
-  -v "$(pwd)":/workspace:ro \
-  --network none \
-  --memory=2g \
-  --cpus=2 \
-  --pids-limit=100 \
-  --cap-drop=ALL \
-  --security-opt=no-new-privileges:true \
-  --read-only \
-  --tmpfs /tmp:rw,noexec,nosuid,size=100m \
-  voice-input-sandbox \
-  python "$@"
+sandbox_check_docker
+image="$(sandbox_image)"
+sandbox_run "$image" --interactive --tty -- python "$@"

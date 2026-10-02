@@ -1,0 +1,63 @@
+# Shared helpers for the Docker test sandbox. Source this file; do not execute it.
+#
+# The sandbox guarantees tests cannot reach Production state
+# (~/.config/voice-input, ~/.local/share/voice-input, the running daemon/socket):
+#   - non-root user, read-only root filesystem, source mounted read-only
+#   - no network (loopback only), all capabilities dropped, no-new-privileges
+#   - no host home/config mounts; the only writable path is a tmpfs at /tmp
+
+SANDBOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SANDBOX_DIR/.." && pwd)"
+SANDBOX_IMAGE_NAME="votype-test-sandbox"
+
+sandbox_die() {
+    echo "sandbox: $*" >&2
+    exit 1
+}
+
+sandbox_check_docker() {
+    command -v docker >/dev/null 2>&1 || sandbox_die "docker is not installed"
+    docker info >/dev/null 2>&1 \
+        || sandbox_die "cannot reach the docker daemon (is it running, and is $(id -un) in the 'docker' group?)"
+}
+
+# Print the image tag, building it first if the Dockerfile/requirements changed.
+sandbox_image() {
+    local hash image
+    hash="$(cat "$SANDBOX_DIR/Dockerfile" "$SANDBOX_DIR/requirements.txt" | sha256sum | cut -c1-12)"
+    image="$SANDBOX_IMAGE_NAME:$hash"
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        echo "sandbox: building $image" >&2
+        docker build --quiet --tag "$image" "$SANDBOX_DIR" >&2 \
+            || sandbox_die "image build failed"
+    fi
+    echo "$image"
+}
+
+# Run a command in the sandbox:
+#   sandbox_run <image> [extra-docker-run-args...] -- <cmd...>
+sandbox_run() {
+    local image="$1"
+    shift
+    local extra=()
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        extra+=("$1")
+        shift
+    done
+    [ "${1:-}" = "--" ] && shift
+    docker run --rm \
+        --user sandbox \
+        --network none \
+        --cap-drop=ALL \
+        --security-opt=no-new-privileges:true \
+        --read-only \
+        --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+        --memory=2g \
+        --cpus=2 \
+        --pids-limit=256 \
+        --env PYTHONDONTWRITEBYTECODE=1 \
+        --volume "$REPO_ROOT":/workspace:ro \
+        --workdir /workspace \
+        "${extra[@]}" \
+        "$image" "$@"
+}
