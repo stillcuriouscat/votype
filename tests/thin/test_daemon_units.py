@@ -1,0 +1,171 @@
+"""Unit tests for daemon building blocks: socket naming, channel, retention, recorder."""
+
+import os
+import socket
+import sys
+from pathlib import Path
+
+import pytest
+
+from votype import daemon, recordings
+from votype.config import ConfigRoot, PRODUCTION_CONFIG_ROOT
+from votype.recorder import RecorderError, SubprocessRecorder
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+# --- socket name ------------------------------------------------------------------
+
+def test_socket_name_is_abstract_and_hashed(tmp_path):
+    name = daemon.socket_name(tmp_path)
+
+    assert name.startswith("\0votype-")
+    suffix = name.removeprefix("\0votype-")
+    assert len(suffix) == 16
+    int(suffix, 16)
+
+
+def test_socket_name_follows_realpath(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+
+    assert daemon.socket_name(link) == daemon.socket_name(real)
+    assert daemon.socket_name(real) != daemon.socket_name(tmp_path / "other")
+
+
+def test_production_and_test_roots_never_share_a_socket(tmp_path):
+    assert daemon.socket_name(PRODUCTION_CONFIG_ROOT.expanduser()) != daemon.socket_name(tmp_path)
+
+
+def test_bind_twice_raises_already_running(tmp_path):
+    first = daemon.bind_socket(tmp_path)
+    try:
+        with pytest.raises(daemon.DaemonAlreadyRunning):
+            daemon.bind_socket(tmp_path)
+    finally:
+        first.close()
+    daemon.bind_socket(tmp_path).close()  # released on close
+
+
+def test_send_command_without_daemon_raises(tmp_path):
+    with pytest.raises(daemon.DaemonNotRunning):
+        daemon.send_command(tmp_path, "status")
+
+
+# --- channel ----------------------------------------------------------------------
+
+def test_development_root_is_labelled_dev(tmp_path):
+    root = ConfigRoot(tmp_path)
+
+    assert root.channel == "development"
+    assert root.display_name == "Votype (dev)"
+
+
+def test_production_root_is_labelled_plain(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = ConfigRoot(PRODUCTION_CONFIG_ROOT.expanduser())
+
+    assert root.channel == "production"
+    assert root.display_name == "Votype"
+
+
+# --- recordings -------------------------------------------------------------------
+
+def _recording(root: Path, name: str, size: int, mtime: int) -> Path:
+    path = root / name
+    path.write_bytes(b"\0" * size)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_new_recording_path_is_timestamped_and_unique(tmp_path):
+    first = recordings.new_recording_path(tmp_path)
+    first.write_bytes(b"x")
+    second = recordings.new_recording_path(tmp_path)
+
+    assert first.parent == tmp_path and first.name.startswith("recording_") and first.suffix == ".wav"
+    assert second != first
+    assert second.name.startswith("recording_")
+
+
+def test_retention_keeps_everything_under_cap(tmp_path):
+    paths = [_recording(tmp_path, f"recording_{i}.wav", 100, 1000 + i) for i in range(3)]
+
+    recordings.enforce_retention(tmp_path, max_total_bytes=300)
+
+    assert all(p.exists() for p in paths)
+
+
+def test_retention_deletes_oldest_first_until_under_cap(tmp_path):
+    oldest = _recording(tmp_path, "recording_b.wav", 100, 1000)
+    middle = _recording(tmp_path, "recording_a.wav", 100, 2000)
+    newest = _recording(tmp_path, "recording_c.wav", 100, 3000)
+    other = _recording(tmp_path, "transcriptions.csv", 1000, 500)
+
+    recordings.enforce_retention(tmp_path, max_total_bytes=250)
+
+    assert not oldest.exists()
+    assert middle.exists() and newest.exists() and other.exists()
+
+
+def test_default_cap_is_ten_gib():
+    assert daemon.MAX_RECORDING_BYTES == 10 * 1024 ** 3
+
+
+# --- recorder -----------------------------------------------------------------------
+
+FAKE_RECORDER = [sys.executable, "-m", "tests.thin.fake_recorder"]
+
+
+@pytest.fixture
+def in_repo(monkeypatch):
+    monkeypatch.chdir(REPO_ROOT)
+
+
+def test_recorder_writes_file_and_stops(in_repo, tmp_path):
+    output = tmp_path / "out.wav"
+
+    active = SubprocessRecorder(FAKE_RECORDER).start(output)
+    active.stop()
+
+    assert output.stat().st_size > 44
+    with pytest.raises(ProcessLookupError):
+        os.kill(active.pid, 0)
+
+
+def test_recorder_start_failure_raises_with_reason(in_repo, tmp_path):
+    with pytest.raises(RecorderError, match="no microphone"):
+        SubprocessRecorder(FAKE_RECORDER + ["--fail"]).start(tmp_path / "out.wav")
+
+
+def test_missing_recorder_binary_raises(tmp_path):
+    with pytest.raises(RecorderError, match="not found"):
+        SubprocessRecorder(["votype-no-such-recorder"]).start(tmp_path / "out.wav")
+
+
+def test_recorder_ignoring_sigterm_is_killed(tmp_path):
+    stubborn = [sys.executable, "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+
+    active = SubprocessRecorder(stubborn, stop_timeout_s=0.5).start(tmp_path / "out.wav")
+    active.stop()
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(active.pid, 0)
+
+
+def test_status_reply_rejects_other_users(tmp_path, monkeypatch):
+    """Abstract sockets have no file permissions, so the daemon checks the peer uid itself."""
+    listener = daemon.bind_socket(tmp_path)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.connect(daemon.socket_name(tmp_path))
+        connection, _ = listener.accept()
+        monkeypatch.setattr(os, "getuid", lambda: os.geteuid() + 1)
+        assert daemon.peer_is_same_user(connection) is False
+        connection.close()
+    finally:
+        client.close()
+        listener.close()

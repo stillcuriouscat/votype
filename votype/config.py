@@ -10,6 +10,8 @@ from pathlib import Path
 
 CONFIG_ROOT_ENV = "VOTYPE_ROOT"
 DEVELOPMENT_CONFIG_ROOT = Path("~/.config/votype-dev")
+PRODUCTION_CONFIG_ROOT = Path("~/.config/voice-input")
+PRODUCT_NAME = "Votype"
 
 DEFAULT_PRIMARY_ASR_URL = "http://127.0.0.1:8040/v1"
 DEFAULT_PRIMARY_ASR_MODEL = "sensevoice-small"
@@ -47,6 +49,17 @@ class ConfigRoot:
     @property
     def settings_db(self) -> Path:
         return self.path / "settings.db"
+
+    @property
+    def channel(self) -> str:
+        """"production" for the Production config root, "development" for any other root."""
+        production = os.path.realpath(PRODUCTION_CONFIG_ROOT.expanduser())
+        return "production" if os.path.realpath(self.path) == production else "development"
+
+    @property
+    def display_name(self) -> str:
+        """Tray and notification name, so a Development daemon is never mistaken for Production."""
+        return PRODUCT_NAME if self.channel == "production" else f"{PRODUCT_NAME} (dev)"
 
 
 def read_api_key(path: Path) -> str:

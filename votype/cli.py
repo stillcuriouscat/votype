@@ -1,14 +1,17 @@
 """Command line interface. Each feature adds its own subcommand via a `_add_<name>` function."""
 
 import argparse
+import logging
 import sqlite3
 import sys
 import wave
 from dataclasses import replace
 from pathlib import Path
 
-from votype import config, pipeline, settings
+from votype import config, daemon, pipeline, settings
+from votype.desktop import NotifySendNotifier, XdotoolTyper
 from votype.http_client import ServiceError
+from votype.recorder import SubprocessRecorder
 
 
 def _add_transcribe(subparsers: argparse._SubParsersAction) -> None:
@@ -88,6 +91,62 @@ def _run_settings_models(args: argparse.Namespace, config_root: config.ConfigRoo
     return 0
 
 
+def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser("daemon", help="run the daemon (tray icon, hotkey toggle); one per config root")
+    parser.add_argument("--no-tray", action="store_true", help="run without the GTK tray icon")
+    _add_api_key_file(parser)
+    parser.set_defaults(handler=_run_daemon)
+    subparsers.add_parser("toggle", help="start a Recording, or stop it and type the text").set_defaults(
+        handler=_run_toggle)
+    subparsers.add_parser("status", help="show the daemon state and the Polishing model").set_defaults(
+        handler=_run_status)
+
+
+def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        listener = daemon.bind_socket(config_root.path)  # before anything else: a second daemon exits here
+    except daemon.DaemonAlreadyRunning as exc:
+        print(f"votype: {exc}", file=sys.stderr)
+        return 1
+    config.read_api_key(args.api_key_file)  # fail fast; it is re-read for every Recording
+    notifier = NotifySendNotifier(config_root.display_name)
+    components = daemon.Components(
+        recorder=SubprocessRecorder(),
+        transcriber=daemon.pipeline_transcriber(config_root, args.api_key_file, notifier),
+        typer=XdotoolTyper(),
+        notifier=notifier,
+        polishing_model=daemon.stored_polishing_model(config_root),
+    )
+    core = daemon.Daemon(config_root, components)
+    if args.no_tray:
+        return daemon.serve(listener, core, daemon.wait_for_termination_signal)
+    # Imported here on purpose: gi and a display are only needed with the tray,
+    # so `--no-tray` and the test sandbox work without them.
+    from votype.tray import Tray
+    return daemon.serve(listener, core, Tray(core).run)
+
+
+def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    reply = daemon.send_command(config_root.path, "toggle")
+    print(reply.get("message", reply.get("status")))
+    return 0 if reply.get("ok") else 1
+
+
+def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    print(f"root={config_root.path} channel={config_root.channel} "
+          f"socket={daemon.printable_socket_name(config_root.path)}")
+    try:
+        reply = daemon.send_command(config_root.path, "status")
+    except daemon.DaemonNotRunning:
+        print("Daemon: not running (start it with `votype daemon`)")
+        print(f"Polishing model: {settings.load(config_root).polishing_model}")
+        return 1
+    print(f"Daemon: {reply['status']}")
+    print(f"Polishing model: {reply['polishing_model']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="votype", description="Global voice typing for Linux.")
     parser.add_argument("--root", type=Path, default=None,
@@ -95,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_transcribe(subparsers)
     _add_settings(subparsers)
+    _add_daemon(subparsers)
     return parser
 
 
@@ -103,6 +163,6 @@ def main(argv: list[str] | None = None) -> int:
     config_root = config.ConfigRoot(config.resolve_config_root(args.root))
     try:
         return args.handler(args, config_root)
-    except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error) as exc:
+    except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error, daemon.DaemonNotRunning) as exc:
         print(f"votype: {exc}", file=sys.stderr)
     return 1
