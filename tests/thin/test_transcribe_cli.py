@@ -13,7 +13,8 @@ from tests.thin.conftest import asr_reply, polish_reply, square, tone, write_wav
 from votype import cli
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor"]
+CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
+              "failed_step"]
 
 
 @pytest.fixture
@@ -106,9 +107,9 @@ def test_appends_csv_row_with_transcript_and_final_text(services, recording, con
     rows = read_rows(config_root / "transcriptions.csv")
     assert rows[0] == CSV_HEADER
     assert len(rows) == 2
-    _timestamp, audio_path, primary_asr, secondary_asr, polished, model = rows[1]
+    _timestamp, audio_path, primary_asr, secondary_asr, polished, model, failed_step = rows[1]
     assert Path(audio_path) == recording.resolve()
-    assert (primary_asr, secondary_asr, polished, model) == ("主", "second", "终。", "gpt-x")
+    assert (primary_asr, secondary_asr, polished, model, failed_step) == ("主", "second", "终。", "gpt-x", "")
 
 
 def test_csv_is_appended_not_rebuilt(services, recording, config_root, api_key_file):
@@ -132,8 +133,8 @@ def test_length_guard_fails_polish(services, recording, config_root, api_key_fil
     exit_code = run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
 
     captured = capsys.readouterr()
-    assert exit_code != 0
-    assert captured.out == ""
+    assert exit_code == 0
+    assert captured.out.strip() == "短句"  # Polish failed: the primary text is the output
     assert "length guard" in captured.err.lower()
     assert "test-secret-key" not in captured.err
 

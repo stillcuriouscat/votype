@@ -41,6 +41,10 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
         system_prompt=default_system_prompt(),
     )
     result = pipeline.run(args.recording, settings, config_root)
+    for failure in result.failures:
+        print(f"votype: {failure.message}", file=sys.stderr)
+    if not result.has_output:
+        return 1
     print(result.final_text)
     return 0
 

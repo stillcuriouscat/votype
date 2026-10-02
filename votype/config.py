@@ -39,3 +39,7 @@ class ConfigRoot:
     @property
     def training_csv(self) -> Path:
         return self.path / "transcriptions.csv"
+
+    @property
+    def error_log(self) -> Path:
+        return self.path / "errors.log"
