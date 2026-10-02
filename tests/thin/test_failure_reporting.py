@@ -218,6 +218,23 @@ def test_secondary_and_polish_fail_outputs_primary(fake_service, recording, conf
     assert read_rows(config_root / "transcriptions.csv")[1][-2:] == ["test-model", "secondary_asr+polish"]
 
 
+@pytest.mark.parametrize("silence", ["", "  \n"])
+def test_silent_recording_types_nothing_and_reports_nothing(silence, fake_service, recording, config_root,
+                                                            api_key_file, notifications, capsys):
+    primary = fake_service(asr_reply(silence))
+    secondary = fake_service(asr_reply("you"))
+    polishing = fake_service(polish_reply("润色。"))
+
+    exit_code = run_cli(recording, config_root, api_key_file, primary.base_url, secondary.base_url,
+                        polishing.base_url)
+
+    assert exit_code == 0
+    assert capsys.readouterr().out.strip() == ""
+    assert notifications == []
+    assert polishing.requests == []
+    assert read_rows(config_root / "transcriptions.csv")[1][-3:] == ["", "test-model", ""]
+
+
 # --- success, secrets, log, CSV compatibility --------------------------------------------------
 
 def test_success_sends_no_notification(fake_service, recording, config_root, api_key_file, notifications):

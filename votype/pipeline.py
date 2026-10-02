@@ -125,6 +125,7 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     final_text = ""
     if primary_text is not None:
         transcript = Transcript(primary=primary_text, secondary=secondary_text)
+    if primary_text is not None and primary_text.strip():  # silence: nothing to polish or type
         final_text, polish_failure = _polish_or_primary(settings, transcript, reporter)
         if polish_failure is not None:
             failures.append(polish_failure)
