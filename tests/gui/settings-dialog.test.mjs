@@ -7,7 +7,7 @@ import { modelCalls, modelName, QuotaStop } from './model.mjs';
 import { agentForComputer } from '@midscene/computer';
 import { cli, makeRoot, openDialog, settingsShow, unusedPortUrl } from './votype.mjs';
 
-const SETTLE_MS = 500; // let GTK repaint after a click before the next screenshot
+const SETTLE_MS = 1000; // let GTK repaint (and settle a popup menu) after a click before the next screenshot
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 const root = makeRoot();
@@ -21,7 +21,7 @@ async function step(name, body) {
     await body();
     results.push({ name, ok: true, ms: Date.now() - started });
   } catch (error) {
-    results.push({ name, ok: false, ms: Date.now() - started, error: error.message.split('\n')[0] });
+    results.push({ name, ok: false, ms: Date.now() - started, error: error.message.replace(/\s+/g, ' ').slice(0, 300) });
     throw error;
   }
 }
