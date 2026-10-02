@@ -1,7 +1,6 @@
 """Shared fixtures for the votype package tests.
 
-Run them in the Docker sandbox, which also sets ``--confcutdir=tests/thin``
-so the legacy ``tests/conftest.py`` is never loaded:
+Run them in the Docker sandbox:
 
     docker-sandbox/run-tests.sh
 """

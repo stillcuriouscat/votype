@@ -61,7 +61,7 @@ def test_suite_leaves_production_config_untouched(tmp_path):
     env["HOME"] = str(home)
 
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "tests/thin", "--confcutdir=tests/thin", "-q",
+        [sys.executable, "-m", "pytest", "tests/thin", "-q",
          "-p", "no:cacheprovider", "-k", "not test_suite_leaves_production_config_untouched"],
         cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=300,
     )
