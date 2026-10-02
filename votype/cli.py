@@ -39,6 +39,10 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
                             **{name: value for name, value in overrides.items() if value is not None})
     pipeline_settings = pipeline.settings_from(user_settings, config.read_api_key(args.api_key_file))
     result = pipeline.run(args.recording, pipeline_settings, config_root)
+    for failure in result.failures:
+        print(f"votype: {failure.message}", file=sys.stderr)
+    if not result.has_output:
+        return 1
     print(result.final_text)
     return 0
 

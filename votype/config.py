@@ -41,6 +41,10 @@ class ConfigRoot:
         return self.path / "transcriptions.csv"
 
     @property
+    def error_log(self) -> Path:
+        return self.path / "errors.log"
+
+    @property
     def settings_db(self) -> Path:
         return self.path / "settings.db"
 

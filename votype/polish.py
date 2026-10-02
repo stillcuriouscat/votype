@@ -20,8 +20,10 @@ class PolishingSettings:
 
 @dataclass(frozen=True)
 class Transcript:
+    """The primary text, and the secondary text or None when the secondary ASR service failed."""
+
     primary: str
-    secondary: str
+    secondary: str | None
 
 
 class PolishError(ServiceError):
@@ -38,7 +40,10 @@ def default_system_prompt() -> str:
 
 
 def user_message(transcript: Transcript) -> str:
-    return f"Chinese ASR: {transcript.primary}\nEnglish ASR: {transcript.secondary}"
+    message = f"Chinese ASR: {transcript.primary}"
+    if transcript.secondary is not None:
+        message += f"\nEnglish ASR: {transcript.secondary}"
+    return message
 
 
 def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcript) -> str:

@@ -11,6 +11,7 @@ import email
 import email.policy
 import json
 import math
+import socket
 import threading
 import time
 import wave
@@ -157,3 +158,20 @@ def api_key_file(tmp_path) -> Path:
 @pytest.fixture
 def config_root(tmp_path) -> Path:
     return tmp_path / "config-root"
+
+
+@pytest.fixture(autouse=True)
+def notifications(monkeypatch) -> list:
+    """Replace desktop notifications with a recorder: a list of (summary, body)."""
+    sent = []
+    monkeypatch.setattr("votype.reporting.notify_send", lambda summary, body: sent.append((summary, body)))
+    return sent
+
+
+@pytest.fixture
+def closed_port_url() -> str:
+    """Base URL of a local port nobody listens on (connection refused)."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    return f"http://127.0.0.1:{port}/v1"
