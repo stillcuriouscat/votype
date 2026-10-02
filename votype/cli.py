@@ -62,6 +62,9 @@ def _add_settings(subparsers: argparse._SubParsersAction) -> None:
     models_parser = actions.add_parser("models", help="list the models the Polishing endpoint offers")
     _add_api_key_file(models_parser)
     models_parser.set_defaults(handler=_run_settings_models)
+    dialog_parser = actions.add_parser("dialog", help="open the settings dialog (the tray's Settings... item)")
+    _add_api_key_file(dialog_parser)
+    dialog_parser.set_defaults(handler=_run_settings_dialog)
 
 
 def _run_settings_show(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
@@ -89,6 +92,12 @@ def _run_settings_models(args: argparse.Namespace, config_root: config.ConfigRoo
     for model in settings.list_polishing_models(current.polishing_endpoint, config.read_api_key(args.api_key_file)):
         print(f"{'*' if model == current.polishing_model else ' '} {model}")
     return 0
+
+
+def _run_settings_dialog(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    # Imported here on purpose: gi and a display are only needed for the dialog (see _run_daemon).
+    from votype.settings_dialog import run_standalone
+    return run_standalone(config_root, args.api_key_file)
 
 
 def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
@@ -124,7 +133,7 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
     # Imported here on purpose: gi and a display are only needed with the tray,
     # so `--no-tray` and the test sandbox work without them.
     from votype.tray import Tray
-    return daemon.serve(listener, core, Tray(core).run)
+    return daemon.serve(listener, core, Tray(core, args.api_key_file).run)
 
 
 def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
