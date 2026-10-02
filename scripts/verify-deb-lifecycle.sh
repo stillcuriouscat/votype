@@ -75,8 +75,8 @@ apt-get install -y -qq "$A" >/dev/null 2>&1 || fail "install A"
 check_installed "$VERSION_A" "install A"
 as_tester "PYTHONPATH=/usr/share/votype python3 -s -P -c \"import votype.tray, votype.settings_dialog\"" 2>/dev/null \
     || fail "Depends do not provide the tray/dialog imports (gi, Gtk 3, AyatanaAppIndicator3)"
-for tool in pw-record xdotool xclip notify-send; do command -v "$tool" >/dev/null || fail "Depends lack $tool"; done
-pass "Depends provide gi + Gtk 3 + AyatanaAppIndicator3 imports and pw-record, xdotool, xclip, notify-send"
+for tool in pw-record xdotool xprop xclip notify-send; do command -v "$tool" >/dev/null || fail "Depends lack $tool"; done
+pass "Depends provide gi + Gtk 3 + AyatanaAppIndicator3 imports and pw-record, xdotool, xprop, xclip, notify-send"
 
 apt-get install -y -qq "$B" >/dev/null 2>&1 || fail "upgrade to B"
 check_installed "$VERSION_B" "upgrade to B"

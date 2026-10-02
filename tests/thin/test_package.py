@@ -13,7 +13,7 @@ BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-deb.sh"
 VERSION = "2.0.0~test1"
 REQUIRED_DEPENDS = (
     "python3", "python3-gi", "gir1.2-gtk-3.0", "gir1.2-ayatanaappindicator3-0.1",
-    "pipewire-bin", "xdotool", "xclip", "libnotify-bin", "libopencc1.1", "libopencc-data",
+    "pipewire-bin", "xdotool", "x11-utils", "xclip", "libnotify-bin", "libopencc1.1", "libopencc-data",
 )
 
 
