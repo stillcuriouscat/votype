@@ -1,0 +1,19 @@
+# Defaults of the virtual session: the container's own dconf, compiled by `dconf update`.
+[org/gnome/shell]
+enabled-extensions=['ubuntu-appindicators@ubuntu.com']
+welcome-dialog-last-shown-version='999'
+
+[org/gnome/desktop/screensaver]
+lock-enabled=false
+
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+
+[org/gnome/settings-daemon/plugins/media-keys]
+custom-keybindings=['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']
+
+# The hotkey exactly as scripts/deploy sets it on the host.
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0]
+name='Votype'
+command='/usr/bin/votype toggle'
+binding='<Super>r'

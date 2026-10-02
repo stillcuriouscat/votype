@@ -1,0 +1,7 @@
+[Unit]
+Description=Gate gsd-media-keys (runs the custom hotkeys)
+Requires=gate-shell.service
+After=gate-shell.service
+
+[Service]
+ExecStart=/usr/libexec/gsd-media-keys

@@ -1,0 +1,8 @@
+[Unit]
+Description=Gate GNOME Shell (X11)
+Requires=gate-xvfb.service
+After=gate-xvfb.service
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $(seq 100); do [ -e /tmp/.X11-unix/X0 ] && exit 0; sleep 0.1; done; exit 1'
+ExecStart=/usr/bin/gnome-shell --x11 --replace
