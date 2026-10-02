@@ -263,6 +263,32 @@ After modifying source code, run the deploy script to apply changes:
 
 This will stop the existing daemon, update icons, verify symlinks, and restart the daemon.
 
+### Running Tests
+
+Tests run only inside a Docker sandbox, so they cannot touch your real
+`~/.config/voice-input`, `~/.local/share/voice-input` or the running daemon:
+non-root user, source mounted read-only, read-only root filesystem,
+`--network none`, all capabilities dropped, `no-new-privileges`, no host
+home/config mounts (the only writable path is a tmpfs at `/tmp`).
+
+```bash
+docker-sandbox/run-tests.sh                 # runs tests/thin (default)
+docker-sandbox/run-tests.sh -k polish -x    # extra args go to pytest
+VOTYPE_TEST_PATH=tests/thin/test_x.py docker-sandbox/run-tests.sh
+```
+
+The image (`votype-test-sandbox`) is rebuilt automatically when
+`docker-sandbox/Dockerfile` or `docker-sandbox/requirements.txt` changes.
+Requires Docker and membership in the `docker` group.
+
+To run the same command before every push (a failing run blocks the push):
+
+```bash
+scripts/install-git-hooks.sh    # idempotent; respects core.hooksPath
+```
+
+Bypass once with `git push --no-verify`.
+
 ### Logs
 
 ```bash

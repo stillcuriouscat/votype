@@ -1,0 +1,4 @@
+# Dependencies available to tests inside the sandbox.
+# Changing this file (or the Dockerfile) triggers an automatic image rebuild.
+pytest==9.1.1
+pytest-timeout==2.4.0
