@@ -295,7 +295,7 @@ deploy() {
     confirm "$deb"
     mkdir -p "$RELEASES/backups"
     copy="$RELEASES/$(basename "$deb")"
-    install -m 0644 "$deb" "$copy"
+    [ "$deb" -ef "$copy" ] || install -m 0644 "$deb" "$copy"  # the .deb may already be in $RELEASES
     verify_stamp "$copy"  # the bytes that get installed are the bytes that passed the gate
     backup="$RELEASES/backups/voice-input-$(date +%Y%m%d-%H%M%S).tar"
     tar -C "$(dirname "$PROD_CONFIG")" -cf "$backup" "$(basename "$PROD_CONFIG")"
