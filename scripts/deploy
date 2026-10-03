@@ -263,7 +263,7 @@ Deploy $(basename "$deb"):
   1. back up $PROD_CONFIG to $RELEASES/backups/
   2. stop the legacy daemon (PID from $LEGACY_PID_FILE, only if its cmdline is voice_input.py)
   3. sudo apt install the .deb (copied to $RELEASES/, its sha256 checked against the stamp again)
-  4. systemctl --user enable --now votype
+  4. systemctl --user enable votype, then restart it (a running daemon keeps its old code otherwise)
   5. hotkey custom0 -> '$INSTALLED_VOTYPE toggle'
   6. check: votype status shows channel=production and an idle daemon
 EOF
@@ -304,7 +304,9 @@ deploy() {
     stop_legacy_daemon
     sudo apt install -y "$copy"
     systemctl --user daemon-reload
-    systemctl --user enable --now votype
+    systemctl --user enable votype
+    # `enable --now` leaves an already running daemon alone, which would keep running the old code.
+    systemctl --user restart votype
     gsettings set "$CUSTOM0" command "'$INSTALLED_VOTYPE toggle'"
     for _ in $(seq 50); do
         out="$("$INSTALLED_VOTYPE" status 2>&1 || true)"
