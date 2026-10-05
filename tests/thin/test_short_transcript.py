@@ -124,6 +124,26 @@ def test_primary_without_letter_or_digit_is_silence(services, recording, config_
     assert polishing.requests == []
     record = records(config_root)[0]
     assert (record["secondary_asr"], record["polished"], record["failed_step"]) == (HALLUCINATION, "", "")
+    assert (record["post_processor"], record["polish"]) == ("", "on")  # no Polish request was made
+
+
+def test_secondary_failure_on_silence_is_reported_with_what_happened(fake_service, recording, config_root,
+                                                                    api_key_file, notifications, capsys):
+    """A service being down must be visible even when nothing was said."""
+    primary_service = fake_service(asr_reply("。"))
+    secondary_service = fake_service(lambda _r: (500, {"error": "whisper down"}))
+    polishing = fake_service(polish_reply(POLISHED))
+
+    assert run_cli(recording, config_root, api_key_file, primary_service, secondary_service, polishing) == 0
+
+    assert capsys.readouterr().out.strip() == ""
+    assert polishing.requests == []
+    assert len(notifications) == 1
+    body = notifications[0][1]
+    assert "secondary ASR service failed" in body and "whisper down" in body
+    assert "Nothing was typed (no speech in the primary ASR text)." in body and "Polishing" not in body
+    record = records(config_root)[0]
+    assert (record["polished"], record["post_processor"], record["failed_step"]) == ("", "", "secondary_asr")
 
 
 def test_secondary_failure_on_a_short_primary_types_the_primary(fake_service, recording, config_root,

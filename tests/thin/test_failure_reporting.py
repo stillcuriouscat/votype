@@ -233,7 +233,7 @@ def test_silent_recording_types_nothing_and_reports_nothing(silence, fake_servic
     assert capsys.readouterr().out.strip() == ""
     assert notifications == []
     assert polishing.requests == []
-    assert read_rows(config_root / "transcriptions.csv")[1][4:7] == ["", "test-model", ""]
+    assert read_rows(config_root / "transcriptions.csv")[1][4:8] == ["", "", "", "on"]  # no Polish request
 
 
 # --- success, secrets, log, CSV compatibility --------------------------------------------------

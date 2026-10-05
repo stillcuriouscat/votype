@@ -50,6 +50,7 @@ CONSEQUENCE = {
     STEP_NO_SIGNAL: "Nothing was typed.",
 }
 SHORT_SECONDARY_CONSEQUENCE = "Typing the short primary ASR text as is."
+SILENCE_SECONDARY_CONSEQUENCE = "Nothing was typed (no speech in the primary ASR text)."
 NO_SIGNAL_MESSAGE = ("Microphone delivered no signal: every sample of the Recording is zero. "
                      "Check that the microphone is switched on and connected.")
 
@@ -215,12 +216,17 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
         settings.primary, settings.secondary, wav_bytes)
 
     short = primary_text is not None and _is_short_transcript(primary_text)
+    silence = primary_text is not None and _is_silence(primary_text)
     failures = []
     if primary_error is not None:
         failures.append(_report(reporter, STEP_PRIMARY_ASR, primary_error))
     if secondary_error is not None:
-        failures.append(_report(reporter, STEP_SECONDARY_ASR, secondary_error,
-                                SHORT_SECONDARY_CONSEQUENCE if short else None))
+        consequence = None
+        if short:
+            consequence = SHORT_SECONDARY_CONSEQUENCE
+        elif silence:
+            consequence = SILENCE_SECONDARY_CONSEQUENCE
+        failures.append(_report(reporter, STEP_SECONDARY_ASR, secondary_error, consequence))
 
     transcript = None
     final_text = ""
@@ -228,7 +234,7 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
         transcript = Transcript(primary=primary_text, secondary=secondary_text)
     if short:
         final_text = _one_line(primary_text)
-    elif primary_text is not None and not _is_silence(primary_text):
+    elif primary_text is not None and not silence:
         if on_polishing is not None:
             on_polishing()
         final_text, polish_failure = _polish_or_primary(settings, transcript, reporter)
@@ -238,7 +244,7 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     result = PipelineResult(transcript=transcript, final_text=final_text, failures=tuple(failures))
     training_data.append_row(
         config_root.training_csv, recording, primary_text or "", secondary_text or "",
-        final_text, "" if short else settings.polishing.model, "+".join(result.failed_steps),
+        final_text, "" if short or silence else settings.polishing.model, "+".join(result.failed_steps),
         polish=training_data.POLISH_SHORT if short else training_data.POLISH_ON,
     )
     return result

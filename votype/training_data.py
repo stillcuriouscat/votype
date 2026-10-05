@@ -43,10 +43,10 @@ def append_row(csv_path: Path, recording: Path, primary: str, secondary: str,
     """Append one row; write the header only when the file is new.
 
     The legacy column name `post_processor` is kept for compatibility; it holds the Polishing model
-    (empty when Polish is off or the Transcript is short). `failed_step` names the failed steps joined
-    by "+", or is empty when every step succeeded. `polish` is "on", "off" or "short" (a Short Transcript,
-    typed without Polish); with Polish off, `asr_service` and `asr_model` name the single ASR service
-    (base URL) and model that produced the text.
+    (empty with Polish off, for a Short Transcript and for silence). `failed_step`
+    names the failed steps joined by "+", or is empty when every step succeeded. `polish` is "on",
+    "off" or "short" (a Short Transcript, typed without Polish); with Polish off, `asr_service` and
+    `asr_model` name the single ASR service (base URL) and model that produced the text.
     """
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     is_new = not csv_path.exists()
