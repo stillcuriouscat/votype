@@ -1,17 +1,24 @@
-"""Typing into a non-Kitty GUI window (clipboard paste) on a private X display.
+"""Typing into a GUI window (clipboard paste) and into Kitty (`kitty @ send-text`) on a private X display.
 
 Regression (2026-10-02 21:50-23:04): every dictation into Chrome and Obsidian failed with
 "xclip timed out". Setting the clipboard, xclip forks a child that keeps serving the selection;
 the child inherited the stdout/stderr pipes, so subprocess.run() waited for their EOF until the
 5 s timeout and nothing was pasted. Kitty was unaffected (it uses `kitty @ send-text`).
 
+Multi-line Polish output keeps its line breaks. In a terminal a typed newline is Enter, which would
+run half a shell command or submit half a Claude Code prompt; votype sends the text to Kitty as a
+bracketed paste whenever the program asked for it, so the newlines arrive as pasted text.
+
 Each test gets its own Xvfb display, window manager (metacity, for _NET_ACTIVE_WINDOW), D-Bus
 session and home directory; nothing here can reach the user's display, clipboard, session bus or
-settings. The target is a real GTK text box (paste_target.py) that receives the text through Ctrl+V
-like any GUI application.
+settings. The GUI target is a real GTK text box (paste_target.py) that receives the text through
+Ctrl+V like any GUI application. The terminal target is a real Kitty with remote control running
+paste_recorder.py, which records the bytes a shell or Claude Code would get.
 """
 
+import logging
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -22,9 +29,13 @@ import pytest
 from votype.desktop import XdotoolTyper
 
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
+RECORDER_SCRIPT = Path(__file__).with_name("paste_recorder.py")
 SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject; the test runner's Python does not
 TARGET_TITLE = "votype-paste-target"
+KITTY_TITLE = "votype-kitty-target"
 DICTATION = "我用 Python 写代码，100% 确定。"
+MULTI_LINE_DICTATION = "第一段：先停掉服务。\n第二段：rm -rf build 然后重新构建。"
+BRACKETED_PASTE = re.compile(re.escape(b"\x1b[200~") + b"(.*?)" + re.escape(b"\x1b[201~"), re.DOTALL)
 MAX_TYPING_S = 2.0  # the paste itself takes ~0.3 s; the bug took the full 5 s timeout
 STARTUP_TIMEOUT_S = 10.0
 
@@ -68,7 +79,8 @@ def desktop_env(home: Path, display: str) -> dict:
 
 
 @pytest.fixture
-def private_desktop(tmp_path, monkeypatch) -> PrivateDesktop:
+def private_display(tmp_path, monkeypatch):
+    """A private Xvfb display with a window manager; yields (environment for its programs, processes)."""
     read_fd, write_fd = os.pipe()
     xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
                             pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -80,19 +92,52 @@ def private_desktop(tmp_path, monkeypatch) -> PrivateDesktop:
     env = desktop_env(tmp_path / "desktop-home", display)
     processes = [xvfb, subprocess.Popen(["dbus-run-session", "--", "metacity", "--no-composite"], env=env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
-    target_file = tmp_path / "pasted.txt"
     try:
         wait_for(lambda: x("xprop", "-root", "_NET_SUPPORTING_WM_CHECK").startswith("_NET_SUPPORTING_WM_CHECK(WINDOW)"))
-        processes.append(subprocess.Popen([SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(target_file)],
-                                          env=env, stderr=subprocess.DEVNULL))
-        window = wait_for(lambda: x("xdotool", "search", "--name", f"^{TARGET_TITLE}$")).split()[0]
-        x("xdotool", "windowactivate", "--sync", window)
-        wait_for(lambda: x("xdotool", "getactivewindow") == window)
-        yield PrivateDesktop(target_file)
+        yield env, processes
     finally:
         for process in reversed(processes):  # xclip's selection owners exit with their X server
             process.terminate()
             process.wait(timeout=10)
+
+
+def focus(title: str) -> None:
+    window = wait_for(lambda: x("xdotool", "search", "--name", f"^{title}$")).split()[0]
+    x("xdotool", "windowactivate", "--sync", window)
+    wait_for(lambda: x("xdotool", "getactivewindow") == window)
+
+
+@pytest.fixture
+def private_desktop(private_display, tmp_path) -> PrivateDesktop:
+    env, processes = private_display
+    target_file = tmp_path / "pasted.txt"
+    processes.append(subprocess.Popen([SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(target_file)],
+                                      env=env, stderr=subprocess.DEVNULL))
+    focus(TARGET_TITLE)
+    return PrivateDesktop(target_file)
+
+
+@pytest.fixture
+def kitty_terminal(private_display, tmp_path):
+    """Factory: kitty_terminal(bracketed_paste) -> the file recording what the program in a focused Kitty gets.
+
+    Kitty listens on /tmp/kitty-socket-<pid> like the user's own Kitty, which is where votype looks.
+    """
+    env, processes = private_display
+
+    def start(bracketed_paste: bool) -> Path:
+        received = tmp_path / "received.bin"
+        recorder = [SYSTEM_PYTHON, str(RECORDER_SCRIPT), str(received)]
+        processes.append(subprocess.Popen(
+            ["kitty", "--config", "NONE", "--title", KITTY_TITLE, "-o", "allow_remote_control=yes",
+             "-o", "listen_on=unix:/tmp/kitty-socket-{kitty_pid}", "-o", "confirm_os_window_close=0",
+             *recorder, *(["--bracketed-paste"] if bracketed_paste else [])],
+            env={**env, "LIBGL_ALWAYS_SOFTWARE": "1"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        wait_for(Path(f"{received}.ready").exists)
+        focus(KITTY_TITLE)
+        return received
+
+    return start
 
 
 def test_dictation_is_pasted_into_a_gui_window_promptly(private_desktop):
@@ -118,3 +163,47 @@ def test_back_to_back_dictations_all_arrive(private_desktop):
         XdotoolTyper().type_text(part)
 
     assert wait_for(lambda: private_desktop.typed() == "第一句。第二句。third.", timeout_s=2.0)
+
+
+def test_multi_line_dictation_is_pasted_into_a_gui_window_with_its_line_breaks(private_desktop):
+    XdotoolTyper().type_text(MULTI_LINE_DICTATION)
+
+    assert wait_for(lambda: private_desktop.typed() == MULTI_LINE_DICTATION, timeout_s=2.0)
+
+
+def received_bytes(received: Path) -> bytes:
+    """What the program got: everything that arrived within a moment of the first byte."""
+    wait_for(lambda: received.stat().st_size > 0, timeout_s=5.0)
+    time.sleep(0.5)
+    return received.read_bytes()
+
+
+def split_pastes(received: bytes) -> tuple[list[bytes], bytes]:
+    """The contents of each bracketed paste, and every byte outside a complete paste (an unclosed one included)."""
+    return BRACKETED_PASTE.findall(received), BRACKETED_PASTE.sub(b"", received)
+
+
+def test_multi_line_dictation_reaches_kitty_as_one_bracketed_paste(kitty_terminal, caplog):
+    """The program enabled bracketed paste (as shells and Claude Code do): the whole text, line breaks
+    included, arrives inside one paste, and no byte arrives outside it, so no line is submitted early.
+    (`kitty @ send-text --stdin` ends with an empty paste; an empty paste inserts nothing.)"""
+    received = kitty_terminal(bracketed_paste=True)
+
+    with caplog.at_level(logging.INFO, logger="votype.desktop"):
+        XdotoolTyper().type_text(MULTI_LINE_DICTATION)
+
+    assert "typed via kitty send-text" in caplog.text  # not Kitty's own clipboard paste
+    pastes, outside = split_pastes(received_bytes(received))
+    assert outside == b""
+    assert [paste for paste in pastes if paste] == [MULTI_LINE_DICTATION.encode()]
+
+
+def test_kitty_program_without_bracketed_paste_gets_the_plain_text(kitty_terminal, caplog):
+    """A program that did not ask for bracketed paste must not get the bracket escape codes as input."""
+    received = kitty_terminal(bracketed_paste=False)
+
+    with caplog.at_level(logging.INFO, logger="votype.desktop"):
+        XdotoolTyper().type_text(DICTATION)
+
+    assert "typed via kitty send-text" in caplog.text
+    assert received_bytes(received) == DICTATION.encode()

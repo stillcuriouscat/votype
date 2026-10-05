@@ -348,13 +348,13 @@ def test_empty_polish_output_types_primary_text_and_reports_once(empty, start_da
     assert "empty output" in (under_test.root / "errors.log").read_text(encoding="utf-8")
 
 
-def test_multi_line_polish_output_is_typed_as_one_line(start_daemon):
-    """A newline typed into a terminal presses Enter: half a command would run."""
+def test_multi_line_polish_output_reaches_the_typer_with_its_line_breaks(start_daemon):
+    """The typer gets the paragraphs as they are; it pastes them so no line break acts as Enter."""
     under_test = start_daemon(polished="打好\n的字。")
 
     toggle_round(under_test)
 
-    assert under_test.typed == ["打好 的字。"]
+    assert under_test.typed == ["打好\n的字。"]
     assert under_test.notified == []
 
 

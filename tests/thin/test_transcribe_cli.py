@@ -148,15 +148,15 @@ def test_output_at_exactly_twice_input_passes(services, recording, config_root, 
     assert capsys.readouterr().out.strip() == "短句。。"
 
 
-def test_multi_line_polish_output_becomes_one_line(services, recording, config_root, api_key_file, capsys):
-    """Typed into a terminal, each newline would press Enter and run half a command."""
-    primary, secondary, polishing = services(primary="第一行第二行第三行都是比较长的主文本内容",
-                                             polished="line one\nline two\r\n  line three ")
+def test_multi_line_polish_output_keeps_its_line_breaks(services, recording, config_root, api_key_file, capsys):
+    """Paragraphs stay paragraphs; typing makes them safe (bracketed paste, see test_paste_typing.py)."""
+    primary, secondary, polishing = services(primary="第一段比较长的主文本，第二段也比较长",
+                                             polished="第一段。\n第二段。")
 
     assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
 
-    assert capsys.readouterr().out == "line one line two line three\n"
-    assert read_rows(config_root / "transcriptions.csv")[1][4] == "line one line two line three"
+    assert capsys.readouterr().out == "第一段。\n第二段。\n"
+    assert read_rows(config_root / "transcriptions.csv")[1][4] == "第一段。\n第二段。"
 
 
 def test_multi_line_primary_text_becomes_one_line_when_polish_fails(services, recording, config_root,

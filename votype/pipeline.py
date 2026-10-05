@@ -121,7 +121,7 @@ def _default_reporter(settings: PipelineSettings, config_root: ConfigRoot) -> Re
 
 
 def _one_line(text: str) -> str:
-    """Join ASR segments or Polish output lines: typed as is, each newline would press Enter."""
+    """Join the ASR service's per-segment lines (segment breaks are not paragraphs)."""
     return " ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
@@ -178,12 +178,11 @@ def _report(reporter: Reporter, step: str, error: ServiceError) -> Failure:
 
 def _polish_or_primary(settings: PipelineSettings, transcript: Transcript,
                        reporter: Reporter) -> tuple[str, Failure | None]:
-    """The Polish output, or the primary text when Polish fails; either joined into one line."""
+    """The Polish output with its line breaks (paragraphs), or the primary text in one line when Polish fails."""
     try:
-        polished = polish(settings.polishing, settings.system_prompt, transcript)
+        return polish(settings.polishing, settings.system_prompt, transcript), None
     except ServiceError as exc:
         return _one_line(transcript.primary), _report(reporter, STEP_POLISH, exc)
-    return _one_line(polished), None
 
 
 def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,

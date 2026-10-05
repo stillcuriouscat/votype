@@ -38,7 +38,7 @@ Votype expects three HTTP services. Running them is their own job (for example a
 
 **ASR contract** (OpenAI-compatible): `multipart/form-data` with `file` (16 kHz, 16-bit mono WAV), `model` and `response_format=json`; the reply is JSON with a `text` field. Any server that implements this works, such as FunASR's server for SenseVoice and whisper.cpp's server for Whisper.
 
-**Polishing contract** (OpenAI-compatible chat completions): a system prompt (merge instructions plus the Term list) and one user message holding `Chinese ASR: ...` and, when available, `English ASR: ...`. The API key is read from a file (default `~/.config/cli-proxy-api/client_api_key`, override with `--api-key-file`) and sent as a Bearer token. An empty reply, or one more than twice as long as the primary text (length guard), is a Polish failure. The typed text is always one line: line breaks are joined with spaces, because a typed newline presses Enter.
+**Polishing contract** (OpenAI-compatible chat completions): a system prompt (merge instructions plus the Term list) and one user message holding `Chinese ASR: ...` and, when available, `English ASR: ...`. The API key is read from a file (default `~/.config/cli-proxy-api/client_api_key`, override with `--api-key-file`) and sent as a Bearer token. An empty reply, or one more than twice as long as the primary text (length guard), is a Polish failure. Line breaks in the reply are kept: Kitty receives the text as a bracketed paste when the program in it enabled bracketed paste (shells, Claude Code), and other windows receive it through the clipboard, so a line break is never pressed as Enter there.
 
 The URLs and the Polishing model are user settings (see below).
 
