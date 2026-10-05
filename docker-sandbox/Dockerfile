@@ -5,16 +5,21 @@ FROM python:3.12-slim
 # A private X desktop for the typing tests (tests/thin/test_paste_typing.py): Xvfb, a window
 # manager, xclip/xdotool/xprop as votype uses them, a GTK text box (system Python + PyGObject)
 # and a terminal that is not Kitty (xfce4-terminal: VTE, pastes with ctrl+shift+v).
-RUN apt-get update \
+# Downloaded packages and package lists live in BuildKit cache mounts shared by every build on
+# this host, so changing the package list re-downloads only the new packages, not all of them.
+RUN --mount=type=cache,id=votype-apt-debian-archives,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=votype-apt-debian-lists,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         xvfb xauth metacity dbus dbus-x11 xclip xdotool x11-utils \
-        python3 python3-gi gir1.2-gtk-3.0 fonts-dejavu-core xfce4-terminal \
-    && rm -rf /var/lib/apt/lists/*
+        python3 python3-gi gir1.2-gtk-3.0 fonts-dejavu-core xfce4-terminal
 
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin sandbox
 
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir --disable-pip-version-check -r /tmp/requirements.txt \
+RUN --mount=type=cache,id=votype-pip,target=/root/.cache/pip \
+    pip install --disable-pip-version-check -r /tmp/requirements.txt \
     && rm /tmp/requirements.txt
 
 USER sandbox

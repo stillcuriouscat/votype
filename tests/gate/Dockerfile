@@ -18,8 +18,11 @@ ARG BUN_VERSION=1.4.2
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
 # Package lists stay in the image: the gate's `apt install ./candidate.deb` runs offline, so
-# every Depends of packaging/control.in is preinstalled here.
-RUN apt-get update \
+# every Depends of packaging/control.in is preinstalled here. Downloaded .debs live in a BuildKit
+# cache mount shared by every build on this host: a changed package list downloads only what is new.
+RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         systemd systemd-sysv dbus dbus-user-session libpam-systemd \
         xvfb xauth gnome-shell gnome-shell-extension-appindicator gnome-settings-daemon \
@@ -49,7 +52,8 @@ RUN dconf update \
 
 # Midscene for the GUI checks, pinned by the lockfile.
 COPY gui/package.json gui/bun.lock /opt/gate-gui/
-RUN cd /opt/gate-gui && bun install --frozen-lockfile --production \
+RUN --mount=type=cache,id=votype-bun,target=/root/.bun/install/cache \
+    cd /opt/gate-gui && bun install --frozen-lockfile --production \
     && test -f node_modules/@midscene/computer/package.json \
     && chmod -R a+rX /opt/gate-gui
 
