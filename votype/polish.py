@@ -62,9 +62,12 @@ def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcri
     except ServiceError as exc:
         raise PolishError(exc.reason) from exc
     try:
-        output = reply["choices"][0]["message"]["content"].strip()
+        choice = reply["choices"][0]
+        output = choice["message"]["content"].strip()
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise PolishError(f"unexpected response: {reply!r}") from exc
+    if choice.get("finish_reason") == "length":
+        raise PolishError(f"output cut off at the model's output limit after {len(output)} chars")
     if len(output) > LENGTH_GUARD_RATIO * len(transcript.primary):
         raise PolishError(
             f"length guard: output {len(output)} chars > {LENGTH_GUARD_RATIO}x "

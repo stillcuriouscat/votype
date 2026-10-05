@@ -135,6 +135,26 @@ def test_length_guard_outputs_primary_text(fake_service, recording, config_root,
     assert len(polishing.requests) == 1
 
 
+def test_output_cut_by_the_model_outputs_primary_text(fake_service, recording, config_root, api_key_file,
+                                                     notifications, capsys):
+    """finish_reason "length": the endpoint stopped at its output limit, so the text is cut off mid-sentence.
+    It is shorter than the primary text, so the length guard lets it through; typing it would lose the rest.
+    """
+    primary = fake_service(asr_reply("第一句说完了，第二句也说完了。"))
+    secondary = fake_service(asr_reply("second"))
+    polishing = fake_service(polish_reply("第一句说完了，第二", finish_reason="length"))
+
+    exit_code = run_cli(recording, config_root, api_key_file, primary.base_url, secondary.base_url,
+                        polishing.base_url)
+
+    assert exit_code == 0
+    assert capsys.readouterr().out.strip() == "第一句说完了，第二句也说完了。"
+    assert_reported_once(notifications, config_root, "Polishing endpoint", "cut off")
+    assert read_rows(config_root / "transcriptions.csv")[1][4:7] == [
+        "第一句说完了，第二句也说完了。", "test-model", "polish"]
+    assert len(polishing.requests) == 1
+
+
 # --- primary ASR fails -> nothing, no Polish ---------------------------------------------------
 
 @pytest.mark.parametrize("kind", list(FAILURES))
