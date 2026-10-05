@@ -31,16 +31,20 @@ Turning a Transcript into the final text with a single request to the Polishing 
 _Avoid_: post-processing, PP, merge, fix
 
 **Short Transcript**:
-A Transcript whose primary text has fewer than 15 characters (but at least one letter or digit). Its primary text is typed as is, without Polish. A primary text with no letter or digit counts as silence: nothing is typed, whatever the secondary says.
+A Transcript whose primary text has fewer than 15 characters (but at least one letter or digit). Its primary text is typed without Polish (filler words removed). A primary text with no letter or digit counts as silence: nothing is typed, whatever the secondary says.
 _Avoid_: short sentence, short text, quick path
 
 **Polish off**:
-The mode in which each Recording goes only to the Single ASR and its text, converted to Simplified Chinese, is typed without Polish. The Polishing model stays stored for when Polish is turned back on.
+The mode in which each Recording goes only to the Single ASR and its text, converted to Simplified Chinese and without Filler words, is typed without Polish. The Polishing model stays stored for when Polish is turned back on.
 _Avoid_: raw mode, no-polish mode, bypass
 
 **Single ASR**:
 The one ASR service, chosen by the user from those configured, that serves Polish off. When it fails, nothing is typed.
 _Avoid_: fallback ASR, default ASR
+
+**Filler word**:
+A sound such as 嗯, 呃 or um that carries no meaning. Removed from text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure); Polish gets the ASR text as is and removes Filler words itself.
+_Avoid_: disfluency, verbal tic
 
 **Polishing model**:
 The model name, chosen from those the Polishing endpoint offers, that performs Polish. Switchable from both the CLI and the settings dialog.
