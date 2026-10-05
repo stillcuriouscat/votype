@@ -8,7 +8,7 @@ import wave
 from dataclasses import replace
 from pathlib import Path
 
-from votype import __version__, config, daemon, pipeline, settings
+from votype import __version__, config, daemon, hotkey, pipeline, settings
 from votype.desktop import NotifySendNotifier, XdotoolTyper
 from votype.http_client import ServiceError
 from votype.recorder import SubprocessRecorder
@@ -140,6 +140,8 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
         print(f"votype: {exc}", file=sys.stderr)
         return 1
     config.read_api_key(args.api_key_file)  # fail fast; it is re-read for every Recording
+    if config_root.installed:  # the hotkey runs /usr/bin/votype, so only the installed daemon may add it
+        logging.info(hotkey.ensure_toggle_hotkey())
     notifier = NotifySendNotifier(config_root.display_name)
     components = daemon.Components(
         recorder=SubprocessRecorder(),
@@ -173,8 +175,18 @@ def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> in
         print(f"Polishing model: {settings.load(config_root).polishing_model}")
         return 1
     print(f"Daemon: {reply['status']}")
+    print(f"Daemon version: {_daemon_version(reply.get('version'))}")
     print(f"Polishing model: {reply['polishing_model']}")
     return 0
+
+
+def _daemon_version(version: str | None) -> str:
+    """The code the running daemon loaded; after an upgrade a daemon that was not restarted still runs the old one."""
+    if version is None:  # daemons built before 2026-10-05 do not report it
+        return f"unknown (older than this votype {__version__}; restart the daemon)"
+    if version != __version__:
+        return f"{version} (this votype is {__version__}; restart the daemon)"
+    return version
 
 
 def build_parser() -> argparse.ArgumentParser:

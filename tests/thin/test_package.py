@@ -4,16 +4,20 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+
+from votype import __version__
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-deb.sh"
 VERSION = "2.0.0~test1"
 REQUIRED_DEPENDS = (
     "python3", "python3-gi", "gir1.2-gtk-3.0", "gir1.2-ayatanaappindicator3-0.1",
-    "pipewire-bin", "xdotool", "x11-utils", "xclip", "libnotify-bin", "libopencc1.1", "libopencc-data",
+    "pipewire-bin", "xdotool", "x11-utils", "xclip", "libnotify-bin", "libglib2.0-bin", "libopencc1.1",
+    "libopencc-data",
 )
 
 
@@ -52,12 +56,16 @@ def listing(deb: Path) -> dict[str, str]:
     return entries
 
 
-def run_extracted(extracted: Path, home: Path, *args: str) -> subprocess.CompletedProcess:
-    """Run the extracted package the way the launcher does: system-style isolated sys.path."""
+def extracted_argv_env(extracted: Path, home: Path, *args: str) -> tuple[list[str], dict[str, str]]:
+    """The extracted package run the way the launcher does: system-style isolated sys.path."""
     env = {k: v for k, v in os.environ.items() if k not in ("VOTYPE_ROOT", "PYTHONPATH")}
     env.update(HOME=str(home), PYTHONPATH=str(extracted / "usr" / "share" / "votype"))
-    return subprocess.run([sys.executable, "-s", "-P", "-m", "votype", *args], cwd=home, env=env,
-                          capture_output=True, text=True, timeout=30)
+    return [sys.executable, "-s", "-P", "-m", "votype", *args], env
+
+
+def run_extracted(extracted: Path, home: Path, *args: str) -> subprocess.CompletedProcess:
+    argv, env = extracted_argv_env(extracted, home, *args)
+    return subprocess.run(argv, cwd=home, env=env, capture_output=True, text=True, timeout=30)
 
 
 def test_control_fields(deb):
@@ -133,6 +141,32 @@ def test_extracted_package_is_a_development_channel_on_its_explicit_root(extract
     result = run_extracted(extracted, tmp_path, "--root", str(root), "status")
 
     assert result.stdout.splitlines()[0].startswith(f"root={root} channel=development ")
+
+
+def test_status_shows_the_version_the_running_daemon_loaded(extracted, tmp_path):
+    """After an upgrade a daemon that was not restarted still runs the old code; status must show it."""
+    root = tmp_path / "config"
+    key = tmp_path / "api_key"
+    key.write_text("test-key")
+    argv, env = extracted_argv_env(extracted, tmp_path, "--root", str(root), "daemon", "--no-tray",
+                                   "--api-key-file", str(key))
+    old_daemon = subprocess.Popen(argv, cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def current_status() -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "votype", "--root", str(root), "status"], cwd=REPO_ROOT,
+                              capture_output=True, text=True, timeout=30)
+
+    try:
+        deadline = time.monotonic() + 10
+        status = current_status()
+        while status.returncode != 0 and time.monotonic() < deadline:
+            time.sleep(0.1)
+            status = current_status()
+    finally:
+        old_daemon.terminate()
+        old_daemon.wait(timeout=10)
+
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert f"Daemon version: {VERSION} (this votype is {__version__}; restart the daemon)" in status.stdout
 
 
 def test_extracted_package_refuses_production_root(extracted, tmp_path):

@@ -80,6 +80,10 @@ _Avoid_: dev environment, workspace
 A built package that is not yet installed, run in isolation for the final end-to-end test.
 _Avoid_: staging, test daemon, release
 
+**Pre-release check**:
+`scripts/pre-release-check` on a Candidate: the sandbox tests, then the Candidate installed with `sudo dpkg -i` over a running Production in the gate container and every desktop test run on that installed system.
+_Avoid_: gate (for the whole check), deploy gate, CI
+
 **Deploy**:
-Installing a Candidate that passed its end-to-end test as the new Production. Only the user triggers it.
+The user installing a Candidate that passed its Pre-release check as the new Production, with `sudo dpkg -i`. Only the user triggers it; no script does it for them.
 _Avoid_: promote, release, cut over
