@@ -81,11 +81,12 @@ A development run refuses to start when its root is the Production root (or insi
 
 ## Packaging
 
-Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, a man page, and a systemd user unit `votype.service`. Installing, upgrading or removing it never touches `~/.config/voice-input`.
+Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, and a systemd user unit `votype.service`. Installing, upgrading or removing it never touches `~/.config/voice-input`.
 
 ```bash
 scripts/build-deb.sh                          # -> dist/votype_<version>_all.deb (needs a clean checkout)
 scripts/run-candidate.sh dist/votype_<version>_all.deb status   # run it without installing
+scripts/verify-deb-lifecycle.sh               # install/upgrade/downgrade/remove in a clean ubuntu:24.04 container
 ```
 
 The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`.
@@ -98,13 +99,9 @@ The only install and upgrade command is:
 sudo dpkg -i votype_<version>_all.deb
 ```
 
-The package's maintainer scripts are debhelper's own code for systemd user units (`packaging/postinst`, `prerm`, `postrm`, copied from `dh_installsystemduser`):
+The package has no maintainer scripts yet (the change that adds debhelper's user-unit scripts waits for the user's approval, because it replaces the test that requires none). Until then `dpkg -i` replaces the files but leaves a running daemon on the old code: `votype status` then flags it, and `systemctl --user restart votype` starts the new one. The pre-release check fails on exactly this.
 
-- install: enables `votype.service` for every user and starts it in every running user session;
-- upgrade: reloads every running user manager and restarts the running daemons, so they run the new code;
-- `dpkg -r`: stops the daemons; `dpkg -P`: also removes the enable links.
-
-A user manager that cannot be reached never fails the package. On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
+On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
 
 ### Pre-release check
 
@@ -118,7 +115,8 @@ It refuses a checkout with uncommitted changes in `votype/ packaging/ scripts/ t
 
 1. the sandbox tests;
 2. the install test (`tests/gate/desktop_gate.py`) in the gate container: the current Production .deb (`VOTYPE_PRODUCTION_DEB`, default: the release of the version installed on this host) is installed with `sudo dpkg -i`, enabled and running, with the user's Super+R binding; `sudo dpkg -i` of the Candidate must replace the running daemon with one that reports the Candidate's version and keep the hotkey; lintian must report no errors or warnings; then the whole desktop series runs on the installed system, followed by `dpkg -r`, `dpkg -P` and a fresh install that must enable and start the daemon and bind Super+R;
-3. on success a pass stamp `~/.local/share/votype-releases/gate/<sha256>.ok`, the .deb copied to `~/.local/share/votype-releases/`, and the install command printed.
+3. the .deb lifecycle in a clean container (`scripts/verify-deb-lifecycle.sh`);
+4. on success a pass stamp `~/.local/share/votype-releases/gate/<sha256>.ok`, the .deb copied to `~/.local/share/votype-releases/`, and the install command printed.
 
 Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gate/logs/`.
 
@@ -137,7 +135,7 @@ The container shares only what `scripts/pre-release-check` lists in one comment:
 
 - the host's PulseAudio-protocol and PipeWire sockets. The fixture plays as its own `paplay` stream, named `votype-gate-smoke`. The default speaker is set to 100% and unmuted only while the fixture plays, then its exact volume and mute are restored (also on failure); this is the only host volume change. No audio server runs in the container, so the microphone is open only during a Recording.
 - `127.0.0.1:8040/8050/8317`, through a socat sidecar. The gate container itself has `--network none`, because `--network host` would also share the host's abstract Unix sockets (X11, D-Bus).
-- read-only: the Candidate and Production .debs, `tests/`, the fixture and the API key file.
+- read-only: the Candidate and Production .debs, `tests/` and the fixture. The API key file is copied through stdin into a 0600 file of the container's desktop user, who has a uid of its own (61003), so the host user's per-uid kernel limits (inotify instances) do not apply to it.
 
 Everything else is the container's own: `/tmp`, `/run`, home, D-Bus, dconf, at-spi, the display and systemd. The container is limited to 2 CPUs, 4 GB of memory and 512 tasks. systemd needs a writable cgroup, so the container gets a private cgroup namespace and `SYS_ADMIN` (with AppArmor unconfined) to remount it read-write.
 
