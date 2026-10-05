@@ -1,9 +1,10 @@
 """R1 against the REAL ASR services: long Recordings are transcribed completely and in order.
 
 The regression test the 2026-10-02 rewrite lost (old tests/test_long_audio_regression.py), now run
-through votype's own code: the Recording is trimmed and cut exactly as `pipeline.run` does, every
-piece goes to the real primary (SenseVoice, :8040) and secondary (Whisper, :8050) service, and the
-texts are joined. Read-only use of the services, no Polish quota unless --polish is given.
+through votype's own code: the Recording is trimmed and cut exactly as `pipeline.run` does (pieces
+of up to 290 s, as long as the services take), every piece goes to the real primary (SenseVoice,
+:8040) and secondary (Whisper, :8050) service, with retries, and the texts are joined. Read-only use
+of the services, no Polish quota unless --polish is given.
 
 Cases:
   37s, 187s   the real Recordings of the 2026-03-14 bug; each service must return >= 30 / >= 500
@@ -15,8 +16,9 @@ Cases:
               speech it invents a different Chinese text on every run, though the audio is there; it
               may miss up to 3% of the markers (see MAX_MISSING_SHARE), the primary none.
   --polish [M] additionally runs the whole pipeline (`pipeline.run`, real Polishing endpoint) on the
-              assembled M-minute Recording (default 5; assemble it first with --minutes M): one Polish
-              request per piece, no retry; a quota error fails the check.
+              assembled M-minute Recording (default 5; assemble it first with --minutes M): ONE Polish
+              request for the whole Transcript with the long-text timeout, no retry, output not cut
+              off (see MIN_POLISH_RATIO); a quota error fails the check.
 
 Usage (host, repo root; the Docker sandbox has no network):
   python3 -m tests.real.long_recordings [--minutes 5 30 60] [--fixtures local/fixtures/long] [--polish [M]]
@@ -34,6 +36,7 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 from votype import audio, chinese, config, pipeline, polish
 from votype.asr import AsrService
@@ -56,6 +59,9 @@ MIN_TOTAL_RECALL = 0.85  # of all clips' characters, found in order
 # Chinese one, sent whole); the primary text, which is typed when Polish fails, must miss nothing.
 MAX_MISSING_SHARE = (0.0, 0.03)
 CHINESE_SHARE = 0.5  # Whisper runs with -l zh: on English speech it invents a different Chinese text each run
+# Polish removes repetitions and fillers: on the 60 minute Transcript it returned 0.81 of the primary
+# length (2026-10-05), every passage still present; far less means text was dropped or cut off.
+MIN_POLISH_RATIO, MAX_POLISH_RATIO = 0.7, 1.3
 QUOTA_MARKERS = ("429", "usage_limit_reached")
 
 
@@ -80,7 +86,10 @@ def norm(text: str) -> str:
 
 def transcribe_recording(primary: AsrService, secondary: AsrService,
                          wav_bytes: bytes) -> tuple[dict[str, str], int]:
-    """votype's steps before Polish: cut, both services per piece, join. ({service: text}, pieces)."""
+    """votype's steps before Polish: cut, both services per piece (with retries), join.
+
+    Returns ({service: text}, number of pieces).
+    """
     pieces = audio.cut(wav_bytes)
     results = pipeline.transcribe_both(primary, secondary, pieces)
     texts = {}
@@ -92,6 +101,10 @@ def transcribe_recording(primary: AsrService, secondary: AsrService,
     return texts, len(pieces)
 
 
+def chinese_chars(text: str) -> str:
+    return "".join(c for c in chinese.to_simplified(text) if "\u4e00" <= c <= "\u9fff")
+
+
 def check_order(clip_texts: list[str], text: str, markers: set[int]) -> tuple[float, list[int]]:
     """(recall of the markers' characters, indexes of missing markers), walking `text` in order.
 
@@ -99,12 +112,14 @@ def check_order(clip_texts: list[str], text: str, markers: set[int]) -> tuple[fl
     previous anchored clip ended); the matched characters are found in place, and the walk moves on
     to the end of the clip's last match of ANCHOR_CHARS or more on its main alignment. Clips that
     are not markers, or found no anchor, still widen the next window by their own length: their
-    audio is there.
+    audio is there. Only Chinese characters are compared: an English term in a clip comes out
+    differently with different context (2026-10-05: "ze data retention" alone, "天选" inside the
+    60 minute Recording), so a clip with fewer than MARKER_MIN_CHARS of them is no marker.
     """
-    text = norm(text)
+    text = chinese_chars(text)
     cursor, lag, found_chars, total_chars, missing = 0, 0, 0, 0, []
-    for index, clip_text in enumerate(norm(t) for t in clip_texts):
-        if index not in markers:
+    for index, clip_text in enumerate(chinese_chars(t) for t in clip_texts):
+        if index not in markers or len(clip_text) < MARKER_MIN_CHARS:
             lag += len(clip_text)
             continue
         window = text[cursor:cursor + 2 * (len(clip_text) + lag) + WINDOW_SLACK_CHARS]
@@ -241,17 +256,22 @@ def run_assembled(checks: Checks, services: list[AsrService], minutes: float, cl
                                                   MAX_MISSING_SHARE):
         expected = [clip_texts[service.name] for clip_texts in chosen_texts]
         recall, missing = check_order(expected, texts[service.name], marker_clips)
-        ok = len(missing) <= max_missing * len(marker_clips) and recall >= MIN_TOTAL_RECALL
+        used = sum(len(chinese_chars(expected[i])) >= MARKER_MIN_CHARS for i in marker_clips)
+        ok = len(missing) <= max_missing * used and recall >= MIN_TOTAL_RECALL
         checks.check(ok, f"{minutes:g}min {service.name}",
-                     f"{duration:.0f} s from {len(chosen)} clips ({len(marker_clips)} markers), {pieces} pieces, "
+                     f"{duration:.0f} s from {len(chosen)} clips ({used} markers), {pieces} pieces, "
                      f"both services {elapsed:.1f} s; in-order recall {recall:.3f} (>= {MIN_TOTAL_RECALL}), "
                      f"missing clips {missing} (<= {max_missing:.0%} of markers)")
 
 
 def run_polish(checks: Checks, services: list[AsrService], recording: Path, key_file: Path) -> None:
-    """The whole pipeline on a long Recording, real Polish included, in a throwaway config root."""
+    """The whole pipeline on a long Recording, real Polish included, in a throwaway config root.
+
+    Polish must be ONE request for the whole Transcript, with the timeout for long text.
+    """
     reported = []
-    with tempfile.TemporaryDirectory(prefix="votype-long-") as root_dir:
+    with mock.patch.object(pipeline, "polish", wraps=pipeline.polish) as polish_spy, \
+            tempfile.TemporaryDirectory(prefix="votype-long-") as root_dir:
         root = config.ConfigRoot(Path(root_dir))
         api_key = config.read_api_key(key_file)
         settings = pipeline.PipelineSettings(
@@ -263,14 +283,20 @@ def run_polish(checks: Checks, services: list[AsrService], recording: Path, key_
         start = time.monotonic()
         result = pipeline.run(recording, settings, root, reporter=reporter)
         elapsed = time.monotonic() - start
+    requests = [call.args[3] if len(call.args) > 3 else call.kwargs.get("timeout_s")  # one timeout per request
+                for call in polish_spy.call_args_list]
     if any(marker in message for message in reported for marker in QUOTA_MARKERS):
         checks.check(False, "polish", f"stopped: Polish quota exhausted ({reported[0][:200]})")
         return
     primary = result.transcript.primary if result.transcript else ""
     ratio = len(result.final_text) / max(len(primary), 1)
-    checks.check(not reported and 0.7 <= ratio <= 1.3, f"polish {recording.name}",
-                 f"{elapsed:.1f} s end to end, final {len(result.final_text)} chars / primary {len(primary)} "
-                 f"(ratio {ratio:.2f}), failures {reported}")
+    expected_timeout = polish.long_polish_timeout_s(result.transcript) if result.transcript else None
+    ok = not reported and requests == [expected_timeout] and MIN_POLISH_RATIO <= ratio <= MAX_POLISH_RATIO
+    checks.check(ok, f"polish {recording.name}",
+                 f"{elapsed:.1f} s end to end, {len(requests)} Polish request(s) with timeout "
+                 f"{requests[0] if requests else None} s (expected 1 with {expected_timeout} s), final "
+                 f"{len(result.final_text)} chars / primary {len(primary)} (ratio {ratio:.2f}, "
+                 f"{MIN_POLISH_RATIO}-{MAX_POLISH_RATIO}), failures {reported}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -283,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--secondary-asr", default=config.DEFAULT_SECONDARY_ASR_URL)
     parser.add_argument("--polish", type=float, nargs="?", const=5, metavar="MINUTES",
                         help="also run the whole pipeline with real Polish on the assembled Recording "
-                             "of MINUTES (default 5; one Polish request per piece)")
+                             "of MINUTES (default 5; one Polish request for the whole text)")
     parser.add_argument("--api-key-file", type=Path, default=config.DEFAULT_API_KEY_FILE)
     args = parser.parse_args(argv)
     services = [AsrService("primary ASR service", args.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL),
