@@ -16,6 +16,7 @@ class PolishingSettings:
     endpoint: str
     model: str
     api_key: str = field(repr=False)
+    api_key_error: str = ""  # why the key file could not be used; Polish then fails without a request
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,8 @@ def user_message(transcript: Transcript) -> str:
 
 def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcript) -> str:
     """Return the final text; raise PolishError on any failure, including empty output and the length guard."""
+    if settings.api_key_error:
+        raise PolishError(settings.api_key_error)
     payload = {
         "model": settings.model,
         "messages": [
