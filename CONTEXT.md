@@ -26,6 +26,10 @@ _Avoid_: model (on its own), speech model, weights
 Turning a Transcript into the final text with a single request to the Polishing endpoint.
 _Avoid_: post-processing, PP, merge, fix
 
+**Short Transcript**:
+A Transcript whose primary text has fewer than 15 characters (but at least one letter or digit). Its primary text is typed as is, without Polish. A primary text with no letter or digit counts as silence: nothing is typed, whatever the secondary says.
+_Avoid_: short sentence, short text, quick path
+
 **Polish off**:
 The mode in which each Recording goes only to the Single ASR and its text, converted to Simplified Chinese, is typed without Polish. The Polishing model stays stored for when Polish is turned back on.
 _Avoid_: raw mode, no-polish mode, bypass
@@ -41,6 +45,18 @@ _Avoid_: post-processor, preset, LLM
 **Polishing endpoint**:
 The OpenAI-compatible base URL that serves Polishing models. An external dependency, not part of this project.
 _Avoid_: proxy, tunnel, backend
+
+**Phoneme service**:
+An optional external service, reached by base URL, that turns a Recording into IPA phonemes (no tones, no word boundaries). When it is on, its phonemes go into the Polish request as evidence of pronunciation; when it is off or fails, Polish runs without them.
+_Avoid_: ZIPA (the model it runs), phone recognizer, G2P
+
+**Settings**:
+Everything the user configures: the base URL and on/off state of each ASR service, the Polishing endpoint and the Phoneme service, the Polishing model and the API key file. Stored only in the settings database under the config root; the code holds no service addresses. A change is saved only after every service that is on passes its check; otherwise nothing is saved.
+_Avoid_: config, preferences, defaults
+
+**Setup**:
+The first-run dialogue (`votype setup`) that fills empty Settings. The primary ASR service must pass its check or Setup fails; any other service may be left empty or, after a failed check, turned off at the user's choice.
+_Avoid_: install wizard, onboarding
 
 **Term list**:
 Hand-maintained spellings of names and jargon given to every Polish request.

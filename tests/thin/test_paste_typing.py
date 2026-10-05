@@ -1,19 +1,23 @@
-"""Typing into a GUI window (clipboard paste) and into Kitty (`kitty @ send-text`) on a private X display.
+"""Typing on a private X display: into non-Kitty windows (clipboard paste) and into Kitty (`kitty @ send-text`).
 
 Regression (2026-10-02 21:50-23:04): every dictation into Chrome and Obsidian failed with
 "xclip timed out". Setting the clipboard, xclip forks a child that keeps serving the selection;
 the child inherited the stdout/stderr pipes, so subprocess.run() waited for their EOF until the
 5 s timeout and nothing was pasted. Kitty was unaffected (it uses `kitty @ send-text`).
 
-Multi-line Polish output keeps its line breaks. In a terminal a typed newline is Enter, which would
-run half a shell command or submit half a Claude Code prompt; votype sends the text to Kitty as a
-bracketed paste whenever the program asked for it, so the newlines arrive as pasted text.
+Regression (2026-02-13): nothing arrived in a terminal that is not Kitty (GNOME Terminal).
+Terminals paste with ctrl+shift+v; ctrl+v sends a literal ^V to the program instead.
 
 Each test gets its own Xvfb display, window manager (metacity, for _NET_ACTIVE_WINDOW), D-Bus
 session and home directory; nothing here can reach the user's display, clipboard, session bus or
-settings. The GUI target is a real GTK text box (paste_target.py) that receives the text through
-Ctrl+V like any GUI application. The terminal target is a real Kitty with remote control running
-paste_recorder.py, which records the bytes a shell or Claude Code would get.
+settings. The targets are real applications that receive the text only by pasting: a GTK text box
+(paste_target.py) like any GUI application, and xfce4-terminal (VTE, like GNOME Terminal).
+
+Multi-line Polish output keeps its line breaks. In a terminal a typed newline is Enter, which would
+run half a shell command or submit half a Claude Code prompt; votype sends the text to Kitty as a
+bracketed paste whenever the program asked for it, so the newlines arrive as pasted text. The Kitty
+target is a real Kitty with remote control running paste_recorder.py, which records the bytes a
+shell or Claude Code would get.
 """
 
 import logging
@@ -21,17 +25,18 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
-from votype.desktop import XdotoolTyper
+from votype.desktop import TERMINAL_WM_CLASSES, XdotoolTyper
 
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
 RECORDER_SCRIPT = Path(__file__).with_name("paste_recorder.py")
 SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject; the test runner's Python does not
 TARGET_TITLE = "votype-paste-target"
+TERMINAL_TITLE = "votype-terminal-target"
 KITTY_TITLE = "votype-kitty-target"
 DICTATION = "我用 Python 写代码，100% 确定。"
 MULTI_LINE_DICTATION = "第一段：先停掉服务。\n第二段：rm -rf build 然后重新构建。"
@@ -52,6 +57,25 @@ def wait_for(predicate, timeout_s: float = STARTUP_TIMEOUT_S, interval_s: float 
 
 def x(*argv: str) -> str:
     return subprocess.run(list(argv), capture_output=True, text=True, timeout=5).stdout.strip()
+
+
+@dataclass
+class PrivateDisplay:
+    env: dict
+    processes: list = field(default_factory=list)
+
+    def start(self, argv: list[str]) -> None:
+        """Start an application on this display in its own D-Bus session."""
+        self.processes.append(subprocess.Popen(["dbus-run-session", "--", *argv], env=self.env,
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def open_focused(self, argv: list[str], title: str) -> str:
+        """Start an application, wait for its window and focus it."""
+        self.start(argv)
+        window = wait_for(lambda: x("xdotool", "search", "--name", f"^{title}$")).split()[0]
+        x("xdotool", "windowactivate", "--sync", window)
+        wait_for(lambda: x("xdotool", "getactivewindow") == window)
+        return window
 
 
 @dataclass
@@ -79,8 +103,7 @@ def desktop_env(home: Path, display: str) -> dict:
 
 
 @pytest.fixture
-def private_display(tmp_path, monkeypatch):
-    """A private Xvfb display with a window manager; yields (environment for its programs, processes)."""
+def private_display(tmp_path, monkeypatch) -> PrivateDisplay:
     read_fd, write_fd = os.pipe()
     xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
                             pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -89,31 +112,36 @@ def private_display(tmp_path, monkeypatch):
         display = f":{displayfd.readline().strip()}"
     monkeypatch.setenv("DISPLAY", display)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
-    env = desktop_env(tmp_path / "desktop-home", display)
-    processes = [xvfb, subprocess.Popen(["dbus-run-session", "--", "metacity", "--no-composite"], env=env,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
+    private = PrivateDisplay(desktop_env(tmp_path / "desktop-home", display), [xvfb])
     try:
+        private.start(["metacity", "--no-composite"])
         wait_for(lambda: x("xprop", "-root", "_NET_SUPPORTING_WM_CHECK").startswith("_NET_SUPPORTING_WM_CHECK(WINDOW)"))
-        yield env, processes
+        yield private
     finally:
-        for process in reversed(processes):  # xclip's selection owners exit with their X server
+        for process in reversed(private.processes):  # xclip's selection owners exit with their X server
             process.terminate()
             process.wait(timeout=10)
 
 
-def focus(title: str) -> None:
-    window = wait_for(lambda: x("xdotool", "search", "--name", f"^{title}$")).split()[0]
-    x("xdotool", "windowactivate", "--sync", window)
-    wait_for(lambda: x("xdotool", "getactivewindow") == window)
+@pytest.fixture
+def private_desktop(private_display, tmp_path) -> PrivateDesktop:
+    """A focused GTK text box that mirrors its content into a file."""
+    target_file = tmp_path / "pasted.txt"
+    private_display.open_focused([SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(target_file)], TARGET_TITLE)
+    return PrivateDesktop(target_file)
 
 
 @pytest.fixture
-def private_desktop(private_display, tmp_path) -> PrivateDesktop:
-    env, processes = private_display
-    target_file = tmp_path / "pasted.txt"
-    processes.append(subprocess.Popen([SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(target_file)],
-                                      env=env, stderr=subprocess.DEVNULL))
-    focus(TARGET_TITLE)
+def private_terminal(private_display, tmp_path) -> PrivateDesktop:
+    """A focused xfce4-terminal running `cat` into a file, with the tty in non-canonical mode
+    so each pasted byte reaches the file at once (no Enter needed)."""
+    target_file = tmp_path / "terminal.txt"
+    reader = f"stty -icanon; exec cat > '{target_file}'"
+    window = private_display.open_focused(
+        ["xfce4-terminal", "--disable-server", "--title", TERMINAL_TITLE, "-x", "sh", "-c", reader], TERMINAL_TITLE)
+    wm_class = x("xprop", "-id", window, "WM_CLASS").lower()
+    assert "kitty" not in wm_class and any(name in wm_class for name in TERMINAL_WM_CLASSES), wm_class
+    wait_for(lambda: target_file.exists())  # cat is reading
     return PrivateDesktop(target_file)
 
 
@@ -123,18 +151,16 @@ def kitty_terminal(private_display, tmp_path):
 
     Kitty listens on /tmp/kitty-socket-<pid> like the user's own Kitty, which is where votype looks.
     """
-    env, processes = private_display
 
     def start(bracketed_paste: bool) -> Path:
         received = tmp_path / "received.bin"
         recorder = [SYSTEM_PYTHON, str(RECORDER_SCRIPT), str(received)]
-        processes.append(subprocess.Popen(
-            ["kitty", "--config", "NONE", "--title", KITTY_TITLE, "-o", "allow_remote_control=yes",
-             "-o", "listen_on=unix:/tmp/kitty-socket-{kitty_pid}", "-o", "confirm_os_window_close=0",
-             *recorder, *(["--bracketed-paste"] if bracketed_paste else [])],
-            env={**env, "LIBGL_ALWAYS_SOFTWARE": "1"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        private_display.open_focused(
+            ["env", "LIBGL_ALWAYS_SOFTWARE=1", "kitty", "--config", "NONE", "--title", KITTY_TITLE,
+             "-o", "allow_remote_control=yes", "-o", "listen_on=unix:/tmp/kitty-socket-{kitty_pid}",
+             "-o", "confirm_os_window_close=0", *recorder, *(["--bracketed-paste"] if bracketed_paste else [])],
+            KITTY_TITLE)
         wait_for(Path(f"{received}.ready").exists)
-        focus(KITTY_TITLE)
         return received
 
     return start
@@ -163,6 +189,12 @@ def test_back_to_back_dictations_all_arrive(private_desktop):
         XdotoolTyper().type_text(part)
 
     assert wait_for(lambda: private_desktop.typed() == "第一句。第二句。third.", timeout_s=2.0)
+
+
+def test_dictation_is_pasted_into_a_terminal(private_terminal):
+    XdotoolTyper().type_text(DICTATION)
+
+    assert wait_for(lambda: private_terminal.typed() == DICTATION, timeout_s=2.0), private_terminal.typed()
 
 
 def test_multi_line_dictation_is_pasted_into_a_gui_window_with_its_line_breaks(private_desktop):

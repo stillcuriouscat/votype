@@ -22,6 +22,7 @@ from typing import Callable
 import pytest
 
 SAMPLE_RATE = 16000
+LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
 
 
 @dataclass
@@ -109,8 +110,9 @@ def asr_reply(text):
     return lambda _request: (200, {"text": text})
 
 
-def polish_reply(text):
-    return lambda _request: (200, {"choices": [{"message": {"role": "assistant", "content": text}}]})
+def polish_reply(text, finish_reason="stop"):
+    choice = {"message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}
+    return lambda _request: (200, {"choices": [choice]})
 
 
 def models_reply(model_ids):

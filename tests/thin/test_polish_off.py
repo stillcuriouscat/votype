@@ -10,7 +10,7 @@ import sqlite3
 
 import pytest
 
-from tests.thin.conftest import asr_reply, models_reply, openai_endpoint
+from tests.thin.conftest import LONG_PRIMARY, asr_reply, models_reply, openai_endpoint
 from votype import chinese, cli, daemon, model_picker, settings, training_data
 from votype.config import ConfigRoot
 
@@ -53,7 +53,7 @@ def asr_service(reply_text, model_ids=None):
 @pytest.fixture
 def services(fake_service, root):
     """Primary (reports sensevoice-small), secondary (404 on /models) and Polishing endpoint, all stored."""
-    primary = fake_service(asr_service("主文本", ["sensevoice-small"]))
+    primary = fake_service(asr_service(LONG_PRIMARY, ["sensevoice-small"]))
     secondary = fake_service(asr_service("這個軟體"))
     polishing = fake_service(openai_endpoint("润色。", ["gpt-x"]))
     settings.set_url(root, settings.PRIMARY_ASR, primary.base_url)
@@ -179,7 +179,7 @@ def test_polish_off_sends_only_to_the_chosen_asr_and_never_polishes(root, servic
 
     assert transcribe(root, recording, api_key_file) == 0
 
-    assert capsys.readouterr().out.strip() == "主文本"
+    assert capsys.readouterr().out.strip() == LONG_PRIMARY
     assert len(posts(primary)) == 1
     assert secondary.requests == [] and polishing.requests == []
 
@@ -204,7 +204,7 @@ def test_polish_off_needs_no_api_key(root, services, recording, tmp_path, capsys
 
     assert transcribe(root, recording, tmp_path / "no-such-key") == 0
 
-    assert capsys.readouterr().out.strip() == "主文本"
+    assert capsys.readouterr().out.strip() == LONG_PRIMARY
 
 
 def test_chosen_asr_failure_reports_and_types_nothing(root, services, recording, api_key_file,
@@ -277,7 +277,7 @@ def test_daemon_transcriber_reads_polish_off_per_recording(root, services, recor
     transcriber = daemon.pipeline_transcriber(root, api_key_file, notifier=_SilentNotifier())
 
     settings.set_polish(root, False)
-    assert transcriber(recording, lambda: polishing_started.append(1)) == "主文本"
+    assert transcriber(recording, lambda: polishing_started.append(1)) == LONG_PRIMARY
     settings.set_polish(root, True)
     assert transcriber(recording, lambda: polishing_started.append(1)) == "润色。"
 
