@@ -135,6 +135,25 @@ def test_length_guard_outputs_primary_text(fake_service, recording, config_root,
     assert len(polishing.requests) == 1
 
 
+@pytest.mark.parametrize("empty", ["", "  ", "\n \n"])
+def test_empty_polish_output_outputs_primary_text(empty, fake_service, recording, config_root, api_key_file,
+                                                  notifications, capsys):
+    """An empty Polish reply is a Polish failure, not silence: the utterance must not be lost."""
+    primary = fake_service(asr_reply("主文本"))
+    secondary = fake_service(asr_reply("secondary text"))
+    polishing = fake_service(polish_reply(empty))
+
+    exit_code = run_cli(recording, config_root, api_key_file, primary.base_url, secondary.base_url,
+                        polishing.base_url, model="gpt-x")
+
+    assert exit_code == 0
+    assert capsys.readouterr().out.strip() == "主文本"
+    assert_reported_once(notifications, config_root, "Polishing endpoint", "empty output")
+    rows = read_rows(config_root / "transcriptions.csv")
+    assert rows[1][2:] == ["主文本", "secondary text", "主文本", "gpt-x", "polish", *POLISH_ON_TAIL]
+    assert len(polishing.requests) == 1
+
+
 # --- primary ASR fails -> nothing, no Polish ---------------------------------------------------
 
 @pytest.mark.parametrize("kind", list(FAILURES))

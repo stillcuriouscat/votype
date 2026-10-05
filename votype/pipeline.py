@@ -10,7 +10,7 @@ No step is retried and no other service is tried. Each failure is reported once
   - the Recording is digital silence (dead microphone): no final text, no service is called;
   - primary ASR fails: no final text, no Polish request;
   - secondary ASR fails: Polish the primary text alone;
-  - Polish fails: the final text is the primary text;
+  - Polish fails (including empty output): the final text is the primary text;
   - Polish off, the single ASR fails: no final text;
   - Polish off, the conversion is unavailable: the final text is the unconverted ASR text.
 """
@@ -121,7 +121,7 @@ def _default_reporter(settings: PipelineSettings, config_root: ConfigRoot) -> Re
 
 
 def _one_line(text: str) -> str:
-    """Join the ASR service's per-segment lines: typed as is, each newline would press Enter."""
+    """Join ASR segments or Polish output lines: typed as is, each newline would press Enter."""
     return " ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
@@ -178,10 +178,12 @@ def _report(reporter: Reporter, step: str, error: ServiceError) -> Failure:
 
 def _polish_or_primary(settings: PipelineSettings, transcript: Transcript,
                        reporter: Reporter) -> tuple[str, Failure | None]:
+    """The Polish output, or the primary text when Polish fails; either joined into one line."""
     try:
-        return polish(settings.polishing, settings.system_prompt, transcript), None
+        polished = polish(settings.polishing, settings.system_prompt, transcript)
     except ServiceError as exc:
-        return transcript.primary, _report(reporter, STEP_POLISH, exc)
+        return _one_line(transcript.primary), _report(reporter, STEP_POLISH, exc)
+    return _one_line(polished), None
 
 
 def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,

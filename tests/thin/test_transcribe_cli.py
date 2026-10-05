@@ -148,6 +148,28 @@ def test_output_at_exactly_twice_input_passes(services, recording, config_root, 
     assert capsys.readouterr().out.strip() == "短句。。"
 
 
+def test_multi_line_polish_output_becomes_one_line(services, recording, config_root, api_key_file, capsys):
+    """Typed into a terminal, each newline would press Enter and run half a command."""
+    primary, secondary, polishing = services(primary="第一行第二行第三行都是比较长的主文本内容",
+                                             polished="line one\nline two\r\n  line three ")
+
+    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+
+    assert capsys.readouterr().out == "line one line two line three\n"
+    assert read_rows(config_root / "transcriptions.csv")[1][4] == "line one line two line three"
+
+
+def test_multi_line_primary_text_becomes_one_line_when_polish_fails(services, recording, config_root,
+                                                                     api_key_file, capsys, notifications):
+    primary, secondary, polishing = services(primary="第一段\n第二段", polished="远远超过两倍长度的润色输出结果")
+
+    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+
+    assert capsys.readouterr().out == "第一段 第二段\n"
+    assert len(notifications) == 1 and "length guard" in notifications[0][1]
+    assert read_rows(config_root / "transcriptions.csv")[1][4] == "第一段 第二段"
+
+
 def test_leading_clipping_is_trimmed_before_upload(services, tmp_path, config_root, api_key_file):
     clipped = write_wav(tmp_path / "clipped.wav", square(0.2, 32000) + tone(1.0, 3000))
     primary, secondary, polishing = services()
