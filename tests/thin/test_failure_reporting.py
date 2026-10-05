@@ -15,6 +15,7 @@ import pytest
 
 from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply
 from votype import asr, cli, polish, reporting
+from votype.reporting import Reporter
 
 API_KEY = "test-secret-key"
 SHORT_TIMEOUT_S = 1.0  # generous: a busy host must not turn a quick fake reply into a timeout
@@ -387,3 +388,47 @@ def test_notifier_failure_is_logged(tmp_path):
     reporter.report("Polishing endpoint failed: down")
 
     assert "Polishing endpoint failed: down" in (tmp_path / "errors.log").read_text(encoding="utf-8")
+
+
+def test_unwritable_error_log_still_notifies_with_the_reason(tmp_path, notifications):
+    """Decision 7a: when errors.log cannot be written (disk full, permissions), the failure must still
+    reach the user, and the notification says why the log is missing."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        reported = Reporter(locked / "errors.log").report("primary ASR service failed: HTTP 500. Nothing was typed.")
+    finally:
+        locked.chmod(0o755)
+
+    assert len(notifications) == 1
+    body = notifications[0][1]
+    assert body == reported
+    assert body.startswith("primary ASR service failed: HTTP 500. Nothing was typed.")
+    assert "errors.log" in body and "Permission denied" in body
+
+
+@pytest.mark.parametrize("key_state", ["missing", "empty"])
+def test_unreadable_api_key_file_outputs_primary_text(fake_service, recording, config_root, tmp_path, capsys,
+                                                      notifications, key_state):
+    """Decision 5a: an API key file that is missing or empty is a Polish failure: the primary text is the
+    output, reported once naming the file, the CSV row says polish, and no Polish request is sent."""
+    key_file = tmp_path / "client_api_key"
+    if key_state == "empty":
+        key_file.write_text("  \n")
+    primary, secondary = fake_service(asr_reply(LONG_PRIMARY)), fake_service(asr_reply("second"))
+    polishing = fake_service(polish_reply("润色。"))
+
+    exit_code = run_cli(recording, config_root, key_file, primary.base_url, secondary.base_url, polishing.base_url)
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.out.strip() == LONG_PRIMARY
+    assert len(notifications) == 1
+    body = notifications[0][1]
+    assert "Polishing endpoint" in body and str(key_file) in body and "unpolished" in body
+    assert body in (config_root / "errors.log").read_text(encoding="utf-8")
+    assert polishing.requests == []
+    assert len(primary.requests) == 1 and len(secondary.requests) == 1
+    row = read_rows(config_root / "transcriptions.csv")[1]
+    assert (row[2], row[4], row[6]) == (LONG_PRIMARY, LONG_PRIMARY, "polish")

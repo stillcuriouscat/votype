@@ -101,6 +101,7 @@ def main() -> int:
         typer=FakeTyper(args.out_dir / "typed.jsonl", args.typing_delay_s, args.typing_failures),
         notifier=notifier,
         polishing_model=daemon.stored_polishing_model(root),
+        check_settings=daemon.stored_settings_check(root),
     )
     core = daemon.Daemon(root, components, max_recording_bytes=args.max_recording_bytes)
     print("ready", flush=True)

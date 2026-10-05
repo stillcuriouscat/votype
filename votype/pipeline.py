@@ -91,16 +91,20 @@ class PipelineSettings:
         return self.primary if self.single_asr == PRIMARY_ASR else self.secondary
 
 
-def settings_from(user_settings: Settings, api_key: str) -> PipelineSettings:
+def settings_from(user_settings: Settings, api_key_file: Path) -> PipelineSettings:
     """Pipeline settings for one Recording from the user settings (load them fresh per Recording).
 
-    `api_key` may be empty when Polish is off: no Polish request is made then.
+    The API key is read only when Polish is on. A key file that cannot be used makes every Polish attempt
+    fail with the reason (the primary text is typed).
     """
+    api_key, api_key_error = (config.read_api_key_for_polish(api_key_file) if user_settings.polish_enabled
+                              else ("", ""))
     return PipelineSettings(
         primary=AsrService("primary ASR service", user_settings.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL),
         secondary=AsrService("secondary ASR service", user_settings.secondary_asr,
                              config.DEFAULT_SECONDARY_ASR_MODEL),
-        polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key),
+        polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key,
+                                    api_key_error),
         system_prompt=default_system_prompt(),
         polish_enabled=user_settings.polish_enabled,
         single_asr=user_settings.single_asr,
@@ -162,6 +166,15 @@ def _default_reporter(settings: PipelineSettings, config_root: ConfigRoot) -> Re
     return Reporter(config_root.error_log, secrets=(settings.polishing.api_key,))
 
 
+def _save_training_row(reporter: Reporter, csv_path: Path, *row: str, **columns: str) -> None:
+    """Append the Training data row. A config root that cannot be written (full disk, permissions)
+    is reported and never costs the user the text (decision 2026-10-05, 7a)."""
+    try:
+        training_data.append_row(csv_path, *row, **columns)
+    except OSError as exc:
+        reporter.report(f"Training data row not saved to {csv_path}: {exc.strerror or exc}.")
+
+
 def _one_line(text: str) -> str:
     """Join the ASR service's per-segment lines (segment breaks are not paragraphs)."""
     return " ".join(line.strip() for line in text.splitlines() if line.strip())
@@ -209,8 +222,8 @@ def _run_single_asr(recording: Path, pieces: list[Piece], settings: PipelineSett
             failures.append(simplify_failure)
     result = PipelineResult(transcript=None, final_text=final_text, failures=tuple(failures))
     is_primary = settings.single_asr == PRIMARY_ASR
-    training_data.append_row(
-        config_root.training_csv, recording, text if is_primary else "", "" if is_primary else text,
+    _save_training_row(
+        reporter, config_root.training_csv, recording, text if is_primary else "", "" if is_primary else text,
         final_text, "", "+".join(result.failed_steps),
         polish=training_data.POLISH_OFF, asr_service=service.base_url, asr_model=service.model,
     )
@@ -226,8 +239,8 @@ def _no_signal(recording: Path, settings: PipelineSettings, config_root: ConfigR
         polishing_model, polish_state = settings.polishing.model, training_data.POLISH_ON
     else:
         polishing_model, polish_state = "", training_data.POLISH_OFF
-    training_data.append_row(config_root.training_csv, recording, "", "", "", polishing_model, STEP_NO_SIGNAL,
-                             polish=polish_state)
+    _save_training_row(reporter, config_root.training_csv, recording, "", "", "", polishing_model, STEP_NO_SIGNAL,
+                       polish=polish_state)
     return PipelineResult(transcript=None, final_text="", failures=(failure,))
 
 
@@ -380,8 +393,8 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
             failures.append(polish_failure)
 
     result = PipelineResult(transcript=transcript, final_text=final_text, failures=tuple(failures))
-    training_data.append_row(
-        config_root.training_csv, recording, primary_text or "", secondary_text or "",
+    _save_training_row(
+        reporter, config_root.training_csv, recording, primary_text or "", secondary_text or "",
         final_text, "" if short or silence else settings.polishing.model, "+".join(result.failed_steps),
         polish=training_data.POLISH_SHORT if short else training_data.POLISH_ON,
     )

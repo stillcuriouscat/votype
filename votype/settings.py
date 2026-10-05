@@ -9,8 +9,8 @@ key/value table; unknown rows, columns and tables are ignored, never dropped or 
 """
 
 import sqlite3
-from collections.abc import Iterable
-from contextlib import closing
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -76,6 +76,10 @@ DEFAULTS = Settings(
 )
 
 
+class SettingsDamaged(sqlite3.DatabaseError):
+    """The settings database is not a readable SQLite database; Votype refuses to work until it is repaired."""
+
+
 class InvalidSettingError(ValueError):
     """A setting name or value was rejected; nothing was stored."""
 
@@ -112,7 +116,7 @@ def load(root: ConfigRoot) -> Settings:
     """Current settings: stored values over the defaults. Never creates files."""
     if not root.settings_db.exists():
         return DEFAULTS
-    with closing(_connect(root)) as db:
+    with _database(root) as db:
         db.execute(_SCHEMA)  # the file may exist before its first writer created the table
         rows = db.execute("SELECT key, value FROM settings").fetchall()
     stored = {
@@ -215,9 +219,25 @@ def _connect(root: ConfigRoot) -> sqlite3.Connection:
     return db
 
 
+@contextmanager
+def _database(root: ConfigRoot) -> Iterator[sqlite3.Connection]:
+    """An open settings database; a damaged file raises SettingsDamaged naming it and the repair.
+
+    OperationalError (locked, unable to open) is not damage and passes through unchanged.
+    """
+    try:
+        with closing(_connect(root)) as db:
+            yield db
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError as exc:
+        raise SettingsDamaged(f"the settings database {root.settings_db} is damaged ({exc}); "
+                              f"run `votype setup` to repair it") from exc
+
+
 def _store(root: ConfigRoot, key: str, value: str) -> None:
     root.path.mkdir(parents=True, exist_ok=True)
-    with closing(_connect(root)) as db:
+    with _database(root) as db:
         db.execute(_SCHEMA)
         db.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
