@@ -78,13 +78,16 @@ export async function startDaemon(root) {
   }
 }
 
-/** Open the page in a fresh browser profile, maximised on the private display; returns a closer. */
+/**
+ * Open the page in a fresh browser profile on the private display; returns a closer. The window is
+ * tall enough to show the whole page, the "Polish off" rows included, under GNOME's top bar too.
+ */
 export async function openPage(url) {
   const profile = mkdtempSync(join(process.env.VOTYPE_GUI_WORK, 'browser-'));
   const child = spawn(BROWSER, [
     `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--password-store=basic',
     '--disable-features=Translate', '--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT',
-    '--window-position=0,0', '--window-size=1024,768', '--new-window', url,
+    '--window-position=0,0', '--window-size=1024,960', '--new-window', url,
   ], { stdio: 'ignore' });
   const deadline = Date.now() + PAGE_TIMEOUT_MS;
   while (!windowNamed('Votype')) {

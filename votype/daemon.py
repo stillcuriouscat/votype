@@ -602,12 +602,23 @@ def _accept_loop(listener: socket.socket, core: Daemon, stopping: threading.Even
         threading.Thread(target=_serve_connection, args=(connection, core), name="client", daemon=True).start()
 
 
-def wait_for_termination_signal() -> None:
-    """Headless main loop: block until SIGTERM or SIGINT."""
-    stop = threading.Event()
+_termination = threading.Event()
+
+
+def catch_termination_signals() -> None:
+    """Catch SIGTERM and SIGINT from the very start: the socket accepts `votype kill` as soon as it is
+    bound, and a stop that arrives during the rest of the startup is honoured by the main loop."""
     for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, lambda *_: stop.set())
-    while not stop.wait(0.5):
+        signal.signal(signum, lambda *_: _termination.set())
+
+
+def termination_requested() -> bool:
+    return _termination.is_set()
+
+
+def wait_for_termination_signal() -> None:
+    """Headless main loop: block until SIGTERM or SIGINT. Needs catch_termination_signals() first."""
+    while not _termination.wait(0.5):
         pass
 
 

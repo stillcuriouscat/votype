@@ -6,7 +6,7 @@ with its own D-Bus session, so nothing touches the user's display or their notif
 State is verified, not traces: text read back from the Kitty window, CSV rows, errors.log,
 `votype status`, and the process table.
 
-Usage:  python3 tests/e2e/candidate_e2e.py dist/votype_<ver>_all.deb local/fixtures/e2e_replay.json
+Usage:  python3 -m tests.e2e.candidate_e2e dist/votype_<ver>_all.deb local/fixtures/e2e_replay.json
 Results: local/e2e-results/<timestamp>/ (contains the user's transcripts; never commit them).
 """
 
@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from tests.quota import is_quota_error
+
 REPO = Path(__file__).resolve().parents[2]
 DISPLAY = ":95"
 UNUSED_PORT_URLS = {
@@ -34,7 +36,6 @@ REAL_URLS = {
     "secondary-asr": "http://127.0.0.1:8050/v1",
     "polishing-endpoint": "http://127.0.0.1:8317/v1",
 }
-QUOTA_MARKERS = ("429", "usage_limit_reached")
 IDLE_TIMEOUT_S = 120
 TEST_KITTY_SOCKET_DIR = "/tmp"
 TRADITIONAL_SAMPLE = set("這個們還會對說時麼為們個進現發點樣經過還與應當實")
@@ -248,7 +249,7 @@ def utterance(env: Env, wav: str | None) -> dict:
     latency = time.time() - stopped
     time.sleep(0.5)
     new_errors = error_log(env)[errors_before:]
-    if any(m in new_errors for m in QUOTA_MARKERS):
+    if is_quota_error(new_errors):
         raise QuotaExhausted(new_errors)
     rows = csv_rows(env)
     return {"ok": idle, "typed": typed_since(env, marker), "latency_s": round(latency, 2),

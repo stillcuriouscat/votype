@@ -88,6 +88,7 @@ def main() -> int:
     args = parser.parse_args()
 
     root = ConfigRoot(args.root)
+    daemon.catch_termination_signals()
     try:
         listener = daemon.bind_socket(root.path)
     except daemon.DaemonAlreadyRunning as exc:

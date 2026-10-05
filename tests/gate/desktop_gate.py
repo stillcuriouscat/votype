@@ -1,6 +1,6 @@
 """Install test of a Candidate .deb, run INSIDE the gate container (see scripts/pre-release-check).
 
-    python3 /gate/tests/gate/desktop_gate.py CANDIDATE_VERSION PRODUCTION_VERSION
+    cd /gate && python3 -m tests.gate.desktop_gate CANDIDATE_VERSION PRODUCTION_VERSION
 
 Runs as the container's desktop user, who installs packages the way the user does: `sudo dpkg -i`.
 Everything here is the container's own (systemd user manager, D-Bus, dconf, Xvfb + gnome-shell,
@@ -11,10 +11,15 @@ services. In order:
   - upgrade: `sudo dpkg -i /gate/candidate.deb` -> the running daemon is a new process that reports
     the Candidate's version, and the user's hotkey is unchanged; lintian has no errors or warnings;
   - systemd: the packaged unit, status (channel=production), restart (new MainPID);
-  - tray: one item registered with GNOME Shell; (Midscene) its menu's Settings... opens the dialog;
-  - hotkey + real microphone: Super+R (xdotool -> gnome-shell -> gsd-media-keys -> votype toggle)
-    starts a Recording, the fixture is played through the host speakers (its own paplay stream; the
-    speaker is at 100% only meanwhile, then restored exactly), Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
+  - tray: one item registered with GNOME Shell; (Midscene) its menu's Settings... opens the settings
+    page in the user's default browser (Google Chrome);
+  - hotkey + real microphone: a desktop notification on the user's own desktop asks them to pause
+    their audio for about a minute (tests/gate/host_notify.py relays it, a second one says when it is
+    over); once the host speaker plays nothing for a few seconds (the microphone hears the room; it is
+    measured again right before and after the fixture, RMS only), Super+R (xdotool -> gnome-shell ->
+    gsd-media-keys -> votype toggle) starts a Recording, the fixture is played through the host
+    speakers (its own paplay stream; the speaker is at 100% only meanwhile, then restored exactly),
+    Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
   - the settings page flow (tests/gui/settings-page.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
   - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
@@ -49,12 +54,17 @@ import subprocess
 import sys
 import time
 import wave
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
+from tests.quota import is_quota_error
+
 RESULTS = Path("/tmp/gate-results")
-GUI_SRC = Path("/gate/tests/gui")
-GUI_DIR = Path("/tmp/gui")
+# A writable copy of tests/ (the GUI scripts need node_modules next to them): tests/gui/votype.mjs
+# finds the checkout two levels above itself and runs tests.drivers.setup_driver from there.
+GUI_REPO = Path("/tmp/gate-repo")
+GUI_DIR = GUI_REPO / "tests" / "gui"
 GUI_MODULES = Path("/opt/gate-gui/node_modules")
 FIXTURE = Path("/gate/fixture.wav")
 PULSE_SERVER = "unix:/run/host-audio/pulse-native"
@@ -95,14 +105,38 @@ VISION_BUDGET = int(os.environ.get("VOTYPE_GATE_VISION_BUDGET", "40"))
 PLAY_VOLUME = os.environ.get("VOTYPE_GATE_PLAY_VOLUME", "65536")  # paplay stream volume: 65536 = 100%
 PLAY_IDENTITY = "votype-gate-smoke"
 FIXTURE_REF = os.environ.get("VOTYPE_GATE_FIXTURE_REF", "")  # what the fixture says
+RESTORE_TIMEOUT_S = 2  # PipeWire applies a volume change a moment after pactl returns
+# The microphone hears the whole room: anything else the host speaker plays drowns the fixture
+# (2026-10-05 22:52: a video playing in the user's browser was typed instead, CER 0.98). Right before
+# the fixture, the user is asked on their desktop to pause their audio (about a minute, user
+# 2026-10-06), and the smoke waits until the speaker plays nothing for QUIET_STREAK captures in a row.
+QUIET_RMS = 30
+QUIET_STREAK = 2  # captures of about 1.5 s each
+HOST_EVENTS = Path("/gate-host")  # shared with the host's notification relay (tests/gate/host_notify.py)
+PIPEWIRE_REMOTE = "/run/host-audio/pipewire-0"
+CAPTURE_RATE = 16000
+CAPTURE_FORMAT = ("--format=s16", f"--rate={CAPTURE_RATE}", "--channels=1")
+CAPTURE_BYTES_PER_S = CAPTURE_RATE * 2  # s16 mono
+# parecord of the speaker's monitor often delivered nothing within a second (2026-10-05), which
+# read as silence; pw-record delivers at once, and a shorter capture is not a measurement.
+MIN_CAPTURE_S = 1
+QUIET_TIMEOUT_S = int(os.environ.get("VOTYPE_GATE_QUIET_TIMEOUT", "600"))
 # Character error rate of the typed text against FIXTURE_REF. A clearly heard fixture types at
 # 0.1-0.2; above this the microphone heard fragments or the room, not the fixture.
 MAX_SMOKE_CER = 0.5
 STARTUP_TIMEOUT_S = 60
 PIPELINE_TIMEOUT_S = 120
-QUOTA_MARKERS = ("429", "usage_limit_reached")
 # cer() ignores punctuation, so a Polish prompt or model that drops it would still pass the smoke.
 CHINESE_PUNCTUATION = re.compile(r"[，。？！、；：]")
+
+
+def copy_gui_scripts(repo: Path, dest: Path) -> Path:
+    """Copy repo's tests/ to dest/tests and link the gate's node_modules into its gui/; returns that gui/."""
+    ignore = shutil.ignore_patterns("node_modules", "midscene_run", "__pycache__")
+    shutil.copytree(repo / "tests", dest / "tests", ignore=ignore)
+    gui = dest / "tests" / "gui"
+    (gui / "node_modules").symlink_to(GUI_MODULES)
+    return gui
 
 
 class Stop(Exception):
@@ -291,16 +325,72 @@ def sink_state() -> tuple[str, tuple[str, ...], str]:
 def speaker_at_full_volume():
     """The default speaker at 100% and unmuted while the fixture plays, then exactly the previous
     volume and mute again, also on failure. The user decided this (voice_input-846.19 notes,
-    "USER DECISION" 2026-10-02); it is the gate's only change to a host volume."""
+    "USER DECISION" 2026-10-02); it is the gate's only change to a host volume.
+
+    Yields {"before": state}; on exit it also holds "restored", the state read back after the restore."""
     before = sink_state()
     sink, volumes, mute = before
+    speaker = {"before": before}
     try:
         pactl("set-sink-mute", sink, "0")
         pactl("set-sink-volume", sink, "100%")
-        yield before
+        yield speaker
     finally:
         pactl("set-sink-volume", sink, *volumes)
         pactl("set-sink-mute", sink, "1" if mute == "yes" else "0")
+        wait(lambda: sink_state() == before, RESTORE_TIMEOUT_S, 0.1)
+        speaker["restored"] = sink_state()
+
+
+def pcm_rms(pcm: bytes) -> int:
+    """RMS of 16-bit little-endian mono samples (a trailing odd byte is ignored)."""
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm[:len(pcm) // 2 * 2])
+    return round(math.sqrt(sum(s * s for s in samples) / max(1, len(samples))))
+
+
+def is_silent(pcm: bytes) -> bool:
+    """At least MIN_CAPTURE_S of (nearly) digital zero. A capture that delivered less proves nothing."""
+    return len(pcm) >= MIN_CAPTURE_S * CAPTURE_BYTES_PER_S and pcm_rms(pcm) <= QUIET_RMS
+
+
+def other_streams() -> list[str]:
+    """The applications with a playback stream on the host, other than the gate's own."""
+    apps = re.findall(r'application\.name = "([^"]*)"', pactl("list", "sink-inputs"))
+    return sorted(set(apps) - {PLAY_IDENTITY})
+
+
+def speaker_sound() -> bytes:
+    """A bit more than MIN_CAPTURE_S of what the host's default speaker plays (the mix of all its
+    streams). The sound stays in this process; only its length and RMS are reported."""
+    sink = pactl("get-default-sink")
+    return subprocess.run(["timeout", str(MIN_CAPTURE_S + 0.5), "pw-record", "--target", sink,
+                           "-P", "stream.capture.sink=true", *CAPTURE_FORMAT, "-"],
+                          capture_output=True, timeout=30,
+                          env={**os.environ, "PIPEWIRE_REMOTE": PIPEWIRE_REMOTE}).stdout
+
+
+def wait_for_silence(measure: Callable[[], bytes], timeout_s: float, streak: int = QUIET_STREAK) -> tuple[bool, bytes]:
+    """Measure until STREAK captures in a row are silent: (True, last capture); (False, last capture)
+    once timeout_s has passed without that."""
+    deadline = time.monotonic() + timeout_s
+    silent_in_a_row, was_silent = 0, True
+    while True:
+        sound = measure()
+        silent = is_silent(sound)
+        silent_in_a_row = silent_in_a_row + 1 if silent else 0
+        if silent_in_a_row >= streak:
+            return True, sound
+        if time.monotonic() >= deadline:
+            return False, sound
+        if was_silent and not silent:
+            print(f"waiting for the host speaker to fall silent before the smoke: {len(sound)} bytes, "
+                  f"RMS {pcm_rms(sound)}", flush=True)
+        was_silent = silent
+
+
+def tell_host(event: str, directory: Path = HOST_EVENTS) -> None:
+    """Ask the host's relay to show EVENT's desktop notification (once per event)."""
+    (directory / event).touch()
 
 
 def cer(ref: str, out: str) -> float:
@@ -324,8 +414,7 @@ def wav_rms(path: Path) -> int | None:
             frames = w.readframes(w.getnframes())
     except (OSError, wave.Error):
         return None
-    samples = struct.unpack(f"<{len(frames) // 2}h", frames)
-    return round(math.sqrt(sum(s * s for s in samples) / max(1, len(samples))))
+    return pcm_rms(frames)
 
 
 def store_primary_asr(url: str) -> str:
@@ -349,7 +438,8 @@ class Gate:
         self.results: dict[str, tuple[bool, str]] = {}
         self.vision_calls = 0
         self.kitty_socket = ""
-        self.speaker: tuple = ()
+        self.speaker: dict = {}
+        self.other_sound: dict[str, bytes] = {}  # what the speaker played around the fixture
 
     def check(self, name: str, ok: bool, detail: str = "", required: bool = False) -> None:
         self.results[name] = (bool(ok), str(detail)[:300])
@@ -466,6 +556,10 @@ class Gate:
         self.check("tray_one_item_registered_with_gnome_shell", len(items()) == 1, items())
         ok, output = self.midscene("tray-page", "desktop-session.mjs", "tray-page")
         self.check("tray_menu_settings_opens_settings_page", ok, "Midscene: Settings... opens the page in a browser")
+        # The user's browser (the default profile) is the only Chrome running now; close it, so the
+        # settings page flow finds only its own window.
+        run("pkill", "-x", "chrome", check=False)
+        wait(lambda: not run("pgrep", "-x", "chrome", check=False).stdout, 20)
 
     def kitty(self) -> None:
         # The Candidate types into the focused Kitty through /tmp/kitty-socket-<pid>: the container's own /tmp.
@@ -497,30 +591,59 @@ class Gate:
         recorder = recorders()
         time.sleep(0.5)
         if play:
-            with speaker_at_full_volume() as before:
-                self.speaker = before
+            with speaker_at_full_volume() as speaker:
+                self.speaker = speaker
+                # The microphone hears whatever else the speaker plays, and the user may start a video
+                # at any time: the speaker is measured again right before and right after the fixture.
+                self.other_sound = {"before the fixture": speaker_sound()}
                 # Its own stream identity: the host's WirePlumber remembers stream volumes per
                 # application, so this stream can never change how the user's own paplay sounds.
                 run("paplay", f"--volume={PLAY_VOLUME}", f"--property=application.name={PLAY_IDENTITY}",
                     f"--property=media.name={PLAY_IDENTITY}", str(FIXTURE), timeout=120, PULSE_SERVER=PULSE_SERVER)
+                self.other_sound["after the fixture"] = speaker_sound()
+            tell_host("speaker-done")
         time.sleep(1.0)
         run("xdotool", "key", "super+r")
         idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
         time.sleep(0.5)
         errors = text_of(PROD_ROOT / "errors.log")[errors_before:].strip()
-        if any(m in errors for m in QUOTA_MARKERS):
+        if is_quota_error(errors):
             raise Stop(f"Polishing endpoint quota: {errors[:200]}")
         return {"recording": recording, "recorder": recorder, "idle": idle, "errors": errors,
                 "rows": training_rows()[rows_before:], "typed": self.kitty_text_after(marker),
                 "orphans": recorders()}
 
+    def wait_for_quiet_speaker(self) -> bool:
+        """Wait until the host speaker plays nothing for a few seconds; False after QUIET_TIMEOUT_S."""
+        started = time.monotonic()
+        quiet, sound = wait_for_silence(speaker_sound, QUIET_TIMEOUT_S)
+        if quiet:
+            detail = f"silent after {time.monotonic() - started:.0f} s"
+        else:
+            detail = (f"the host speaker still played sound {QUIET_TIMEOUT_S} s after the desktop notification "
+                      f"asked to pause audio ({len(sound)} bytes, RMS {pcm_rms(sound)}, max {QUIET_RMS}; "
+                      f"playback streams: {other_streams()}); the fixture was not played")
+        self.check("host_speaker_silent_before_smoke", quiet, detail)
+        return quiet
+
     def real_mic_smoke(self) -> None:
-        r = self.hotkey_recording("<<GATE-SMOKE>>", play=True)
+        tell_host("speaker-needed")
+        try:
+            if not self.wait_for_quiet_speaker():
+                return  # the fixture would be typed together with the other sound: nothing to learn
+            r = self.hotkey_recording("<<GATE-SMOKE>>", play=True)
+        finally:
+            tell_host("speaker-done")  # once, normally right after the fixture (hotkey_recording)
         self.check("hotkey_super_r_starts_recording", r["recording"] and len(r["recorder"]) == 1, r["recorder"])
         self.check("hotkey_super_r_stops_back_to_idle_no_orphan", r["idle"] and not r["orphans"], r["orphans"])
         row = r["rows"][-1] if r["rows"] else {}
-        self.check("speaker_restored_after_smoke", bool(self.speaker) and sink_state() == self.speaker,
-                   f"{self.speaker}")
+        self.check("speaker_silent_around_the_fixture",
+                   len(self.other_sound) == 2 and all(is_silent(pcm) for pcm in self.other_sound.values()),
+                   ", ".join(f"{when}: {len(pcm)} bytes, RMS {pcm_rms(pcm)}" for when, pcm in self.other_sound.items())
+                   + f" (max {QUIET_RMS}); playback streams: {other_streams()}")
+        before, restored, now = self.speaker.get("before"), self.speaker.get("restored"), sink_state()
+        self.check("speaker_restored_after_smoke", before is not None and before == restored == now,
+                   f"before {before}; read back after the restore {restored}; at the end of the smoke {now}")
         error_rate = cer(FIXTURE_REF, r["typed"])
         self.check("real_mic_fixture_text_typed_into_kitty", bool(FIXTURE_REF) and error_rate <= MAX_SMOKE_CER,
                    f"CER={error_rate:.2f} (max {MAX_SMOKE_CER}) typed={r['typed'][:100]!r} "
@@ -771,8 +894,7 @@ class Gate:
 
     def run(self) -> int:
         (RESULTS / "shots").mkdir(parents=True, exist_ok=True)
-        shutil.copytree(GUI_SRC, GUI_DIR, ignore=shutil.ignore_patterns("node_modules", "midscene_run"))
-        (GUI_DIR / "node_modules").symlink_to(GUI_MODULES)
+        copy_gui_scripts(REPO, GUI_REPO)
         started = time.time()
         try:
             self.desktop()

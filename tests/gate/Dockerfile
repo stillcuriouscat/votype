@@ -66,10 +66,15 @@ RUN systemctl mask getty.target console-getty.service systemd-udevd.service syst
 COPY gate/image/ /
 # scripts/pre-release-check writes the Polishing endpoint key to /run/secrets/polish_api_key
 # (tester's, mode 0600) at run time; votype and Midscene read it through their default path.
+# Google Chrome is the desktop's default browser (/etc/xdg/mimeapps.list) and, like the user's,
+# has been started before: "First Run" in its profile skips the terms dialog of a first start,
+# which would otherwise hide the settings page that the tray opens.
 RUN dconf update \
     && systemctl enable gate-loopback@8040 gate-loopback@8050 gate-loopback@8317 \
     && install -d -o tester -g tester /home/tester/.config /home/tester/.config/cli-proxy-api \
-    && ln -s /run/secrets/polish_api_key /home/tester/.config/cli-proxy-api/client_api_key
+    && ln -s /run/secrets/polish_api_key /home/tester/.config/cli-proxy-api/client_api_key \
+    && install -d -o tester -g tester /home/tester/.config/google-chrome \
+    && install -o tester -g tester -m 0644 /dev/null "/home/tester/.config/google-chrome/First Run"
 
 # Midscene for the GUI checks, pinned by the lockfile.
 COPY gui/package.json gui/bun.lock /opt/gate-gui/

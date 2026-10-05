@@ -38,7 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
-from tests.real import services
+from tests.quota import is_quota_error
+from tests.real import services as real_services
 from votype import audio, chinese, config, pipeline, polish
 from votype.asr import AsrService
 from votype.reporting import Reporter
@@ -65,7 +66,6 @@ CHINESE_SHARE = 0.5  # Whisper runs with -l zh: on English speech it invents a d
 # 0.81-0.85 of the primary length (2026-10-05), every passage still present; completeness is this
 # ratio, not character recall. Far less means text was dropped or cut off.
 MIN_POLISH_RATIO, MAX_POLISH_RATIO = 0.7, 1.3
-QUOTA_MARKERS = ("429", "usage_limit_reached")
 
 
 @dataclass(frozen=True)
@@ -279,7 +279,7 @@ def run_polish(checks: Checks, services: list[AsrService], recording: Path, key_
         api_key = config.read_api_key(key_file)
         settings = pipeline.PipelineSettings(
             primary=services[0], secondary=services[1],
-            polishing=polish.PolishingSettings(services.POLISHING_ENDPOINT, services.POLISHING_MODEL,
+            polishing=polish.PolishingSettings(real_services.POLISHING_ENDPOINT, real_services.POLISHING_MODEL,
                                                api_key),
             system_prompt=polish.default_system_prompt(), single_asr=PRIMARY_ASR)
         reporter = Reporter(root.error_log, notify=lambda _summary, body: reported.append(body), secrets=(api_key,))
@@ -288,7 +288,7 @@ def run_polish(checks: Checks, services: list[AsrService], recording: Path, key_
         elapsed = time.monotonic() - start
     requests = [call.args[3] if len(call.args) > 3 else call.kwargs.get("timeout_s")  # one timeout per request
                 for call in polish_spy.call_args_list]
-    if any(marker in message for message in reported for marker in QUOTA_MARKERS):
+    if any(is_quota_error(message) for message in reported):
         checks.check(False, "polish", f"stopped: Polish quota exhausted ({reported[0][:200]})")
         return
     primary = result.transcript.primary if result.transcript else ""
@@ -308,15 +308,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", type=Path, default=REPO / "local" / "fixtures" / "long")
     parser.add_argument("--recordings", type=Path, default=PRODUCTION_ROOT, help="read only")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
-    parser.add_argument("--primary-asr", default=services.PRIMARY_ASR_URL)
-    parser.add_argument("--secondary-asr", default=services.SECONDARY_ASR_URL)
+    parser.add_argument("--primary-asr", default=real_services.PRIMARY_ASR_URL)
+    parser.add_argument("--secondary-asr", default=real_services.SECONDARY_ASR_URL)
     parser.add_argument("--polish", type=float, nargs="?", const=5, metavar="MINUTES",
                         help="also run the whole pipeline with real Polish on the assembled Recording "
                              "of MINUTES (default 5; one Polish request for the whole text)")
-    parser.add_argument("--api-key-file", type=Path, default=services.API_KEY_FILE)
+    parser.add_argument("--api-key-file", type=Path, default=real_services.API_KEY_FILE)
     args = parser.parse_args(argv)
-    services = [AsrService("primary ASR service", args.primary_asr, services.PRIMARY_MODEL),
-                AsrService("secondary ASR service", args.secondary_asr, services.SECONDARY_MODEL)]
+    services = [AsrService("primary ASR service", args.primary_asr, real_services.PRIMARY_MODEL),
+                AsrService("secondary ASR service", args.secondary_asr, real_services.SECONDARY_MODEL)]
     args.cache.mkdir(parents=True, exist_ok=True)
     checks = Checks()
     run_fixtures(checks, services, args.fixtures)
