@@ -347,3 +347,49 @@ def test_missing_typing_tool_fails_fast_with_a_typing_error(private_desktop, tmp
 
     assert time.monotonic() - started < MAX_TYPING_S
     assert private_desktop.typed() == ""
+
+
+# 80 lines of 18 Chinese characters: 4,399 bytes. `kitty @ send-text --stdin` cuts its input every
+# 2048 bytes (the Python client of older kitty: 1024); bytes 1024, 2048, 3072 and 4096 all fall
+# inside a character here.
+LONG_MULTI_LINE_DICTATION = "\n".join(["长段落语音输入测试文本检查分块粘贴是"] * 80)
+
+
+def received_in_full(received: Path, expected: bytes) -> bytes:
+    """What the program got, once the text without paste brackets is as long as `expected` (or 15 s passed)."""
+    def unbracketed_length() -> int:
+        pastes, outside = split_pastes(received.read_bytes())
+        return sum(map(len, pastes)) + len(outside)
+
+    try:
+        wait_for(lambda: unbracketed_length() >= len(expected), timeout_s=15.0)
+    except AssertionError:
+        pass  # compare what did arrive
+    time.sleep(0.5)
+    return received.read_bytes()
+
+
+def test_long_multi_line_dictation_reaches_kitty_whole_inside_paste_brackets(kitty_terminal):
+    """A text over 4096 bytes: no U+FFFD for a program that decodes the stream (Claude Code) or each
+    paste, byte-identical once the paste brackets are removed, and no byte outside the brackets."""
+    text = LONG_MULTI_LINE_DICTATION.encode()
+    assert len(text) > 4096
+    received = kitty_terminal(bracketed_paste=True)
+
+    XdotoolTyper().type_text(LONG_MULTI_LINE_DICTATION)
+
+    got = received_in_full(received, text)
+    pastes, outside = split_pastes(got)
+    assert outside == b""
+    assert b"".join(pastes) == text
+    assert "�" not in got.decode("utf-8", errors="replace")
+    assert not [paste for paste in pastes if "�" in paste.decode("utf-8", errors="replace")]
+
+
+def test_long_dictation_reaches_kitty_byte_identical_without_bracketed_paste(kitty_terminal):
+    text = LONG_MULTI_LINE_DICTATION.encode()
+    received = kitty_terminal(bracketed_paste=False)
+
+    XdotoolTyper().type_text(LONG_MULTI_LINE_DICTATION)
+
+    assert received_in_full(received, text) == text
