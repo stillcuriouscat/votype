@@ -22,8 +22,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+from tests.quota import is_quota_error
 from tests.real import services
-from tests.real.polish_contract import QUOTA_MARKERS, Checks, RecordingProxy
+from tests.real.polish_contract import Checks, RecordingProxy
 from votype import pipeline, polish, settings
 from votype.asr import AsrService, transcribe
 from votype.audio import trim_leading_clipping
@@ -62,7 +63,7 @@ def run(checks: Checks, args: argparse.Namespace) -> None:
             result = pipeline.run(args.recording, pipeline_settings, root, reporter=reporter)
     finally:
         proxy.close()
-    if any(marker in message for message in reported for marker in QUOTA_MARKERS):
+    if any(is_quota_error(message) for message in reported):
         checks.check(False, "polish request", f"stopped: Polish quota exhausted ({reported})")
         return
     if len(proxy.requests) != 1:
