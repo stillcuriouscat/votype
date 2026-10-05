@@ -4,7 +4,8 @@ CONTEXT.md "Install script" (the user's requirement, 2026-10-03/05): `sudo dpkg 
 install and upgrade step; any other file the user would run for it (`.sh`, `.py`, ...) must not exist.
 The Deploy script it replaced (scripts/deploy, removed in dd1983d) ran `sudo apt install` on the host.
 
-Checked on the source tree:
+Checked on the project's git-tracked files (untracked and ignored files, such as docs/plans/ or bd's
+dolt-server files in the main checkout, are not part of the project):
   - every runnable file outside the Package's sources (votype/, packaging/) and the tests is a known
     developer or test tool (TOOLS), and none of them runs sudo: they never touch the host system;
   - the docs (README.md, CONTEXT.md, docs/) show `sudo dpkg -i <...>.deb` as the only privileged command
@@ -12,12 +13,13 @@ Checked on the source tree:
     install section gives exactly that one command.
 """
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_AND_TESTS = ("votype", "packaging", "tests")  # packaging/ holds the Package's own maintainer scripts
-NOT_SOURCES = ("local", "dist", "node_modules")  # gitignored: private data and build output
 RUNNABLE_SUFFIXES = (".sh", ".bash", ".py", ".pl", ".rb")
 RUNNABLE_NAMES = ("Makefile", "justfile")
 TOOLS = {
@@ -35,12 +37,21 @@ PACKAGE_MANAGER_INSTALL = re.compile(r"\b(apt|apt-get|pip3?|pipx|snap)\s+install
 SCRIPT_MENTION = re.compile(r"\b((?:scripts|docker-sandbox)/[\w.-]+)")
 
 
-def source_files() -> list[Path]:
-    """Every file of the source tree, without dot-directories (.git, .beads, ...) and gitignored output."""
-    return sorted(path for path in REPO_ROOT.rglob("*")
-                  if path.is_file()
-                  and not any(part.startswith(".") or part in NOT_SOURCES or part == "__pycache__"
-                              for part in path.relative_to(REPO_ROOT).parts[:-1]))
+def tracked_files() -> list[Path]:
+    """The git-tracked files that exist in the checkout, outside dot-directories such as .beads/
+
+    docker-sandbox/run-tests.sh passes the host's `git ls-files -z` in $VOTYPE_TRACKED_FILES (the sandbox has
+    no git); elsewhere git is asked directly."""
+    listing = os.environ.get("VOTYPE_TRACKED_FILES")
+    if listing:
+        names = Path(listing).read_bytes()
+    else:
+        names = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
+                               capture_output=True, check=True).stdout
+    paths = [REPO_ROOT / name for name in names.decode().split("\0") if name]
+    assert paths, "no tracked files listed"
+    return sorted(path for path in paths
+                  if path.is_file() and not any(part.startswith(".") for part in path.relative_to(REPO_ROOT).parts[:-1]))
 
 
 def is_runnable(path: Path) -> bool:
@@ -52,7 +63,7 @@ def is_runnable(path: Path) -> bool:
 
 def runnable_outside_the_package() -> dict[str, Path]:
     found = {}
-    for path in source_files():
+    for path in tracked_files():
         relative = path.relative_to(REPO_ROOT)
         if relative.parts[0] not in PACKAGE_AND_TESTS and is_runnable(path):
             found[relative.as_posix()] = path
@@ -73,7 +84,10 @@ def code_lines(markdown: str) -> list[str]:
 
 
 def docs() -> dict[str, str]:
-    paths = [REPO_ROOT / "README.md", REPO_ROOT / "CONTEXT.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]
+    tracked = tracked_files()
+    paths = [REPO_ROOT / "README.md", REPO_ROOT / "CONTEXT.md",
+             *(path for path in tracked if path.suffix == ".md" and path.relative_to(REPO_ROOT).parts[0] == "docs")]
+    assert set(paths) <= set(tracked)
     return {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in paths}
 
 
