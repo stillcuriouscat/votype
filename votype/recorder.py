@@ -8,6 +8,9 @@ one long-lived owner thread instead of short-lived socket handler threads.
 The recorder's stderr goes to an anonymous temporary file, not a pipe: nobody reads it while
 recording, and a full pipe would stall the recorder. It is read when the recorder fails to start
 or stops on its own while recording, so the failure can be reported with the recorder's own words.
+
+A stop is normal only when the recorder answers SIGTERM with pw-record's exit code for it. Any other
+exit, also one that happens in the moment the recorder is stopped, is the recorder's failure.
 """
 
 import ctypes
@@ -24,6 +27,7 @@ from typing import IO, Callable
 PW_RECORD_ARGV = ["pw-record", "--format=s16", "--rate=16000", "--channels=1"]
 START_CHECK_S = 0.3  # a recorder that cannot open the microphone exits within this time
 STOP_TIMEOUT_S = 3.0
+STOPPED_RETURNCODE = 1  # pw-record (PipeWire 1.0.5) exits 1, silently, after SIGTERM (measured 2026-10-05)
 STDERR_LIMIT = 500
 PR_SET_PDEATHSIG = 1
 
@@ -86,19 +90,24 @@ class ActiveRecording:
     def stop(self) -> None:
         """SIGTERM (pw-record then finalizes the WAV header), SIGKILL if it does not exit.
 
-        Raises RecorderError if the recorder had already exited on its own: the Recording ended early.
+        Raises RecorderError unless the recorder exits with STOPPED_RETURNCODE after SIGTERM: it had
+        already exited, exited with an error as it was stopped, or had to be killed.
         """
         with self.stderr:
             returncode = self.process.poll()
-            if returncode is not None:
-                raise RecorderError(f"{self.name} stopped while recording (exit code {returncode}): "
-                                    f"{_stderr_tail(self.stderr)}")
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=self.stop_timeout_s)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+            if returncode is None:
+                self.process.terminate()
+                try:
+                    returncode = self.process.wait(timeout=self.stop_timeout_s)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+                    raise RecorderError(f"{self.name} did not stop within {self.stop_timeout_s:g} s of SIGTERM "
+                                        f"and was killed: {_stderr_tail(self.stderr)}") from None
+                if returncode == STOPPED_RETURNCODE:
+                    return
+            raise RecorderError(f"{self.name} stopped while recording (exit code {returncode}): "
+                                f"{_stderr_tail(self.stderr)}")
 
 
 class SubprocessRecorder:
