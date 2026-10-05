@@ -73,9 +73,8 @@ Decided cases (2026-10-05, local/decisions-2026-10-05.md):
   internal error, hung daemon, API key file, damaged settings database, unwritable config root),
   `test_daemon_start.py` (hotkey with no daemon, or a hung one that is replaced), `test_settings_cli.py` (damaged settings
   database), `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window
-  with its line breaks). Status: **open** — not yet proven: a Polish output longer than 2048 bytes reaches
-  Kitty as several pastes (bd voice_input-8x3, awaiting the user's decision); the desktop-level checks of
-  the cases above are not yet in the pre-release check.
+  with its line breaks). Status: **open** — not yet proven: the desktop-level checks of the cases above are
+  not yet in the pre-release check.
 
 ## R4. Text reaches every kind of window
 
