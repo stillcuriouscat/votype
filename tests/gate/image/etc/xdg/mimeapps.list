@@ -1,0 +1,6 @@
+# The desktop's default browser: votype's tray opens its settings page with the default handler of
+# http links (Gio), as on the user's desktop.
+[Default Applications]
+x-scheme-handler/http=google-chrome.desktop
+x-scheme-handler/https=google-chrome.desktop
+text/html=google-chrome.desktop

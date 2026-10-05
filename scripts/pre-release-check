@@ -115,13 +115,14 @@ speaker_state() {
 # The smoke Recording raises the speaker to 100% and restores it itself (voice_input-846.19 notes,
 # "USER DECISION" 2026-10-02). If the container dies before it could, restore it from here.
 restore_speaker() {
-    local sink volumes mute
-    [ -n "$SPEAKER" ] && [ "$(speaker_state)" != "$SPEAKER" ] || return 0
+    local sink volumes mute found
+    found="$(speaker_state)"
+    [ -n "$SPEAKER" ] && [ "$found" != "$SPEAKER" ] || return 0
     IFS=$'\t' read -r sink volumes mute <<<"$SPEAKER"
     # shellcheck disable=SC2086 # one raw volume per channel
     pactl set-sink-volume "$sink" $volumes
     pactl set-sink-mute "$sink" "$([ "$mute" = yes ] && echo 1 || echo 0)"
-    echo "speaker volume restored: $SPEAKER"
+    echo "speaker was $found at the end; restored to $SPEAKER, now $(speaker_state)"
 }
 
 remove_containers() {
@@ -218,7 +219,7 @@ install_test() {
     done
     docker exec -u tester -e XDG_RUNTIME_DIR="/run/user/$GATE_UID" -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$GATE_UID/bus" \
         -e DISPLAY=:0 -e VOTYPE_GATE_FIXTURE_REF="$ref" -e VOTYPE_GATE_PLAY_VOLUME="${VOTYPE_GATE_PLAY_VOLUME:-65536}" \
-        "$GATE_ID" python3 /gate/tests/gate/desktop_gate.py "$(dpkg-deb -f "$deb" Version)" \
+        -w /gate "$GATE_ID" python3 -m tests.gate.desktop_gate "$(dpkg-deb -f "$deb" Version)" \
         "$(dpkg-deb -f "$production" Version)" || rc=$?
     mkdir -p "$out"
     docker exec "$GATE_ID" tar -C /tmp/gate-results -cf - . | tar -C "$out" -xf - || true
