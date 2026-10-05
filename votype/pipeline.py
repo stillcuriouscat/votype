@@ -1,5 +1,8 @@
 """The voice pipeline: Recording -> both ASR services in parallel -> Polish -> final text.
 
+A Short Transcript (primary text under SHORT_TRANSCRIPT_CHARS characters) skips Polish: the
+primary text is the final text. A primary text with no letter or digit is silence: no final text.
+
 With Polish off: Recording -> the single chosen ASR service -> Traditional-to-Simplified
 conversion -> final text; the other ASR service and the Polishing endpoint are not called.
 
@@ -9,7 +12,7 @@ No step is retried and no other service is tried. Each failure is reported once
 (notification + log) and the pipeline degrades as follows:
   - the Recording is digital silence (dead microphone): no final text, no service is called;
   - primary ASR fails: no final text, no Polish request;
-  - secondary ASR fails: Polish the primary text alone;
+  - secondary ASR fails: Polish the primary text alone (a Short Transcript: type it as is);
   - Polish fails: the final text is the primary text;
   - Polish off, the single ASR fails: no final text;
   - Polish off, the conversion is unavailable: the final text is the unconverted ASR text.
@@ -36,6 +39,7 @@ STEP_SINGLE_ASR = "single_asr"
 STEP_SIMPLIFY = "simplify"
 STEP_NO_SIGNAL = "no_signal"
 NO_OUTPUT_STEPS = (STEP_PRIMARY_ASR, STEP_SINGLE_ASR, STEP_NO_SIGNAL)
+SHORT_TRANSCRIPT_CHARS = 15  # a primary text with fewer characters (len of the stripped text) is not polished
 
 CONSEQUENCE = {
     STEP_PRIMARY_ASR: "Nothing was typed.",
@@ -45,6 +49,7 @@ CONSEQUENCE = {
     STEP_SIMPLIFY: "Typing the ASR text unconverted.",
     STEP_NO_SIGNAL: "Nothing was typed.",
 }
+SHORT_SECONDARY_CONSEQUENCE = "Typing the short primary ASR text as is."
 NO_SIGNAL_MESSAGE = ("Microphone delivered no signal: every sample of the Recording is zero. "
                      "Check that the microphone is switched on and connected.")
 
@@ -171,9 +176,18 @@ def _no_signal(recording: Path, settings: PipelineSettings, config_root: ConfigR
     return PipelineResult(transcript=None, final_text="", failures=(failure,))
 
 
-def _report(reporter: Reporter, step: str, error: ServiceError) -> Failure:
-    message = f"{error.service} failed: {error.reason}. {CONSEQUENCE[step]}"
+def _report(reporter: Reporter, step: str, error: ServiceError, consequence: str | None = None) -> Failure:
+    message = f"{error.service} failed: {error.reason}. {consequence or CONSEQUENCE[step]}"
     return Failure(step=step, message=reporter.report(message))
+
+
+def _is_silence(text: str) -> bool:
+    """No letter or digit: empty, or only punctuation such as "." or "。" (an ASR service hearing nothing)."""
+    return not any(char.isalnum() for char in text)
+
+
+def _is_short_transcript(primary_text: str) -> bool:
+    return not _is_silence(primary_text) and len(primary_text.strip()) < SHORT_TRANSCRIPT_CHARS
 
 
 def _polish_or_primary(settings: PipelineSettings, transcript: Transcript,
@@ -200,17 +214,21 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     (primary_text, primary_error), (secondary_text, secondary_error) = transcribe_both(
         settings.primary, settings.secondary, wav_bytes)
 
+    short = primary_text is not None and _is_short_transcript(primary_text)
     failures = []
     if primary_error is not None:
         failures.append(_report(reporter, STEP_PRIMARY_ASR, primary_error))
     if secondary_error is not None:
-        failures.append(_report(reporter, STEP_SECONDARY_ASR, secondary_error))
+        failures.append(_report(reporter, STEP_SECONDARY_ASR, secondary_error,
+                                SHORT_SECONDARY_CONSEQUENCE if short else None))
 
     transcript = None
     final_text = ""
     if primary_text is not None:
         transcript = Transcript(primary=primary_text, secondary=secondary_text)
-    if primary_text is not None and primary_text.strip():  # silence: nothing to polish or type
+    if short:
+        final_text = _one_line(primary_text)
+    elif primary_text is not None and not _is_silence(primary_text):
         if on_polishing is not None:
             on_polishing()
         final_text, polish_failure = _polish_or_primary(settings, transcript, reporter)
@@ -220,6 +238,7 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     result = PipelineResult(transcript=transcript, final_text=final_text, failures=tuple(failures))
     training_data.append_row(
         config_root.training_csv, recording, primary_text or "", secondary_text or "",
-        final_text, settings.polishing.model, "+".join(result.failed_steps),
+        final_text, "" if short else settings.polishing.model, "+".join(result.failed_steps),
+        polish=training_data.POLISH_SHORT if short else training_data.POLISH_ON,
     )
     return result

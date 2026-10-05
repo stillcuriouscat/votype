@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import asr_reply, polish_reply
+from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply
 from votype import cli, daemon
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -97,13 +97,13 @@ def start_daemon(fake_service, tmp_path):
     processes = []
     roots = []
 
-    def start(root=None, *, primary_reply=None, polished="打好的字。", polish_delay_s=0.0,
+    def start(root=None, *, primary_reply=None, secondary_reply=None, polished="打好的字。", polish_delay_s=0.0,
               recorder_mode="tone", max_recording_bytes=None, expect_ready=True):
         root = root or tmp_path / f"root-{len(processes)}"
         out_dir = tmp_path / f"out-{len(processes)}"
         out_dir.mkdir()
-        primary = fake_service(primary_reply or asr_reply("主文本"))
-        secondary = fake_service(asr_reply("secondary text"))
+        primary = fake_service(primary_reply or asr_reply(LONG_PRIMARY))
+        secondary = fake_service(secondary_reply or asr_reply("secondary text"))
         polishing = fake_service(polish_reply(polished), delay_s=polish_delay_s)
         argv = [sys.executable, "-m", "tests.thin.daemon_harness", "--root", str(root),
                 "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
@@ -159,7 +159,7 @@ def test_recording_lands_in_config_root_and_csv(start_daemon):
         rows = list(csv.reader(f))
     assert len(rows) == 2
     assert Path(rows[1][1]) == recordings[0].resolve()
-    assert rows[1][2:6] == ["主文本", "secondary text", "终。", "test-model"]
+    assert rows[1][2:6] == [LONG_PRIMARY, "secondary text", "终。", "test-model"]
 
 
 def test_status_reports_recording_state_and_polishing_model(start_daemon):
@@ -326,17 +326,40 @@ def test_primary_asr_failure_types_nothing_and_returns_to_idle(start_daemon):
 
 
 def test_polish_failure_types_primary_text_and_reports_once(start_daemon):
-    under_test = start_daemon(polished="这是一个远远超过两倍长度的回答，会触发长度守卫")
+    under_test = start_daemon(polished="这是一个远远超过两倍长度的回答，会触发长度守卫" * 2)
 
     toggle_round(under_test)
 
-    assert under_test.typed == ["主文本"]
+    assert under_test.typed == [LONG_PRIMARY]
     assert len(under_test.notified) == 1
     assert "length guard" in under_test.notified[0]["message"]
 
 
 def test_silence_types_nothing_and_reports_nothing(start_daemon):
     under_test = start_daemon(primary_reply=asr_reply(""))
+
+    toggle_round(under_test)
+
+    assert under_test.typed == []
+    assert under_test.notified == []
+
+
+def test_short_transcript_types_primary_without_polish(start_daemon):
+    """A primary text under 15 characters is typed as is; the daemon never enters polishing."""
+    under_test = start_daemon(primary_reply=asr_reply("好的，可以。"),
+                              secondary_reply=asr_reply("Okay, that works for me."))
+
+    toggle_round(under_test)
+
+    assert under_test.typed == ["好的，可以。"]
+    assert under_test.notified == []
+    with open(under_test.root / "transcriptions.csv", newline="", encoding="utf-8") as f:
+        row = list(csv.DictReader(f))[0]
+    assert (row["secondary_asr"], row["post_processor"], row["polish"]) == ("Okay, that works for me.", "", "short")
+
+
+def test_punctuation_only_primary_is_silence_whatever_the_secondary_says(start_daemon):
+    under_test = start_daemon(primary_reply=asr_reply("。"), secondary_reply=asr_reply("謝謝觀看"))
 
     toggle_round(under_test)
 
