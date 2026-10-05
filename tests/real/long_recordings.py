@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
-from tests.real import services
+from tests.real import services as real_services
 from votype import audio, chinese, config, pipeline, polish
 from votype.asr import AsrService
 from votype.reporting import Reporter
@@ -279,7 +279,7 @@ def run_polish(checks: Checks, services: list[AsrService], recording: Path, key_
         api_key = config.read_api_key(key_file)
         settings = pipeline.PipelineSettings(
             primary=services[0], secondary=services[1],
-            polishing=polish.PolishingSettings(services.POLISHING_ENDPOINT, services.POLISHING_MODEL,
+            polishing=polish.PolishingSettings(real_services.POLISHING_ENDPOINT, real_services.POLISHING_MODEL,
                                                api_key),
             system_prompt=polish.default_system_prompt(), single_asr=PRIMARY_ASR)
         reporter = Reporter(root.error_log, notify=lambda _summary, body: reported.append(body), secrets=(api_key,))
@@ -308,15 +308,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", type=Path, default=REPO / "local" / "fixtures" / "long")
     parser.add_argument("--recordings", type=Path, default=PRODUCTION_ROOT, help="read only")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
-    parser.add_argument("--primary-asr", default=services.PRIMARY_ASR_URL)
-    parser.add_argument("--secondary-asr", default=services.SECONDARY_ASR_URL)
+    parser.add_argument("--primary-asr", default=real_services.PRIMARY_ASR_URL)
+    parser.add_argument("--secondary-asr", default=real_services.SECONDARY_ASR_URL)
     parser.add_argument("--polish", type=float, nargs="?", const=5, metavar="MINUTES",
                         help="also run the whole pipeline with real Polish on the assembled Recording "
                              "of MINUTES (default 5; one Polish request for the whole text)")
-    parser.add_argument("--api-key-file", type=Path, default=services.API_KEY_FILE)
+    parser.add_argument("--api-key-file", type=Path, default=real_services.API_KEY_FILE)
     args = parser.parse_args(argv)
-    services = [AsrService("primary ASR service", args.primary_asr, services.PRIMARY_MODEL),
-                AsrService("secondary ASR service", args.secondary_asr, services.SECONDARY_MODEL)]
+    services = [AsrService("primary ASR service", args.primary_asr, real_services.PRIMARY_MODEL),
+                AsrService("secondary ASR service", args.secondary_asr, real_services.SECONDARY_MODEL)]
     args.cache.mkdir(parents=True, exist_ok=True)
     checks = Checks()
     run_fixtures(checks, services, args.fixtures)
