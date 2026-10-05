@@ -7,8 +7,7 @@ memory: the Training data keeps the whole Recording and one CSV row with the joi
 
 A Short Transcript (primary text under SHORT_TRANSCRIPT_CHARS characters) skips Polish: the
 primary text is the final text. A primary text with no letter or digit is silence: no final text.
-Text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure)
-has its filler words removed, as the old version did (votype.fillers); Polish gets the ASR text as is.
+No code removes filler words: only Polish does (R2), so text typed without Polish is the ASR text.
 In a long Recording the same two rules also apply to each piece: a silent piece adds nothing and
 a short piece is added as is, without a Polish request.
 
@@ -41,7 +40,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from votype import chinese, config, fillers, training_data
+from votype import chinese, config, training_data
 from votype.asr import AsrService, transcribe
 from votype.audio import Piece, cut, is_digital_silence, trim_leading_clipping
 from votype.config import ConfigRoot
@@ -195,12 +194,6 @@ def _one_line(text: str) -> str:
     return " ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
-def _unpolished(text: str) -> str:
-    """ASR text typed without Polish: one line, filler words removed; empty if only fillers were said."""
-    cleaned = fillers.remove(_one_line(text))
-    return "" if _is_silence(cleaned) else cleaned
-
-
 def _type(type_text: Callable[[str], None] | None, final_text: str) -> float | None:
     """Type the final text if there is one; the seconds it took, or None when nothing was typed."""
     if type_text is None or not final_text:
@@ -247,8 +240,7 @@ def _run_single_asr(recording: Path, pieces: list[Piece], settings: PipelineSett
     text = "" if nothing else join_texts(_texts(outcomes))
     final_text = ""
     if text.strip():
-        simplified, simplify_failure = _simplified_or_unchanged(_one_line(text), reporter)
-        final_text = _unpolished(simplified)
+        final_text, simplify_failure = _simplified_or_unchanged(_one_line(text), reporter)
         if simplify_failure is not None:
             failures.append(simplify_failure)
     result = PipelineResult(transcript=None, final_text=final_text, failures=tuple(failures))
@@ -348,12 +340,12 @@ def _short_piece_typed_as_is(piece_primary: str) -> bool:
 
 
 def _polish_or_primary(settings: PipelineSettings, transcript: Transcript) -> Outcome:
-    """(the Polish output with its line breaks (paragraphs), None), or (the primary text in one line
-    without fillers, error) when Polish failed."""
+    """(the Polish output with its line breaks (paragraphs), None), or (the primary text in one line,
+    error) when Polish failed."""
     try:
         return polish(settings.polishing, settings.system_prompt, transcript), None
     except ServiceError as exc:
-        return _unpolished(transcript.primary), exc
+        return _one_line(transcript.primary), exc
 
 
 def _polish_pieces(settings: PipelineSettings, pieces: list[Piece], primary: list[Outcome],
@@ -370,7 +362,7 @@ def _polish_pieces(settings: PipelineSettings, pieces: list[Piece], primary: lis
         if primary_text is None or _is_silence(primary_text):
             continue
         if _short_piece_typed_as_is(primary_text):
-            texts[i] = _unpolished(primary_text)
+            texts[i] = _one_line(primary_text)
         else:
             to_polish.append((i, Transcript(primary=primary_text, secondary=secondary_text)))
     if to_polish and on_polishing is not None:
@@ -424,7 +416,7 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     if primary_text is not None:
         transcript = Transcript(primary=primary_text, secondary=secondary_text)
     if short:
-        final_text = _unpolished(primary_text)
+        final_text = _one_line(primary_text)
     elif primary_text is not None and not silence:
         started = time.monotonic()
         final_text, polish_failure = _polish_pieces(settings, pieces, primary, secondary, reporter, on_polishing)
