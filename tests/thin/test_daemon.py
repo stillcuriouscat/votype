@@ -770,24 +770,21 @@ def test_cli_toggle_without_daemon_is_clear(tmp_path, capsys):
     assert "not running" in capsys.readouterr().err
 
 
-def test_hung_daemon_gives_a_clear_answer_instead_of_hanging(tmp_path):
+def test_hung_daemon_gives_a_clear_answer_instead_of_hanging(tmp_path, hung_daemon):
     """Old test_daemon_not_responsive (2026-03-19): a daemon that accepts connections but never
     answers. `status` and `toggle` give up after the client timeout and say so."""
     root = tmp_path / "hung"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hung:
-        hung.bind(daemon.socket_name(root))
-        hung.listen()  # connections queue up; nobody ever accepts or answers them
+    hung_daemon(root)  # its own process: `toggle` kills a daemon that does not answer (decision 4b)
+    for command in ("status", "toggle"):  # one after the other: `toggle` ends the hung daemon
         started = time.monotonic()
-        clients = {command: subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), command],
-                                             cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                   for command in ("status", "toggle")}
-        for command, client in clients.items():
-            out, err = client.communicate(timeout=30)
-            took = time.monotonic() - started
+        client = subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), command],
+                                  cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = client.communicate(timeout=30)
+        took = time.monotonic() - started
 
-            assert client.returncode == 1, command
-            assert took < daemon.CLIENT_TIMEOUT_S + 3, f"{command} took {took:.1f}s"
-            assert "not responding" in out + err, (command, out, err)
+        assert client.returncode == 1, command
+        assert took < daemon.CLIENT_TIMEOUT_S + 3, f"{command} took {took:.1f}s"
+        assert "not responding" in out + err, (command, out, err)
 
 
 # --- failure paths decided by the user (2026-10-05: 5a, 6a, 7a) ------------------------------

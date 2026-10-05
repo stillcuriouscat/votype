@@ -11,6 +11,8 @@ import email.policy
 import json
 import math
 import socket
+import subprocess
+import sys
 import threading
 import time
 import wave
@@ -176,3 +178,34 @@ def closed_port_url() -> str:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     return f"http://127.0.0.1:{port}/v1"
+
+
+HUNG_DAEMON_CODE = (
+    "import pathlib, sys, time\n"
+    "from votype import daemon\n"
+    "listener = daemon.bind_socket(pathlib.Path(sys.argv[1]))  # queues connections, never accepts them\n"
+    "print('ready', flush=True)\n"
+    "time.sleep(300)\n"
+)
+
+
+@pytest.fixture
+def hung_daemon():
+    """Factory: hung_daemon(root) -> a separate process holding root's daemon socket, never answering.
+
+    Separate on purpose: the hotkey kills a daemon that does not answer, and it must never be the test.
+    """
+    processes = []
+
+    def start(root: Path) -> subprocess.Popen:
+        process = subprocess.Popen([sys.executable, "-c", HUNG_DAEMON_CODE, str(root)],
+                                   cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, text=True)
+        processes.append(process)
+        assert process.stdout.readline().strip() == "ready"
+        return process
+
+    yield start
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+        process.communicate(timeout=10)

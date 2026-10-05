@@ -159,27 +159,31 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
 
 
 def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    """The hotkey. With no daemon running, start one and say so (the old version's toggle_recording)."""
+    """The hotkey. With no daemon running, start one and say so (the old version's toggle_recording); a daemon
+    that does not answer is broken: replace it (user decision 2026-10-05, 4b)."""
     try:
         reply = daemon.send_command(config_root.path, "toggle")
     except daemon.DaemonNotRunning as exc:
         print(f"votype: {exc}; starting it", file=sys.stderr)
         return _start_daemon_for_hotkey(config_root)
     except daemon.DaemonNotResponding as exc:
-        # It still holds the socket, so no other daemon can start; the old version also only waited.
-        message = daemon.failure_reporter(config_root, NotifySendNotifier(config_root.display_name)).report(
-            f"Service is not responding: {exc}\nRecording unavailable; if this lasts, restart it")
-        print(f"votype: {message}", file=sys.stderr)
-        return 1
+        print(f"votype: {exc}; restarting it", file=sys.stderr)
+        return _start_daemon_for_hotkey(config_root, hung=exc)
     print(reply.get("message", reply.get("status")))
     return 0 if reply.get("ok") else 1
 
 
-def _start_daemon_for_hotkey(config_root: config.ConfigRoot) -> int:
+def _start_daemon_for_hotkey(config_root: config.ConfigRoot, hung: daemon.DaemonNotResponding | None = None) -> int:
     notifier = NotifySendNotifier(config_root.display_name)
-    notifier.notify("Starting service, please wait...\nRecording unavailable until startup completes")
     try:
-        daemon.start_in_background(config_root)
+        if hung is None:
+            notifier.notify("Starting service, please wait...\nRecording unavailable until startup completes")
+            daemon.start_in_background(config_root)
+        else:
+            daemon.failure_reporter(config_root, notifier).report(
+                f"Service is not responding ({hung}); restarting it, please wait...\n"
+                f"Recording unavailable until startup completes")
+            daemon.restart_in_background(config_root, hung.pid)
     except daemon.DaemonStartFailed as exc:
         daemon.failure_reporter(config_root, notifier).report(f"Service failed to start\n{exc}")
         print(f"votype: the daemon failed to start: {exc}", file=sys.stderr)

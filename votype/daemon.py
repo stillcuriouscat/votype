@@ -71,6 +71,10 @@ class DaemonNotRunning(Exception):
 class DaemonNotResponding(Exception):
     """The daemon accepted the connection but did not reply in time (hung)."""
 
+    def __init__(self, message: str, pid: int | None = None) -> None:
+        super().__init__(message)
+        self.pid = pid  # the process holding the socket, if it is this user's and not us
+
 
 class DaemonStartFailed(Exception):
     """A daemon started in the background exited or did not answer in time."""
@@ -145,23 +149,68 @@ def stored_settings_check(root: ConfigRoot) -> Callable[[], object]:
     return lambda: settings.load(root)
 
 
-# --- starting a daemon (the hotkey with no daemon running) ------------------------
+# --- starting a daemon (the hotkey with no daemon, or a hung one) -------------------
+
+def _runs_as_systemd_unit(root: ConfigRoot) -> bool:
+    """The installed package's Production root: its daemon is the systemd user unit."""
+    return root.installed and os.path.realpath(root.path) == os.path.realpath(PRODUCTION_CONFIG_ROOT.expanduser())
+
 
 def start_command(root: ConfigRoot) -> list[str]:
     """How to start the daemon for this root: the systemd user unit for the installed package's Production
     root (so systemd keeps managing it), `votype daemon` on the root for anything else."""
-    production = os.path.realpath(PRODUCTION_CONFIG_ROOT.expanduser())
-    if root.installed and os.path.realpath(root.path) == production:
+    if _runs_as_systemd_unit(root):
         return ["systemctl", "--user", "start", SYSTEMD_UNIT]
     return [sys.executable, "-m", "votype", "--root", str(root.path), "daemon"]
 
 
-def start_in_background(root: ConfigRoot, timeout_s: float = DAEMON_START_TIMEOUT_S) -> None:
+def restart_commands(root: ConfigRoot) -> list[list[str]] | None:
+    """How to replace a daemon that does not answer. The systemd unit: kill its processes first (a hung daemon
+    may never finish a SIGTERM shutdown, and systemd would wait TimeoutStopSec, 90 s), then restart it.
+    None: kill the process holding the socket ourselves, then start_command."""
+    if not _runs_as_systemd_unit(root):
+        return None
+    return [["systemctl", "--user", "kill", "--signal=SIGKILL", SYSTEMD_UNIT],
+            ["systemctl", "--user", "restart", SYSTEMD_UNIT]]
+
+
+def restart_in_background(root: ConfigRoot, hung_pid: int | None, timeout_s: float = DAEMON_START_TIMEOUT_S) -> None:
+    """Replace a daemon that does not answer (it is broken) and wait until the new one answers.
+
+    Raises DaemonStartFailed.
+    """
+    commands = restart_commands(root)
+    if commands is not None:
+        kill, restart = commands
+        subprocess.run(kill, stdin=subprocess.DEVNULL, capture_output=True, timeout=CLIENT_TIMEOUT_S, check=False)
+        start_in_background(root, timeout_s, restart)
+        return
+    if hung_pid is None:
+        raise DaemonStartFailed("cannot tell which process holds the daemon socket; stop it by hand")
+    try:
+        os.kill(hung_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + CLIENT_TIMEOUT_S
+    while time.monotonic() < deadline:  # the kernel frees the socket name as the process dies
+        try:
+            send_command(root.path, "status")
+        except DaemonNotRunning:
+            start_in_background(root, timeout_s)
+            return
+        except (DaemonNotResponding, OSError):
+            pass
+        time.sleep(DAEMON_START_POLL_S)
+    raise DaemonStartFailed(f"process {hung_pid} still holds the daemon socket after SIGKILL")
+
+
+def start_in_background(root: ConfigRoot, timeout_s: float = DAEMON_START_TIMEOUT_S,
+                        argv: list[str] | None = None) -> None:
     """Start the daemon for this root, detached, and wait until it answers; raise DaemonStartFailed.
 
     Its output goes to <root>/daemon.log (a systemd unit logs to the journal instead).
     """
-    argv = start_command(root)
+    argv = argv or start_command(root)
     log_path = root.path / DAEMON_LOG_NAME
     where = f"`journalctl --user -u {SYSTEMD_UNIT}`" if argv[0] == "systemctl" else str(log_path)
     # The package the hotkey's votype runs from, whatever the current directory.
@@ -222,11 +271,25 @@ def bind_socket(root: Path) -> socket.socket:
     return listener
 
 
+def _peer_credentials(connection: socket.socket) -> tuple[int, int]:
+    """(pid, uid) of the process at the other end of a connected Unix socket."""
+    credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    pid, uid, _gid = struct.unpack("3i", credentials)
+    return pid, uid
+
+
 def peer_is_same_user(connection: socket.socket) -> bool:
     """Abstract sockets have no file permissions, so check the client's uid ourselves."""
-    credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", credentials)
-    return uid == os.getuid()
+    return _peer_credentials(connection)[1] == os.getuid()
+
+
+def _daemon_pid(client: socket.socket) -> int | None:
+    """The process holding the daemon socket a client is connected to: this user's, never this process."""
+    try:
+        pid, uid = _peer_credentials(client)
+    except OSError:
+        return None
+    return pid if uid == os.getuid() and pid > 0 and pid != os.getpid() else None
 
 
 def _read_line(connection: socket.socket) -> bytes:
@@ -254,7 +317,8 @@ def send_command(root: Path, command: str) -> dict:
             reply = _read_line(client)
         except TimeoutError as exc:
             raise DaemonNotResponding(
-                f"daemon for config root {root} is not responding (no reply within {CLIENT_TIMEOUT_S:g} s)"
+                f"daemon for config root {root} is not responding (no reply within {CLIENT_TIMEOUT_S:g} s)",
+                _daemon_pid(client),
             ) from exc
     if not reply:
         raise ConnectionError("daemon closed the connection without a reply")
