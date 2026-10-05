@@ -43,6 +43,11 @@ run; the secondary text is only logged.
 - Decided by: the user, 2026-10-04 (data on 547 real Recordings).
 - Proven by: `tests/thin/test_short_transcript.py`. Status: **met**.
 
+- Filler words (嗯、啊、那个…) are removed only by Polish, never by code: there is no rule-based filler
+  removal, so the 15-character count is on the primary text as the ASR service returned it, and a Short
+  Transcript keeps its fillers (user, 2026-10-05: "代码的方式去的话，这一步可以省略…我批准你和旧版不一样";
+  the Legacy version removed fillers with regular expressions).
+
 ## R3. Nothing goes wrong silently
 
 Every failure (a service down, Polish empty or cut off, a dead microphone, a recorder crash, typing failure)
