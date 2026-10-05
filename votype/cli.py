@@ -172,6 +172,9 @@ def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> in
         print("Daemon: not running (start it with `votype daemon`)")
         print(f"Polishing model: {settings.load(config_root).polishing_model}")
         return 1
+    except daemon.DaemonNotResponding:
+        print(f"Daemon: not responding (no reply within {daemon.CLIENT_TIMEOUT_S:g} s)")
+        return 1
     print(f"Daemon: {reply['status']}")
     print(f"Polishing model: {reply['polishing_model']}")
     return 0
@@ -196,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config_root = config.select_config_root(args.root)
         return args.handler(args, config_root)
-    except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error, daemon.DaemonNotRunning) as exc:
+    except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error, daemon.DaemonNotRunning,
+            daemon.DaemonNotResponding) as exc:
         print(f"votype: {exc}", file=sys.stderr)
     return 1

@@ -60,6 +60,10 @@ class DaemonNotRunning(Exception):
     pass
 
 
+class DaemonNotResponding(Exception):
+    """The daemon accepted the connection but did not reply in time (hung)."""
+
+
 class ActiveRecording(Protocol):
     pid: int
 
@@ -175,8 +179,13 @@ def send_command(root: Path, command: str) -> dict:
             raise DaemonNotRunning(
                 f"daemon not running for config root {root} (start it with `votype daemon`)"
             ) from exc
-        client.sendall(json.dumps({"command": command}).encode() + b"\n")
-        reply = _read_line(client)
+        try:
+            client.sendall(json.dumps({"command": command}).encode() + b"\n")
+            reply = _read_line(client)
+        except TimeoutError as exc:
+            raise DaemonNotResponding(
+                f"daemon for config root {root} is not responding (no reply within {CLIENT_TIMEOUT_S:g} s)"
+            ) from exc
     if not reply:
         raise ConnectionError("daemon closed the connection without a reply")
     return json.loads(reply)
@@ -289,7 +298,7 @@ class Daemon:
             self._transcribe_and_type(path)
         except Exception as exc:  # thread boundary: always report and return to idle
             log.exception("pipeline crashed")
-            self._components.notifier.notify(f"Internal error: {exc}", urgent=True)
+            failure_reporter(self.root, self._components.notifier).report(f"Internal error: {exc}")
         finally:
             self._set_status(Status.IDLE)
             recordings.enforce_retention(self.root.path, self._max_recording_bytes)
