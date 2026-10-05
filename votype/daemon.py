@@ -110,6 +110,11 @@ class Components:
     check_settings: Callable[[], object] = lambda: None  # raises settings.SettingsDamaged: refuse to record
 
 
+def holds_audio(path: Path) -> bool:
+    """True if the Recording file exists and has more than a WAV header."""
+    return path.exists() and path.stat().st_size > MIN_WAV_BYTES
+
+
 def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, ...] = ()) -> Reporter:
     """The pipeline's Reporter (log file + notification), notifying through the daemon's notifier."""
     return Reporter(root.error_log, notify=lambda _summary, body: notifier.notify(body, urgent=True),
@@ -372,11 +377,15 @@ class Daemon:
         unsaved, self._recording_unsaved = self._recording_unsaved, None
         try:
             active.stop()
-        except RecorderError as exc:  # the Recording ended early: report the recorder's error, type nothing
-            message = failure_reporter(self.root, self._components.notifier).report(
-                f"Recording failed: {exc}. Nothing was typed.")
-            self._set_status_locked(Status.IDLE)
-            return {"ok": False, "status": Status.IDLE.value, "message": message}
+        except RecorderError as exc:  # the Recording ended early (decision 2026-10-05, 8a): type what it holds
+            reporter = failure_reporter(self.root, self._components.notifier)
+            if not holds_audio(path):
+                message = reporter.report(f"Recording failed: {exc}. Nothing was typed.")
+                if unsaved is not None:
+                    path.unlink(missing_ok=True)
+                self._set_status_locked(Status.IDLE)
+                return {"ok": False, "status": Status.IDLE.value, "message": message}
+            reporter.report(f"Recording interrupted: {exc}. Typing what was recorded.")
         self._set_status_locked(Status.PROCESSING)
         threading.Thread(target=self._process, args=(path, unsaved), name="pipeline", daemon=True).start()
         return {"ok": True, "status": Status.PROCESSING.value, "message": "recording stopped, processing"}
@@ -400,7 +409,7 @@ class Daemon:
         only failures around it (empty Recording, unreadable settings or API key, typing) are reported here.
         """
         reporter = failure_reporter(self.root, self._components.notifier)
-        if not path.exists() or path.stat().st_size <= MIN_WAV_BYTES:
+        if not holds_audio(path):
             reporter.report(f"Recording is empty: {path}. Nothing was typed.")
             return
         try:
