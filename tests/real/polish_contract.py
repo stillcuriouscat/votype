@@ -31,6 +31,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tests.quota import is_quota_error
 from tests.real import services
 from votype import config, polish
 
@@ -40,7 +41,6 @@ QUESTION = polish.Transcript(primary="新闻说美国的 g d p 在下个季度 �
                              secondary="新闻说美国的GDP在下个季度大幅下降这是真的吗")
 EDITED_QUESTION = "新闻说美国的 GDP 在下个季度大幅下降，这是真的吗？"
 MIN_SIMILARITY = 0.75  # of the output to EDITED_QUESTION, ignoring spaces, punctuation and case
-QUOTA_MARKERS = ("429", "usage_limit_reached")
 RELAY_TIMEOUT_S = 120
 
 
@@ -110,7 +110,7 @@ def run_question(checks: Checks, endpoint: str, model: str, api_key: str) -> Non
         output, error = "", exc.reason
     finally:
         proxy.close()
-    if any(marker in error for marker in QUOTA_MARKERS):
+    if is_quota_error(error):
         checks.check(False, "question", f"stopped: Polish quota exhausted ({error[:200]})")
         return
     similarity = difflib.SequenceMatcher(None, plain(output), plain(EDITED_QUESTION)).ratio()

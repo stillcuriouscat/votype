@@ -21,7 +21,9 @@
 #      is installed with `sudo dpkg -i` and its daemon runs as on the user's desktop; then
 #      `sudo dpkg -i DEB` upgrades it (new daemon process, new version, hotkey kept); lintian; the
 #      whole desktop series on the installed system (tray, Super+R with one real Recording played
-#      through the speakers, settings page, notifications, recorder failures, paste into a GTK
+#      through the speakers: a desktop notification first asks the user to pause their audio for
+#      about a minute and the check waits until the speaker is silent, a second one says when it is
+#      over; settings page, notifications, recorder failures, paste into a GTK
 #      window and into Google Chrome); `dpkg -r`, `dpkg -P`, a fresh install, and the downgrade to the
 #      Production .deb with `sudo dpkg -i` (its daemon runs; Settings and Training data survive)
 #   7. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
@@ -103,6 +105,8 @@ GATE_ID=""
 SIDECAR_ID=""
 SERVICES_VOLUME=""
 SPEAKER=""
+HOST_EVENTS=""  # the gate drops event files here; tests/gate/host_notify.py shows them on the desktop
+RELAY_PID=""
 
 # Exact default-sink state: "sink<TAB>raw volume per channel<TAB>mute".
 speaker_state() {
@@ -115,13 +119,14 @@ speaker_state() {
 # The smoke Recording raises the speaker to 100% and restores it itself (voice_input-846.19 notes,
 # "USER DECISION" 2026-10-02). If the container dies before it could, restore it from here.
 restore_speaker() {
-    local sink volumes mute
-    [ -n "$SPEAKER" ] && [ "$(speaker_state)" != "$SPEAKER" ] || return 0
+    local sink volumes mute found
+    found="$(speaker_state)"
+    [ -n "$SPEAKER" ] && [ "$found" != "$SPEAKER" ] || return 0
     IFS=$'\t' read -r sink volumes mute <<<"$SPEAKER"
     # shellcheck disable=SC2086 # one raw volume per channel
     pactl set-sink-volume "$sink" $volumes
     pactl set-sink-mute "$sink" "$([ "$mute" = yes ] && echo 1 || echo 0)"
-    echo "speaker volume restored: $SPEAKER"
+    echo "speaker was $found at the end; restored to $SPEAKER, now $(speaker_state)"
 }
 
 remove_containers() {
@@ -129,8 +134,19 @@ remove_containers() {
     [ -n "$SIDECAR_ID" ] && docker rm -f "$SIDECAR_ID" >/dev/null 2>&1 || true
     [ -n "$SERVICES_VOLUME" ] && docker volume rm "$SERVICES_VOLUME" >/dev/null 2>&1 || true
     GATE_ID="" SIDECAR_ID="" SERVICES_VOLUME=""
+    [ -n "$RELAY_PID" ] && kill "$RELAY_PID" 2>/dev/null && wait "$RELAY_PID" 2>/dev/null || true
+    RELAY_PID=""
     restore_speaker
     SPEAKER=""
+}
+
+# The user pauses their own audio only while the smoke needs the speaker (user, 2026-10-06): the gate
+# asks for it through an event file, and this relay shows it on the user's desktop with notify-send.
+start_notification_relay() {
+    HOST_EVENTS="$1"
+    install -d -m 0733 "$HOST_EVENTS"  # the container's desktop user (another uid) only creates files
+    (cd "$REPO_ROOT" && exec /usr/bin/python3 -s -m tests.gate.host_notify "$HOST_EVENTS") &
+    RELAY_PID=$!
 }
 
 # What the gate container shares with the host, and nothing else:
@@ -142,6 +158,7 @@ remove_containers() {
 #     has no network (--network none; --network host would also share the host's abstract Unix
 #     sockets such as X11's and D-Bus'); a sidecar on the host network forwards exactly these
 #     three ports through Unix sockets in a private volume.
+#   - an event directory (writable, files only): the gate asks the host to notify the user there;
 #   - read-only: the Candidate and Production .debs, tests/ and the fixture WAV; the API key file is
 #     copied in through stdin (never argv) to the desktop user's own tmpfs file.
 # Its own: /tmp, /run, home, D-Bus, dconf, at-spi, X display, systemd, process table; limited to
@@ -166,6 +183,7 @@ start_gate_container() {
         --volume "$production":/gate/production.deb:ro \
         --volume "$REPO_ROOT/tests":/gate/tests:ro \
         --volume "$FIXTURE":/gate/fixture.wav:ro \
+        --volume "$HOST_EVENTS":/gate-host \
         "$image" sh -c 'mount -o remount,rw /sys/fs/cgroup && exec /sbin/init')"
     for _ in $(seq 50); do  # systemd's bus appears a moment after the container starts
         docker exec "$GATE_ID" test -S /run/systemd/private && break
@@ -209,6 +227,7 @@ install_test() {
     image="$(gate_image)"
     SPEAKER="$(speaker_state)"
     trap remove_containers EXIT
+    start_notification_relay "$out.events"
     start_gate_container "$image" "$deb" "$production"
     echo "gate container ${GATE_ID:0:12} (image $image), sidecar ${SIDECAR_ID:0:12}"
     echo "upgrade: $(basename "$production") -> $(basename "$deb")"
@@ -218,7 +237,7 @@ install_test() {
     done
     docker exec -u tester -e XDG_RUNTIME_DIR="/run/user/$GATE_UID" -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$GATE_UID/bus" \
         -e DISPLAY=:0 -e VOTYPE_GATE_FIXTURE_REF="$ref" -e VOTYPE_GATE_PLAY_VOLUME="${VOTYPE_GATE_PLAY_VOLUME:-65536}" \
-        "$GATE_ID" python3 /gate/tests/gate/desktop_gate.py "$(dpkg-deb -f "$deb" Version)" \
+        -w /gate "$GATE_ID" python3 -m tests.gate.desktop_gate "$(dpkg-deb -f "$deb" Version)" \
         "$(dpkg-deb -f "$production" Version)" || rc=$?
     mkdir -p "$out"
     docker exec "$GATE_ID" tar -C /tmp/gate-results -cf - . | tar -C "$out" -xf - || true
@@ -302,7 +321,7 @@ run_gate() {
 main() {
     local deb
     case "${1:-}" in
-        -h|--help) sed -n '2,38p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,40p' "${BASH_SOURCE[0]}"; exit 0 ;;
     esac
     [ "$#" -eq 1 ] || die "usage: scripts/pre-release-check DEB"
     deb="$(realpath "$1")"

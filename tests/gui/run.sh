@@ -11,7 +11,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${1:-settings-page.test.mjs}"
 DISPLAY_NUM="${VOTYPE_GUI_DISPLAY:-94}"
-RESOLUTION="1024x768x24"
+RESOLUTION="1024x1024x24"
 
 if [ -e "/tmp/.X${DISPLAY_NUM}-lock" ] || [ -e "/tmp/.X11-unix/X${DISPLAY_NUM}" ]; then
     echo "run.sh: display :${DISPLAY_NUM} is already in use; set VOTYPE_GUI_DISPLAY" >&2

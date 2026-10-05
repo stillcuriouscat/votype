@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
+from tests.quota import is_quota_error
 from tests.real import services as real_services
 from votype import audio, chinese, config, pipeline, polish
 from votype.asr import AsrService
@@ -65,7 +66,6 @@ CHINESE_SHARE = 0.5  # Whisper runs with -l zh: on English speech it invents a d
 # 0.81-0.85 of the primary length (2026-10-05), every passage still present; completeness is this
 # ratio, not character recall. Far less means text was dropped or cut off.
 MIN_POLISH_RATIO, MAX_POLISH_RATIO = 0.7, 1.3
-QUOTA_MARKERS = ("429", "usage_limit_reached")
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,7 @@ def run_polish(checks: Checks, services: list[AsrService], recording: Path, key_
         elapsed = time.monotonic() - start
     requests = [call.args[3] if len(call.args) > 3 else call.kwargs.get("timeout_s")  # one timeout per request
                 for call in polish_spy.call_args_list]
-    if any(marker in message for message in reported for marker in QUOTA_MARKERS):
+    if any(is_quota_error(message) for message in reported):
         checks.check(False, "polish", f"stopped: Polish quota exhausted ({reported[0][:200]})")
         return
     primary = result.transcript.primary if result.transcript else ""
