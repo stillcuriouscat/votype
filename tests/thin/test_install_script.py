@@ -1,6 +1,6 @@
 """No Install script: the Package is the only thing the user runs to install, upgrade or configure Votype.
 
-CONTEXT.md "Install script" (the user's requirement, 2026-10-03/05): `sudo dpkg -i votype.deb` is the one
+GLOSSARY.md "Install script" (the user's requirement, 2026-10-03/05): `sudo dpkg -i votype.deb` is the one
 install and upgrade step; any other file the user would run for it (`.sh`, `.py`, ...) must not exist.
 The Deploy script it replaced (scripts/deploy, removed in dd1983d) ran `sudo apt install` on the host.
 
@@ -9,7 +9,7 @@ such as docs/plans/ or bd's dolt-server files in the main checkout, are not part
 working tree's permissions do not matter):
   - every runnable file outside the Package's sources (votype/, packaging/) and the tests is a known
     developer or test tool (TOOLS), and none of them runs sudo: they never touch the host system;
-  - the docs (README.md, CONTEXT.md, docs/) show `sudo dpkg -i <...>.deb` as the only privileged command
+  - the docs (README.md, GLOSSARY.md, docs/) show `sudo dpkg -i <...>.deb` as the only privileged command
     and no `apt install` or `pip install`; every script they mention is one of TOOLS; the README's
     install section gives exactly that one command.
 """
@@ -109,7 +109,7 @@ def code_lines(markdown: str) -> list[str]:
 
 def docs() -> dict[str, str]:
     tracked = tracked_files()
-    paths = ["README.md", "CONTEXT.md", *(path for path in tracked if path.startswith("docs/") and path.endswith(".md"))]
+    paths = ["README.md", "GLOSSARY.md", *(path for path in tracked if path.startswith("docs/") and path.endswith(".md"))]
     return {path: tracked[path].text for path in paths}
 
 

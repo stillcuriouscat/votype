@@ -9,7 +9,7 @@ Votype is a thin orchestrator. It holds no speech model of its own:
 3. It sends both texts to an OpenAI-compatible Polishing endpoint in one request, together with a hand-maintained Term list.
 4. It types the result into the focused window (clipboard paste via `xdotool`, `Ctrl+Shift+V` in terminals).
 
-When a service fails, Votype reports the error (desktop notification and `errors.log`). It does not retry, fall back to other services, or keep services alive. Two exceptions keep text flowing: if the secondary ASR fails, the primary text is polished alone; if Polish fails, the primary text is typed. See [CONTEXT.md](CONTEXT.md) for the vocabulary and [docs/adr/0001](docs/adr/0001-asr-as-external-services.md) for why ASR lives outside this project.
+When a service fails, Votype reports the error (desktop notification and `errors.log`). It does not retry, fall back to other services, or keep services alive. Two exceptions keep text flowing: if the secondary ASR fails, the primary text is polished alone; if Polish fails, the primary text is typed. See [GLOSSARY.md](GLOSSARY.md) for the vocabulary and [docs/adr/0001](docs/adr/0001-asr-as-external-services.md) for why ASR lives outside this project.
 
 ## Requirements
 

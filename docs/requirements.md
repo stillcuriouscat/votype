@@ -2,7 +2,7 @@
 
 What the user relies on. Each requirement names who decided it and when, and the test that proves it.
 A requirement changes only by the user's decision; a test that proves one is never deleted or weakened
-without the user's approval (see CLAUDE.md). Terms are defined in CONTEXT.md.
+without the user's approval (see CLAUDE.md). Terms are defined in GLOSSARY.md.
 
 Status: **met** (a test proves it), **open** (not yet met or not yet proven).
 
