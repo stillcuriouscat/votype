@@ -6,7 +6,7 @@ from importlib import resources
 
 from votype.http_client import ServiceError, post
 
-POLISH_TIMEOUT_S = 30.0
+POLISH_TIMEOUT_S = 60.0  # measured 2026-10-05: ~300 chars (a 60 s piece) took 7-15 s alone, up to 32 s with 4 in flight
 LENGTH_GUARD_RATIO = 2
 SERVICE_NAME = "Polishing endpoint"
 
