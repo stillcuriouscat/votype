@@ -15,7 +15,7 @@ import random
 
 import pytest
 
-from tests.thin.conftest import SAMPLE_RATE, asr_reply, polish_reply, write_wav
+from tests.thin.conftest import SAMPLE_RATE, all_on, asr_reply, polish_reply, store, write_wav
 from votype import cli, settings
 from votype.config import ConfigRoot
 
@@ -42,6 +42,10 @@ def services(fake_service):
 
 def run_cli(recording, config_root, api_key_file, services):
     primary, secondary, polishing = services
+    stored = settings.load(ConfigRoot(config_root))
+    polish_enabled = stored.polish_enabled if stored else True  # keeps a Polish switch the test stored
+    store(config_root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file,
+                              polish_enabled=polish_enabled))
     return cli.main([
         "--root", str(config_root), "transcribe", str(recording),
         "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
@@ -62,7 +66,7 @@ def requests_made(services) -> int:
 @pytest.mark.parametrize("polish", [True, False], ids=["polish-on", "polish-off"])
 def test_all_zero_recording_is_reported_once_and_sends_nothing(polish, tmp_path, config_root, api_key_file,
                                                                services, notifications, capsys):
-    settings.set_polish(ConfigRoot(config_root), polish)
+    store(config_root, settings.Settings(primary_asr="http://127.0.0.1:1/v1", polish_enabled=polish))
     recording = write_wav(tmp_path / "dead-mic.wav", zeros(2.1))
 
     exit_code = run_cli(recording, config_root, api_key_file, services)

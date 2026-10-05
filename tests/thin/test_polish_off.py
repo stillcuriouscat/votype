@@ -7,11 +7,12 @@ Traditional -> Simplified conversion, failure semantics and the Training data ro
 
 import csv
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
-from tests.thin.conftest import asr_reply, models_reply, openai_endpoint
-from votype import chinese, cli, daemon, model_picker, settings, training_data
+from tests.thin.conftest import all_on, asr_reply, models_reply, openai_endpoint, store
+from votype import chinese, cli, daemon, settings, training_data
 from votype.config import ConfigRoot
 
 FAKE_T2S = str.maketrans("這個軟體們說", "这个软体们说")
@@ -50,15 +51,18 @@ def asr_service(reply_text, model_ids=None):
     return respond
 
 
+def change(root, **fields):
+    """Store changed Settings directly (the service checks run in test_settings_checks.py)."""
+    store(root, replace(settings.load(root), **fields))
+
+
 @pytest.fixture
-def services(fake_service, root):
+def services(fake_service, root, api_key_file):
     """Primary (reports sensevoice-small), secondary (404 on /models) and Polishing endpoint, all stored."""
     primary = fake_service(asr_service("主文本", ["sensevoice-small"]))
     secondary = fake_service(asr_service("這個軟體"))
     polishing = fake_service(openai_endpoint("润色。", ["gpt-x"]))
-    settings.set_url(root, settings.PRIMARY_ASR, primary.base_url)
-    settings.set_url(root, settings.SECONDARY_ASR, secondary.base_url)
-    settings.set_url(root, settings.POLISHING_ENDPOINT, polishing.base_url)
+    store(root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file, "gpt-x"))
     return primary, secondary, polishing
 
 
@@ -89,7 +93,7 @@ def test_polish_is_on_and_primary_is_the_single_asr_by_default(root):
     assert current.single_asr == settings.PRIMARY_ASR
 
 
-def test_cli_sets_polish_off_and_the_single_asr(root, capsys):
+def test_cli_sets_polish_off_and_the_single_asr(root, services, capsys):
     assert votype(root, "settings", "set", "polish", "off") == 0
     assert votype(root, "settings", "set", "single-asr", "secondary-asr") == 0
 
@@ -111,18 +115,18 @@ def test_invalid_values_are_rejected_and_nothing_stored(root, capsys, key, value
     assert not root.settings_db.exists()
 
 
-def test_polish_off_keeps_the_stored_polishing_model(root):
-    settings.set_polishing_model(root, "gpt-y", ["gpt-y"])
+def test_polish_off_keeps_the_stored_polishing_model(root, services):
+    change(root, polishing_model="gpt-y")
 
-    settings.set_polish(root, False)
-    settings.set_polish(root, True)
+    change(root, polish_enabled=False)
+    change(root, polish_enabled=True)
 
     assert settings.load(root).polishing_model == "gpt-y"
 
 
-def test_unknown_stored_values_fall_back_to_defaults(root):
+def test_unknown_stored_values_fall_back_to_defaults(root, services):
     """Downgrade/upgrade safety: a value this version does not know never breaks loading."""
-    settings.set_polish(root, False)
+    change(root, polish_enabled=False)
     with sqlite3.connect(root.settings_db) as db:
         db.execute("UPDATE settings SET value = 'later' WHERE key = 'polish'")
         db.execute("INSERT INTO settings VALUES ('single-asr', 'tertiary-asr', 'now')")
@@ -148,7 +152,7 @@ def test_asr_choices_come_from_the_services_models(root, services):
 
 
 def test_unreachable_asr_service_is_listed_by_address_with_the_error(root, services, closed_port_url):
-    settings.set_url(root, settings.SECONDARY_ASR, closed_port_url)
+    change(root, secondary_asr=closed_port_url)
 
     secondary = settings.list_asr_choices(settings.load(root))[1]
 
@@ -175,7 +179,7 @@ def test_cli_lists_asr_choices_with_the_selected_one_marked(root, services, caps
 def test_polish_off_sends_only_to_the_chosen_asr_and_never_polishes(root, services, recording,
                                                                      api_key_file, capsys):
     primary, secondary, polishing = services
-    settings.set_polish(root, False)
+    change(root, polish_enabled=False)
 
     assert transcribe(root, recording, api_key_file) == 0
 
@@ -187,8 +191,7 @@ def test_polish_off_sends_only_to_the_chosen_asr_and_never_polishes(root, servic
 def test_polish_off_with_secondary_converts_to_simplified(root, services, recording, api_key_file,
                                                           capsys, fake_converter):
     primary, secondary, polishing = services
-    settings.set_polish(root, False)
-    settings.set_single_asr(root, settings.SECONDARY_ASR)
+    change(root, polish_enabled=False, single_asr=settings.SECONDARY_ASR)
 
     assert transcribe(root, recording, api_key_file) == 0
 
@@ -200,7 +203,7 @@ def test_polish_off_with_secondary_converts_to_simplified(root, services, record
 
 
 def test_polish_off_needs_no_api_key(root, services, recording, tmp_path, capsys):
-    settings.set_polish(root, False)
+    change(root, polish_enabled=False)
 
     assert transcribe(root, recording, tmp_path / "no-such-key") == 0
 
@@ -210,8 +213,7 @@ def test_polish_off_needs_no_api_key(root, services, recording, tmp_path, capsys
 def test_chosen_asr_failure_reports_and_types_nothing(root, services, recording, api_key_file,
                                                       closed_port_url, notifications, capsys):
     _primary, secondary, polishing = services
-    settings.set_polish(root, False)
-    settings.set_url(root, settings.PRIMARY_ASR, closed_port_url)
+    change(root, polish_enabled=False, primary_asr=closed_port_url)
 
     assert transcribe(root, recording, api_key_file) == 1
 
@@ -229,8 +231,7 @@ def test_unavailable_converter_reports_and_types_the_asr_text(root, services, re
         raise chinese.ConversionUnavailable("libopencc missing")
 
     monkeypatch.setattr(chinese, "to_simplified", broken)
-    settings.set_polish(root, False)
-    settings.set_single_asr(root, settings.SECONDARY_ASR)
+    change(root, polish_enabled=False, single_asr=settings.SECONDARY_ASR)
 
     assert transcribe(root, recording, api_key_file) == 0
 
@@ -243,8 +244,7 @@ def test_unavailable_converter_reports_and_types_the_asr_text(root, services, re
 def test_polish_off_csv_row_records_the_service_model_and_polish_off(root, services, recording,
                                                                        api_key_file):
     _primary, secondary, _polishing = services
-    settings.set_polish(root, False)
-    settings.set_single_asr(root, settings.SECONDARY_ASR)
+    change(root, polish_enabled=False, single_asr=settings.SECONDARY_ASR)
 
     transcribe(root, recording, api_key_file)
 
@@ -258,8 +258,8 @@ def test_polish_off_csv_row_records_the_service_model_and_polish_off(root, servi
 
 def test_polish_on_behaves_as_before(root, services, recording, api_key_file, capsys, fake_converter):
     primary, secondary, polishing = services
-    settings.set_polish(root, False)
-    settings.set_polish(root, True)
+    change(root, polish_enabled=False)
+    change(root, polish_enabled=True)
 
     assert transcribe(root, recording, api_key_file) == 0
 
@@ -276,9 +276,9 @@ def test_daemon_transcriber_reads_polish_off_per_recording(root, services, recor
     polishing_started = []
     transcriber = daemon.pipeline_transcriber(root, api_key_file, notifier=_SilentNotifier())
 
-    settings.set_polish(root, False)
+    change(root, polish_enabled=False)
     assert transcriber(recording, lambda: polishing_started.append(1)) == "主文本"
-    settings.set_polish(root, True)
+    change(root, polish_enabled=True)
     assert transcriber(recording, lambda: polishing_started.append(1)) == "润色。"
 
     assert polishing_started == [1]
@@ -299,7 +299,7 @@ def test_older_csv_headers_get_the_new_columns_appended(root, services, recordin
     root.path.mkdir(parents=True, exist_ok=True)
     with open(root.training_csv, "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows([old_header, old_row])
-    settings.set_polish(root, False)
+    change(root, polish_enabled=False)
 
     transcribe(root, recording, api_key_file)
 
@@ -402,9 +402,9 @@ def test_dialog_texts_name_the_asr_and_the_polish_mode(root):
 def test_polish_off_joins_segment_lines_so_no_enter_is_typed(root, fake_service, recording, api_key_file, capsys):
     """whisper.cpp returns one line per segment; typed as is, each newline would press Enter."""
     secondary = fake_service(asr_service("這個軟體\n我們說\n"))
-    settings.set_url(root, settings.SECONDARY_ASR, secondary.base_url)
-    settings.set_polish(root, False)
-    settings.set_single_asr(root, settings.SECONDARY_ASR)
+    store(root, settings.Settings(primary_asr="http://127.0.0.1:1/v1", secondary_asr=secondary.base_url,
+                                  secondary_asr_on=True, polish_enabled=False,
+                                  single_asr=settings.SECONDARY_ASR))
 
     assert transcribe(root, recording, api_key_file) == 0
 

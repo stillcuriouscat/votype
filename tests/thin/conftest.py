@@ -14,14 +14,33 @@ import socket
 import threading
 import time
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
 import pytest
 
+from tests.thin import awaiting_approval
+from votype import settings
+from votype.config import ConfigRoot
+
 SAMPLE_RATE = 16000
+collect_ignore = list(awaiting_approval.UNIMPORTABLE_FILES)
+
+
+def pytest_collection_modifyitems(items):
+    """Skip the old tests that await the user's approval to retire (tests/thin/awaiting_approval.py)."""
+    for item in items:
+        entry = awaiting_approval.find(item.nodeid)
+        if entry is not None:
+            item.add_marker(pytest.mark.skip(reason=awaiting_approval.reason(entry)))
+
+
+def pytest_terminal_summary(terminalreporter):
+    terminalreporter.write_sep(
+        "-", f"{len(awaiting_approval.RETIRING)} old tests await the user's approval to retire: "
+             f"see tests/thin/awaiting_approval.py")
 
 
 @dataclass
@@ -174,3 +193,18 @@ def closed_port_url() -> str:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     return f"http://127.0.0.1:{port}/v1"
+
+
+def all_on(primary: str, secondary: str, polishing: str, api_key_file, model: str = "test-model",
+           **fields) -> settings.Settings:
+    """Settings with the primary, the secondary and the Polishing endpoint on (Phoneme service off)."""
+    return replace(settings.Settings(
+        primary_asr=primary, secondary_asr=secondary, secondary_asr_on=True,
+        polishing_endpoint=polishing, polish_enabled=True, polishing_model=model,
+        api_key_file=str(api_key_file),
+    ), **fields)
+
+
+def store(root, current: settings.Settings) -> settings.Settings:
+    """Store Settings directly, skipping the service checks (tests set up their fakes this way)."""
+    return settings.save(root if isinstance(root, ConfigRoot) else ConfigRoot(Path(root)), current)

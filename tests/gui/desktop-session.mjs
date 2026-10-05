@@ -3,6 +3,7 @@
 // One check per run:
 //
 //   node desktop-session.mjs tray           # top-bar icon -> menu -> Settings... -> dialog -> Close
+//   node desktop-session.mjs tray-page      # top-bar icon -> menu -> Settings... -> settings page in a browser
 //   node desktop-session.mjs notification   # GNOME Shell shows the primary-ASR failure notification
 //
 // Env: VOTYPE_GUI_MODEL_BUDGET (model calls allowed), VOTYPE_GATE_SHOTS (directory for PNGs).
@@ -67,13 +68,35 @@ async function tray(agent) {
   await waitFor(() => dialogWindows().length === 0, 'the dialog to close');
 }
 
+// The tray item now opens the daemon's settings web page in the default browser.
+async function trayPage(agent) {
+  await agent.aiTap('the microphone status icon in the top bar, near the top-right corner, '
+    + 'left of the power icon');
+  await sleep(SETTLE_MS);
+  await agent.aiTap('the "Settings..." item in the open menu');
+  await waitFor(() => windowsNamed('Votype Settings').length > 0, 'a browser window "Votype Settings"');
+  await sleep(LIST_FETCH_MS);
+  screenshot('tray-settings-page');
+  await agent.aiAssert('A browser window shows the page "Votype Settings" with the rows "Primary ASR service", '
+    + '"Secondary ASR service", "Polishing endpoint" and "Phoneme service", and a "Save" button');
+}
+
+function windowsNamed(title) {
+  try {
+    return execFileSync('xdotool', ['search', '--onlyvisible', '--name', title], { encoding: 'utf8' })
+      .trim().split('\n');
+  } catch {
+    return []; // xdotool exits 1 when nothing matches
+  }
+}
+
 async function notification(agent) {
   screenshot('notification');
   await agent.aiAssert('A desktop notification from "Votype" is visible, and its text says that the primary ASR '
     + 'service failed');
 }
 
-const checks = { tray, notification };
+const checks = { tray, 'tray-page': trayPage, notification };
 const name = process.argv[2];
 assert.ok(checks[name], `usage: node desktop-session.mjs ${Object.keys(checks).join('|')}`);
 

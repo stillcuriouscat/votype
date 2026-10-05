@@ -29,7 +29,7 @@ RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,shari
         gjs librsvg2-common at-spi2-core dconf-cli libgl1-mesa-dri fonts-dejavu-core fonts-wqy-microhei \
         kitty xdotool xclip x11-utils x11-xserver-utils imagemagick libnotify-bin \
         pipewire-bin pulseaudio-utils \
-        python3 python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libopencc1.1 libopencc-data \
+        python3 python3-pexpect python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libopencc1.1 libopencc-data \
         nodejs npm socat curl ca-certificates \
     && npm install -g "bun@${BUN_VERSION}" \
     && npm cache clean --force

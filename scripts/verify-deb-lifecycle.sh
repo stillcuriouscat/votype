@@ -73,6 +73,9 @@ CSV_SUM="$(sha256sum < "$CSV")"
 
 apt-get install -y -qq "$A" >/dev/null 2>&1 || fail "install A"
 check_installed "$VERSION_A" "install A"
+as_tester "PYTHONPATH=/usr/share/votype python3 -s -P -c \"import votype.tray, votype.settings_page\"" 2>/dev/null \
+    || fail "Depends do not provide the tray/settings page imports (gi, Gtk 3, Gio, AyatanaAppIndicator3)"
+# Awaiting the user's approval to retire (votype.settings_dialog was replaced by votype.settings_page):
 as_tester "PYTHONPATH=/usr/share/votype python3 -s -P -c \"import votype.tray, votype.settings_dialog\"" 2>/dev/null \
     || fail "Depends do not provide the tray/dialog imports (gi, Gtk 3, AyatanaAppIndicator3)"
 for tool in pw-record xdotool xprop xclip notify-send; do command -v "$tool" >/dev/null || fail "Depends lack $tool"; done

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import asr_reply, polish_reply
+from tests.thin.conftest import all_on, asr_reply, polish_reply, store
 from votype import asr, cli, polish, reporting
 
 API_KEY = "test-secret-key"
@@ -65,6 +65,7 @@ def broken_service(fake_service, closed_port_url):
 
 
 def run_cli(recording, config_root, api_key_file, primary_url, secondary_url, polishing_url, model="test-model"):
+    store(config_root, all_on(primary_url, secondary_url, polishing_url, api_key_file, model))
     return cli.main([
         "--root", str(config_root),
         "transcribe", str(recording),

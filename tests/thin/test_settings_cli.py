@@ -3,12 +3,14 @@
 import csv
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import asr_reply, models_reply, openai_endpoint
-from votype import cli
+from tests.thin.conftest import asr_reply, models_reply, openai_endpoint, store
+from votype import cli, settings
+from votype.config import ConfigRoot
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SECRET = "test-secret-key"
@@ -118,12 +120,19 @@ def test_unknown_setting_name_is_rejected(config_root, capsys):
 
 
 @pytest.fixture
-def endpoint(fake_service, config_root):
-    """A fake Polishing endpoint stored as the polishing-endpoint setting."""
+def endpoint(fake_service, config_root, api_key_file):
+    """A fake Polishing endpoint stored as the polishing-endpoint setting, with gpt-5.6-terra chosen.
+
+    Settings are stored explicitly (there are no defaults); the primary ASR service is a fake
+    that passes its check, the secondary ASR service is off.
+    """
 
     def start(model_ids=("gpt-5.6-terra", "gpt-6-mini", "gpt-5.5"), polished="最终。"):
         service = fake_service(openai_endpoint(polished, list(model_ids)))
-        assert set_setting(config_root, "polishing-endpoint", service.base_url) == 0
+        primary = fake_service(asr_reply(""))
+        store(config_root, settings.Settings(
+            primary_asr=primary.base_url, polishing_endpoint=service.base_url, polish_enabled=True,
+            polishing_model="gpt-5.6-terra", api_key_file=str(api_key_file)))
         return service
 
     return start
@@ -211,8 +220,9 @@ def stored_services(fake_service, endpoint, config_root):
         primary = fake_service(asr_reply("主文本"))
         secondary = fake_service(asr_reply("secondary text"))
         polishing = endpoint(polished=polished)
-        assert set_setting(config_root, "primary-asr", primary.base_url) == 0
-        assert set_setting(config_root, "secondary-asr", secondary.base_url) == 0
+        stored = settings.load(ConfigRoot(config_root))
+        store(config_root, replace(stored, primary_asr=primary.base_url, secondary_asr=secondary.base_url,
+                                   secondary_asr_on=True))
         return primary, secondary, polishing
 
     return start
