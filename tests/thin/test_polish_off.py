@@ -381,6 +381,15 @@ def test_real_converter_turns_traditional_into_simplified(monkeypatch):
     assert chinese.to_simplified("這個軟體們說") == "这个软体们说"
 
 
+def test_real_converter_keeps_english_letter_case(monkeypatch):
+    """Old test_firered_punc.py TestCasePreservation (2026-03): English terms keep their case (Git,
+    GitHub, API, gpt-5.6) through every step that rewrites text; with Polish off that is the converter.
+    Never skipped: the sandbox image installs libopencc, as the .deb depends on it."""
+    monkeypatch.undo()
+    assert (chinese.to_simplified("我們用 GitHub Actions 跑 API 測試，模型是 gpt-5.6-terra，iPhone 和 macOS 也行。")
+            == "我们用 GitHub Actions 跑 API 测试，模型是 gpt-5.6-terra，iPhone 和 macOS 也行。")
+
+
 def test_real_converter_without_the_library_raises_conversion_unavailable(monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(chinese, "LIBRARY_NAMES", ("libdoes-not-exist.so.9",))
