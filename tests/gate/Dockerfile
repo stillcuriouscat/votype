@@ -19,8 +19,13 @@ ARG BUN_VERSION=1.4.2
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
 # The container runs offline and `dpkg -i` resolves nothing, so every Depends of
-# packaging/control.in is preinstalled here.
-RUN apt-get update \
+# packaging/control.in is preinstalled here, with the .deb's maintainer-script helpers
+# (init-system-helpers), the user's install command (sudo) and lintian. Package lists stay in the
+# image. Downloaded .debs live in a BuildKit cache mount shared by every build on this host: a
+# changed package list downloads only what is new.
+RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         systemd systemd-sysv dbus dbus-user-session libpam-systemd \
         xvfb xauth gnome-shell gnome-shell-extension-appindicator gnome-settings-daemon \
@@ -28,15 +33,15 @@ RUN apt-get update \
         kitty xdotool xclip x11-utils x11-xserver-utils imagemagick libnotify-bin \
         pipewire-bin pulseaudio-utils \
         python3 python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libopencc1.1 libopencc-data \
+        libglib2.0-bin init-system-helpers sudo lintian \
         nodejs npm socat curl ca-certificates \
     && npm install -g "bun@${BUN_VERSION}" \
     && npm cache clean --force
 
-# The user's install command (sudo dpkg -i), the .deb's maintainer-script helpers and Depends
-# added since, lintian; and Google Chrome, a typing target (dictation into Chrome failed on
-# 2026-10-02), from Google's signed apt repository.
-RUN apt-get install -y --no-install-recommends libglib2.0-bin init-system-helpers sudo lintian \
-    && install -d -m 0755 /etc/apt/keyrings \
+# Google Chrome, a typing target (dictation into Chrome failed on 2026-10-02), from Google's
+# signed apt repository; it needs the curl and CA certificates installed above. Same cache mount.
+RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,sharing=locked \
+    install -d -m 0755 /etc/apt/keyrings \
     && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o /etc/apt/keyrings/google-chrome.asc \
     && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.asc] https://dl.google.com/linux/chrome/deb/ stable main" \
         > /etc/apt/sources.list.d/google-chrome.list \
@@ -63,7 +68,8 @@ RUN dconf update \
 
 # Midscene for the GUI checks, pinned by the lockfile.
 COPY gui/package.json gui/bun.lock /opt/gate-gui/
-RUN cd /opt/gate-gui && bun install --frozen-lockfile --production \
+RUN --mount=type=cache,id=votype-bun,target=/root/.bun/install/cache \
+    cd /opt/gate-gui && bun install --frozen-lockfile --production \
     && test -f node_modules/@midscene/computer/package.json \
     && chmod -R a+rX /opt/gate-gui
 
