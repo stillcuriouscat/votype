@@ -8,7 +8,7 @@ import wave
 from dataclasses import replace
 from pathlib import Path
 
-from votype import __version__, config, daemon, pipeline, settings
+from votype import __version__, config, daemon, hotkey, pipeline, settings
 from votype.desktop import NotifySendNotifier, XdotoolTyper
 from votype.http_client import ServiceError
 from votype.recorder import SubprocessRecorder
@@ -140,6 +140,8 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
         print(f"votype: {exc}", file=sys.stderr)
         return 1
     config.read_api_key(args.api_key_file)  # fail fast; it is re-read for every Recording
+    if config_root.installed:  # the hotkey runs /usr/bin/votype, so only the installed daemon may add it
+        logging.info(hotkey.ensure_toggle_hotkey())
     notifier = NotifySendNotifier(config_root.display_name)
     components = daemon.Components(
         recorder=SubprocessRecorder(),
