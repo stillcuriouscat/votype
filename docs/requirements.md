@@ -53,7 +53,8 @@ the clipboard paste; ASR text typed without Polish is joined into one line.
 
 Decided cases (2026-10-05, local/decisions-2026-10-05.md):
 - The hotkey with no daemon running notifies, starts the daemon (the systemd user unit for the installed
-  package) and says when it is ready or why it failed; a daemon that does not answer is reported (4b).
+  package) and says when it is ready or why it failed; a daemon that does not answer within 5 s is broken:
+  it is reported, killed and started again the same way (4b).
 - A missing or empty API key file is a Polish failure: the primary text is typed (5a).
 - A damaged settings database: Votype refuses to record; the notification names the file and
   `votype setup` (6a).
@@ -70,7 +71,7 @@ Decided cases (2026-10-05, local/decisions-2026-10-05.md):
   `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, interrupted
   Recording typed, empty Polish output, typing failure with the full text, empty or missing Recording,
   internal error, hung daemon, API key file, damaged settings database, unwritable config root),
-  `test_daemon_start.py` (hotkey with no daemon or a hung one), `test_settings_cli.py` (damaged settings
+  `test_daemon_start.py` (hotkey with no daemon, or a hung one that is replaced), `test_settings_cli.py` (damaged settings
   database), `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window
   with its line breaks). Status: **open** — not yet proven: a Polish output longer than 2048 bytes reaches
   Kitty as several pastes (bd voice_input-8x3, awaiting the user's decision); the desktop-level checks of
