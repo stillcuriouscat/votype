@@ -82,6 +82,15 @@ def test_control_fields(deb):
     assert int(control_field(deb, "Installed-Size")) > 0
 
 
+def test_depends_accept_alsa_utils_instead_of_pipewire(deb):
+    """The recorder falls back to arecord when pw-record is missing (Legacy behaviour), so a machine with
+    ALSA but no PipeWire can install the Package; apt still prefers pipewire-bin (bd voice_input-z3k)."""
+    depends = control_field(deb, "Depends").split(",")
+    alternatives = [[name.split()[0] for name in group.split("|")] for group in depends]
+
+    assert ["pipewire-bin", "alsa-utils"] in alternatives
+
+
 def test_files_and_modes(deb):
     entries = listing(deb)
 
