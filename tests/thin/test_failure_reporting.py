@@ -8,7 +8,9 @@
 """
 
 import csv
+import socket
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -117,6 +119,47 @@ def test_polish_failure_outputs_primary_text(kind, fake_service, broken_service,
     if polishing is not None:
         assert len(polishing.requests) == 1
     assert recording.exists()
+
+
+@pytest.fixture
+def dropping_server():
+    """A local server that reads each request and closes the connection without replying.
+
+    Yields (base_url, accepted connections)."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    accepted = []
+
+    def serve():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            accepted.append(connection)
+            connection.recv(65536)
+            connection.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    host, port = listener.getsockname()
+    yield f"http://{host}:{port}/v1", accepted
+    listener.close()
+
+
+def test_dropped_polish_connection_is_not_retried(fake_service, dropping_server, recording, config_root,
+                                                  api_key_file, notifications, capsys):
+    """Votype never retries Polish: a connection closed without a reply is one failed request, reported
+    once, and the primary text is typed (ported from the unmerged a54cf0ca worktree)."""
+    primary = fake_service(asr_reply(LONG_PRIMARY))
+    secondary = fake_service(asr_reply("secondary text"))
+    polishing_url, accepted = dropping_server
+
+    assert run_cli(recording, config_root, api_key_file, primary.base_url, secondary.base_url,
+                   polishing_url) == 0
+
+    assert capsys.readouterr().out.strip() == LONG_PRIMARY
+    assert_reported_once(notifications, config_root, "Polishing endpoint",
+                         f"request to {polishing_url}/chat/completions failed: ")
+    assert len(accepted) == 1
 
 
 def test_length_guard_outputs_primary_text(fake_service, recording, config_root, api_key_file,
