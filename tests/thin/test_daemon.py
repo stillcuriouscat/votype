@@ -97,18 +97,18 @@ def start_daemon(fake_service, tmp_path):
     processes = []
     roots = []
 
-    def start(root=None, *, primary_reply=None, polished="打好的字。", polish_delay_s=0.0,
-              recorder_mode="tone", max_recording_bytes=None, expect_ready=True):
+    def start(root=None, *, primary_reply=None, polished="打好的字。", primary_delay_s=0.0, polish_delay_s=0.0,
+              typing_delay_s=0.0, recorder_mode="tone", max_recording_bytes=None, expect_ready=True):
         root = root or tmp_path / f"root-{len(processes)}"
         out_dir = tmp_path / f"out-{len(processes)}"
         out_dir.mkdir()
-        primary = fake_service(primary_reply or asr_reply("主文本"))
+        primary = fake_service(primary_reply or asr_reply("主文本"), delay_s=primary_delay_s)
         secondary = fake_service(asr_reply("secondary text"))
         polishing = fake_service(polish_reply(polished), delay_s=polish_delay_s)
         argv = [sys.executable, "-m", "tests.thin.daemon_harness", "--root", str(root),
                 "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
                 "--polishing-endpoint", polishing.base_url, "--out-dir", str(out_dir)]
-        argv += ["--recorder-mode", recorder_mode]
+        argv += ["--recorder-mode", recorder_mode, "--typing-delay-s", str(typing_delay_s)]
         if max_recording_bytes is not None:
             argv += ["--max-recording-bytes", str(max_recording_bytes)]
         process = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -267,6 +267,37 @@ def test_toggle_while_polishing_is_refused(start_daemon):
     under_test.wait_idle()
     assert under_test.typed == ["打好的字。"]
     assert len(list(under_test.root.glob("recording_*.wav"))) == 1
+
+
+def test_toggle_while_processing_is_refused(start_daemon):
+    """Regression (phantom recording, 2026-03-10): a toggle while the ASR services were still working
+    started a new Recording. Only the Polish stage was guarded."""
+    under_test = start_daemon(primary_delay_s=1.5)
+    under_test.send("toggle")
+    under_test.send("toggle")
+    assert under_test.status() == "processing"
+
+    reply = under_test.send("toggle")
+
+    assert reply["ok"] is False
+    assert reply["status"] == "processing"
+    assert live_recorders(under_test.root) == []
+    assert any("processing" in n["message"].lower() for n in under_test.notified)
+    under_test.wait_idle()
+    assert under_test.typed == ["打好的字。"]
+    assert len(list(under_test.root.glob("recording_*.wav"))) == 1
+
+
+def test_status_returns_to_idle_only_after_typing(start_daemon):
+    """Regression (2026-03-10): the tray turned idle (grey) before the text was typed, so the next
+    hotkey press looked allowed while the previous Recording was still being typed."""
+    under_test = start_daemon(typing_delay_s=1.0)
+    under_test.send("toggle")
+    under_test.send("toggle")
+
+    wait_for(lambda: under_test.status() == "idle")
+
+    assert under_test.typed == ["打好的字。"]
 
 
 def test_rapid_concurrent_toggles_settle_without_orphans(start_daemon):
