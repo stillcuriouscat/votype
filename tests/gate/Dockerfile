@@ -14,7 +14,6 @@
 # (the npm registry, official @midscene scope, versions pinned by tests/gui/bun.lock).
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60
 
-ARG GATE_UID=1000
 ARG BUN_VERSION=1.4.2
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
@@ -49,18 +48,21 @@ RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,shari
     && apt-get install -y --no-install-recommends google-chrome-stable
 
 # Boot only what the gate needs; never start an audio server (gnome-shell pulls PipeWire in).
+# The desktop user has a uid of its own (61003, not the host user's): per-uid kernel limits such
+# as inotify instances are counted per uid across all containers and the host, so a busy host
+# desktop would otherwise stop the container's user manager. The host audio sockets accept any uid.
 RUN systemctl mask getty.target console-getty.service systemd-udevd.service systemd-udev-trigger.service \
         systemd-modules-load.service sys-kernel-debug.mount sys-kernel-tracing.mount \
     && systemctl --global mask pipewire.socket pipewire.service pipewire-pulse.socket pipewire-pulse.service \
         wireplumber.service filter-chain.service pulseaudio.socket pulseaudio.service \
-    && useradd --create-home --uid "${GATE_UID}" --shell /bin/bash tester \
+    && useradd --create-home --uid 61003 --shell /bin/bash tester \
     && echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/gate-tester \
     && chmod 0440 /etc/sudoers.d/gate-tester \
     && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester
 
 COPY gate/image/ /
-# The Polishing endpoint key is bind-mounted read-only at /run/secrets/polish_api_key at run time;
-# votype and Midscene read it through their default path.
+# scripts/pre-release-check writes the Polishing endpoint key to /run/secrets/polish_api_key
+# (tester's, mode 0600) at run time; votype and Midscene read it through their default path.
 RUN dconf update \
     && systemctl enable gate-loopback@8040 gate-loopback@8050 gate-loopback@8317 \
     && install -d -o tester -g tester /home/tester/.config /home/tester/.config/cli-proxy-api \

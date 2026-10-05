@@ -14,7 +14,8 @@
 #      whole desktop series on the installed system (tray, Super+R with one real Recording played
 #      through the speakers, settings dialog, notifications, recorder failures, paste into a GTK
 #      window and into Google Chrome); `dpkg -r`, `dpkg -P`, and a fresh install
-#   4. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
+#   4. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
+#   5. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
 #      earlier releases; the last line printed is the install command
 #
 # Env: VOTYPE_PRODUCTION_DEB (the .deb installed before the upgrade; default: the releases
@@ -37,6 +38,7 @@ SERVICE_PORTS=(8040 8050 8317)
 GATED_PATHS=(votype packaging scripts tests)
 PACKAGED_SOURCES=(votype packaging scripts/build-deb.sh)
 GATE_IMAGE_NAME="votype-gate"
+GATE_UID=61003  # the container's desktop user (tests/gate/Dockerfile)
 LOG=/dev/null
 
 die() {
@@ -75,10 +77,10 @@ gate_image() {
     local hash image
     hash="$(cd "$REPO_ROOT/tests" && find gate/Dockerfile gate/image gui/package.json gui/bun.lock -type f -print0 \
         | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
-    image="$GATE_IMAGE_NAME:$hash-uid$(id -u)"
+    image="$GATE_IMAGE_NAME:$hash"
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         echo "building $image" >&2
-        docker build --quiet --build-arg GATE_UID="$(id -u)" --tag "$image" \
+        docker build --quiet --tag "$image" \
             --file "$REPO_ROOT/tests/gate/Dockerfile" "$REPO_ROOT/tests" >&2 || die "gate image build failed"
     fi
     echo "$image"
@@ -127,8 +129,8 @@ remove_containers() {
 #     has no network (--network none; --network host would also share the host's abstract Unix
 #     sockets such as X11's and D-Bus'); a sidecar on the host network forwards exactly these
 #     three ports through Unix sockets in a private volume.
-#   - read-only: the Candidate and Production .debs, tests/, the fixture WAV and the API key file
-#     (a file mount, never argv).
+#   - read-only: the Candidate and Production .debs, tests/ and the fixture WAV; the API key file is
+#     copied in through stdin (never argv) to the desktop user's own tmpfs file.
 # Its own: /tmp, /run, home, D-Bus, dconf, at-spi, X display, systemd, process table; limited to
 # 2 CPUs, 4 GB and 512 tasks. systemd (PID 1) needs a writable cgroup: the container gets its
 # own cgroup namespace and SYS_ADMIN to remount it read-write (AppArmor's docker-default profile
@@ -151,12 +153,14 @@ start_gate_container() {
         --volume "$production":/gate/production.deb:ro \
         --volume "$REPO_ROOT/tests":/gate/tests:ro \
         --volume "$FIXTURE":/gate/fixture.wav:ro \
-        --volume "$API_KEY_FILE":/run/secrets/polish_api_key:ro \
         "$image" sh -c 'mount -o remount,rw /sys/fs/cgroup && exec /sbin/init')"
     for _ in $(seq 50); do  # systemd's bus appears a moment after the container starts
         docker exec "$GATE_ID" test -S /run/systemd/private && break
         sleep 0.2
     done
+    docker exec -i "$GATE_ID" sh -c 'install -d -m 0755 /run/secrets && umask 077 && cat > /run/secrets/polish_api_key \
+        && chown tester:tester /run/secrets/polish_api_key' < "$API_KEY_FILE" \
+        || die "could not copy the API key into the gate container"
     [ "$(docker exec "$GATE_ID" systemctl is-system-running --wait)" = running ] \
         || die "the gate container did not boot cleanly: $(docker exec "$GATE_ID" systemctl --failed --no-legend)"
     for port in "${SERVICE_PORTS[@]}"; do
@@ -182,7 +186,7 @@ production_deb() {
 }
 
 install_test() {
-    local deb="$1" out="$2" production image uid ref rc=0
+    local deb="$1" out="$2" production image ref rc=0
     production="${VOTYPE_PRODUCTION_DEB:-$(production_deb)}"
     [ -f "$production" ] || die "no Production .deb $production (set VOTYPE_PRODUCTION_DEB)"
     [ -f "$FIXTURE" ] || die "no fixture WAV $FIXTURE (set VOTYPE_GATE_FIXTURE)"
@@ -190,17 +194,16 @@ install_test() {
         || die "no reference text for $(basename "$FIXTURE") in $REPLAY (set VOTYPE_GATE_REPLAY)"
     [ -S "$HOST_RUNTIME/pulse/native" ] && [ -S "$HOST_RUNTIME/pipewire-0" ] || die "no host audio sockets in $HOST_RUNTIME"
     image="$(gate_image)"
-    uid="$(id -u)"
     SPEAKER="$(speaker_state)"
     trap remove_containers EXIT
     start_gate_container "$image" "$deb" "$production"
     echo "gate container ${GATE_ID:0:12} (image $image), sidecar ${SIDECAR_ID:0:12}"
     echo "upgrade: $(basename "$production") -> $(basename "$deb")"
     for _ in $(seq 100); do
-        docker exec "$GATE_ID" test -S "/run/user/$uid/bus" && break
+        docker exec "$GATE_ID" test -S "/run/user/$GATE_UID/bus" && break
         sleep 0.2
     done
-    docker exec -u tester -e XDG_RUNTIME_DIR="/run/user/$uid" -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    docker exec -u tester -e XDG_RUNTIME_DIR="/run/user/$GATE_UID" -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$GATE_UID/bus" \
         -e DISPLAY=:0 -e VOTYPE_GATE_FIXTURE_REF="$ref" -e VOTYPE_GATE_PLAY_VOLUME="${VOTYPE_GATE_PLAY_VOLUME:-65536}" \
         "$GATE_ID" python3 /gate/tests/gate/desktop_gate.py "$(dpkg-deb -f "$deb" Version)" \
         "$(dpkg-deb -f "$production" Version)" || rc=$?
@@ -238,6 +241,7 @@ run_gate() {
     say "pre-release check of $(basename "$deb") (sha256 $sha), log: $LOG"
     run_step sandbox "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
     run_step install install_test "$deb" "$run_dir/install"
+    run_step lifecycle "$REPO_ROOT/scripts/verify-deb-lifecycle.sh"
     [ "$(sha256_of "$deb")" = "$sha" ] || die "$deb changed while the check ran; no stamp written"
     stamp="$GATE_DIR/$sha.ok"
     tmp="$(mktemp "$GATE_DIR/.stamp.XXXXXX")"
@@ -263,7 +267,7 @@ run_gate() {
 main() {
     local deb
     case "${1:-}" in
-        -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}"; exit 0 ;;
     esac
     [ "$#" -eq 1 ] || die "usage: scripts/pre-release-check DEB"
     deb="$(realpath "$1")"
