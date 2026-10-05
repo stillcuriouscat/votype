@@ -3,6 +3,7 @@
 import argparse
 import logging
 import sqlite3
+import subprocess
 import sys
 import wave
 from dataclasses import replace
@@ -127,7 +128,11 @@ def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
     _add_api_key_file(parser)
     parser.set_defaults(handler=_run_daemon)
     subparsers.add_parser("toggle", help="start a Recording, or stop it and type the text").set_defaults(
-        handler=_run_toggle)
+        handler=_run_command)
+    subparsers.add_parser("start", help="start a Recording").set_defaults(handler=_run_command)
+    subparsers.add_parser("stop", help="stop the Recording and type the text").set_defaults(handler=_run_command)
+    subparsers.add_parser("kill", help="stop the daemon (the installed one through its systemd user service)"
+                          ).set_defaults(handler=_run_kill)
     subparsers.add_parser("status", help="show the daemon state and the Polishing model").set_defaults(
         handler=_run_status)
 
@@ -159,10 +164,29 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
     return daemon.serve(listener, core, Tray(core, args.api_key_file).run)
 
 
-def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    reply = daemon.send_command(config_root.path, "toggle")
+def _run_command(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    """toggle, start or stop: one command to the daemon; exit 1 when it refused."""
+    reply = daemon.send_command(config_root.path, args.command)
     print(reply.get("message", reply.get("status")))
     return 0 if reply.get("ok") else 1
+
+
+def _daemon_pid(config_root: config.ConfigRoot) -> int | None:
+    try:
+        return daemon.daemon_pid(config_root.path)
+    except daemon.DaemonNotRunning:
+        return None
+
+
+def _run_kill(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    was_running = _daemon_pid(config_root) is not None
+    if config_root.installed:  # stop the service first, or systemd may start the daemon again
+        subprocess.run(["systemctl", "--user", "stop", config.SERVICE_UNIT], check=False)
+    pid = _daemon_pid(config_root)  # still there: not installed, or started by hand
+    if pid is not None:
+        daemon.terminate(config_root.path, pid)
+    print("Daemon stopped" if was_running else "Daemon is not running")
+    return 0
 
 
 def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:

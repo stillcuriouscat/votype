@@ -16,6 +16,7 @@ DEVELOPMENT_CONFIG_ROOT = Path("~/.config/votype-dev")
 PRODUCTION_CONFIG_ROOT = Path("~/.config/voice-input")
 PRODUCT_NAME = "Votype"
 INSTALLED_PACKAGE_DIR = Path("/usr/share/votype")
+SERVICE_UNIT = "votype.service"  # the installed package's systemd user service (packaging/votype.service)
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 DEFAULT_PRIMARY_ASR_URL = "http://127.0.0.1:8040/v1"
