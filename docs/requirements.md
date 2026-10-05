@@ -12,16 +12,24 @@ A Recording of any length up to 60 minutes is transcribed completely and its who
 service's own length limit is never a reason to drop or reject a Recording; Votype cuts long Recordings into
 pieces at pauses, sends the pieces to the ASR services, and joins the texts in order.
 
-- To confirm with the user: what is typed when one piece fails (proposal: the other pieces' text, plus one
-  notification naming the failed piece's time range).
+- Waiting for the user's decision (current behaviour in brackets; each is one function in
+  `votype/pipeline.py` and one constant in `tests/thin/test_long_recordings.py`):
+  Q3, a piece fails in the primary ASR service [the other pieces' text is typed, plus one notification
+  naming the failed pieces' time ranges: `_nothing_to_type`]; Q3b, a short piece (under 15 characters)
+  inside a long Recording [typed as is, without Polish: `_short_piece_typed_as_is`].
 
 - Decided by: the user, 2026-10-05 ("我们的需求是最长支持一小时的录音").
 - History: 2026-03-14 a 37 s Recording came out as three characters and a 187 s one as one sentence; the
   fix cut audio into <= 30 s pieces at pauses (commit 8634d5d), with a regression test on real Recordings.
   The 2026-10-02 rewrite deleted that test, and the SenseVoice service kept its default 300 s limit, so
   Recordings over 5 minutes were rejected.
-- Proven by: a pre-release test against the real ASR services with real Recordings of about 5, 30 and 60
-  minutes (assembled from real speech), asserting complete text in order. Status: **open**.
+- How: pieces of at most 60 s, each cut at the quietest 300 ms in its last 20 s; 2 pieces in flight per
+  ASR service, 4 Polish requests in flight, one Polish request per piece (measured 2026-10-05; see the
+  commit messages of feat/long-recordings).
+- Proven by: `tests/thin/test_long_recordings.py` (sandbox, fake services that reject audio over 300 s
+  like the real one) and `python3 -m tests.real.long_recordings` (real ASR services with the restored
+  37 s / 187 s Recordings and about 5, 30 and 60 minutes of real Recordings, asserting complete text in
+  order; part of the pre-release check). Status: **met**, except the two decisions above.
 
 ## R2. A Short Transcript is typed at once, without Polish
 

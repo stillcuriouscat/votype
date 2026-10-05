@@ -10,6 +10,10 @@ Global voice typing for Linux: the user presses a hotkey, speaks, and the polish
 One audio capture, from the first hotkey press to the second.
 _Avoid_: clip, session
 
+**Piece**:
+A part of a long Recording, cut at a pause, at most 60 seconds long. Each piece goes to the ASR services and to Polish on its own; the texts are joined in order. A Recording of 60 seconds or less is one piece. Pieces exist only in memory.
+_Avoid_: chunk, segment, slice
+
 **Transcript**:
 The pair of texts the two ASR services return for one Recording: the primary (Chinese-strong) and the secondary (English-strong).
 _Avoid_: ASR output, raw text
@@ -23,7 +27,7 @@ The weights an ASR service runs. Owned and downloaded by the ASR service, never 
 _Avoid_: model (on its own), speech model, weights
 
 **Polish**:
-Turning a Transcript into the final text with a single request to the Polishing endpoint.
+Turning a Transcript into the final text with a single request to the Polishing endpoint; a long Recording is polished with one request per Piece.
 _Avoid_: post-processing, PP, merge, fix
 
 **Short Transcript**:
