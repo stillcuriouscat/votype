@@ -42,6 +42,8 @@ Votype expects three HTTP services. Running them is their own job (for example a
 
 The URLs and the Polishing model are user settings (see below).
 
+**Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed as is, without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
+
 **Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or the dialog, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
 
 ## Usage

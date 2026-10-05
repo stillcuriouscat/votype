@@ -22,6 +22,7 @@ from typing import Callable
 import pytest
 
 SAMPLE_RATE = 16000
+LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
 
 
 @dataclass

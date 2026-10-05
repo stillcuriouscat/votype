@@ -15,7 +15,7 @@ import random
 
 import pytest
 
-from tests.thin.conftest import SAMPLE_RATE, asr_reply, polish_reply, write_wav
+from tests.thin.conftest import LONG_PRIMARY, SAMPLE_RATE, asr_reply, polish_reply, write_wav
 from votype import cli, settings
 from votype.config import ConfigRoot
 
@@ -36,7 +36,7 @@ def room_noise(seconds: float) -> list[int]:
 
 @pytest.fixture
 def services(fake_service):
-    return (fake_service(asr_reply("主文本")), fake_service(asr_reply("secondary text")),
+    return (fake_service(asr_reply(LONG_PRIMARY)), fake_service(asr_reply("secondary text")),
             fake_service(polish_reply("润色。")))
 
 

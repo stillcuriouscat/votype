@@ -509,7 +509,8 @@ class Gate:
         except Exception as exc:  # report it like a failed check
             self.check("completed", False, f"{type(exc).__name__}: {exc}")
             self.screenshot("crashed")
-        polish = sum(1 for row in training_rows() if row.get("polish") != "off" and row.get("primary_asr", "").strip())
+        polish = sum(1 for row in training_rows() if row.get("polish") not in ("off", "short")
+                     and any(char.isalnum() for char in row.get("primary_asr", "")))
         for path in (PROD_ROOT / "errors.log", PROD_ROOT / "transcriptions.csv", *PROD_ROOT.glob("recording_*.wav")):
             if path.exists():
                 shutil.copy(path, RESULTS / f"candidate-{path.name}")
