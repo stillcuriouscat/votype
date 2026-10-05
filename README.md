@@ -139,7 +139,7 @@ Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gat
 - the tray icon and its Settings... item;
 - Super+R pressed on the virtual display, which records one real Recording (the fixture is played through the speakers and heard by the microphone) and types its text into Kitty, where it must match the fixture's reference text (character error rate at most 0.5; `VOTYPE_GATE_FIXTURE`, `VOTYPE_GATE_REPLAY`);
 - `votype setup` driven through a pty (`tests/drivers/setup_driver.py`) before the hotkey checks;
-- the settings page flow (`tests/gui/settings-page.test.mjs`) and, until the user approves its removal, the old settings dialog flow (`tests/gui/settings-dialog.test.mjs`);
+- the settings page flow (`tests/gui/settings-page.test.mjs`);
 - a GNOME notification when the primary ASR URL points to an unused port; a dead microphone and a recorder that dies;
 - paste into a GTK window and into Google Chrome.
 

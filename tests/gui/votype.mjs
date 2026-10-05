@@ -8,8 +8,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const WINDOW_TIMEOUT_MS = 15_000;
-const FETCH_SETTLE_MS = 3_000; // the dialog fetches its model lists on a worker thread
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const LAUNCHER = process.env.VOTYPE_GUI_VOTYPE;
 const BROWSER = process.env.VOTYPE_GUI_BROWSER ?? 'google-chrome';
@@ -47,41 +45,6 @@ export async function unusedPortUrl() {
   const { port } = server.address();
   await new Promise((done) => server.close(done));
   return `http://127.0.0.1:${port}/v1`;
-}
-
-/** Start `votype settings dialog` and wait until its window is mapped and the lists are fetched. */
-export async function openDialog(root) {
-  const [command, argv] = votypeCommand(['--root', root, 'settings', 'dialog']);
-  const child = spawn(command, argv, { cwd: REPO, stdio: ['ignore', 'inherit', 'inherit'] });
-  const exited = new Promise((done) => child.once('exit', done));
-  const deadline = Date.now() + WINDOW_TIMEOUT_MS;
-  while (!windowShown()) {
-    if (child.exitCode !== null || Date.now() > deadline) {
-      child.kill('SIGTERM');
-      throw new Error('the settings dialog window did not appear');
-    }
-    await sleep(200);
-  }
-  await sleep(FETCH_SETTLE_MS);
-  return {
-    pid: child.pid,
-    /** Resolves when the dialog process has exited (e.g. after its Close button). */
-    async waitClosed(timeoutMs = 5_000) {
-      const timer = sleep(timeoutMs).then(() => 'timeout');
-      return (await Promise.race([exited.then(() => 'closed'), timer])) === 'closed';
-    },
-    kill() {
-      if (child.exitCode === null) child.kill('SIGTERM');
-    },
-  };
-}
-
-function windowShown() {
-  try {
-    return execFileSync('xdotool', ['search', '--onlyvisible', '--name', 'Settings'], { encoding: 'utf8' }).trim() !== '';
-  } catch {
-    return false; // xdotool exits 1 when nothing matches
-  }
 }
 
 /**

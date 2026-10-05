@@ -15,7 +15,7 @@ services. In order:
   - hotkey + real microphone: Super+R (xdotool -> gnome-shell -> gsd-media-keys -> votype toggle)
     starts a Recording, the fixture is played through the host speakers (its own paplay stream; the
     speaker is at 100% only meanwhile, then restored exactly), Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
-  - the settings dialog flow (tests/gui/settings-dialog.test.mjs) on the installed launcher;
+  - the settings page flow (tests/gui/settings-page.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
   - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
     first on the service's PATH): a dead microphone (digital zero) and a recorder that dies mid-Recording
@@ -463,12 +463,6 @@ class Gate:
         time.sleep(2)
         self.screenshot("desktop")
         self.check("tray_one_item_registered_with_gnome_shell", len(items()) == 1, items())
-        ok, output = self.midscene("tray", "desktop-session.mjs", "tray")
-        pids = re.search(r"^dialog pids: ([\d ]*)$", output, re.M)
-        pids = pids.group(1).split() if pids else []
-        main_pid = unit_prop("MainPID")
-        self.check("tray_menu_settings_opens_dialog_of_daemon", ok and main_pid in pids,
-                   f"dialog pids {pids}, MainPID {main_pid}")  # awaiting the user's approval to retire
         ok, output = self.midscene("tray-page", "desktop-session.mjs", "tray-page")
         self.check("tray_menu_settings_opens_settings_page", ok, "Midscene: Settings... opens the page in a browser")
 
@@ -665,14 +659,6 @@ class Gate:
                    r["recording"] and r["idle"] and not r["errors"] and bool(typed) and got == typed,
                    f"chrome={got[:80]!r} typed={typed[:80]!r} errors={r['errors'][:160]!r}")
 
-    def settings_dialog(self) -> None:
-        work = Path("/tmp/gui-work")
-        work.mkdir(exist_ok=True)
-        ok, output = self.midscene("settings-dialog", "settings-dialog.test.mjs",
-                                   VOTYPE_GUI_WORK=str(work), VOTYPE_GUI_VOTYPE="/usr/bin/votype")
-        steps = len(re.findall(r"^PASS ", output, re.M))
-        self.check("settings_dialog_flow", ok and "RESULT: PASS" in output, f"{steps} steps passed")
-
     def settings_page(self) -> None:
         work = Path("/tmp/gui-work")
         work.mkdir(exist_ok=True)
@@ -795,7 +781,6 @@ class Gate:
             self.kitty()
             self.tray()
             self.real_mic_smoke()
-            self.settings_dialog()  # awaiting the user's approval to retire
             self.settings_page()
             self.error_notification()  # last visual step: a critical notification stays on screen
             self.dead_microphone()

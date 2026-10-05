@@ -1,6 +1,6 @@
 // Drive the settings web page in a real browser with Midscene (vision model) and check the stored
-// settings with `votype settings show`. The same flow as settings-dialog.test.mjs (the GTK dialog the
-// page replaces). Pass/fail comes only from aiAssert and the CLI state checks.
+// settings with `votype settings show`. The same flow as the GTK dialog test it replaced.
+// Pass/fail comes only from aiAssert and the CLI state checks.
 //
 // Needs the local ASR services (8040, 8050) and the Polishing endpoint (8317, model list only).
 // Run through run.sh (private Xvfb display and D-Bus session): `./run.sh settings-page.test.mjs`.
