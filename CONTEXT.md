@@ -1,6 +1,6 @@
 # Votype
 
-Global voice typing for Linux: the user presses a hotkey, speaks, and the polished text is typed into the focused window. Votype only orchestrates: it sends each Recording to two ASR services at once, sends the Transcript to the Polishing endpoint, and types the result. When any of them fails, Votype reports the error; it does not retry, fall back to another service, or keep services alive. Two exceptions keep text flowing: when the secondary ASR service fails, Votype polishes the primary text alone; when Polish fails, Votype types the primary text. Both still report the error.
+Global voice typing for Linux: the user presses a hotkey, speaks, and the polished text is typed into the focused window. Votype only orchestrates: it sends each Recording to two ASR services at once, sends the Transcript to the Polishing endpoint, and types the result. When any of them fails, Votype reports the error; it does not retry (except an ASR request for a Piece of a long Recording, retried three times), fall back to another service, or keep services alive. Two exceptions keep text flowing: when the secondary ASR service fails, Votype polishes the primary text alone; when Polish fails, Votype types the primary text. Both still report the error.
 
 ## Language
 
@@ -11,7 +11,7 @@ One audio capture, from the first hotkey press to the second.
 _Avoid_: clip, session
 
 **Piece**:
-A part of a long Recording, cut at a pause, at most 60 seconds long. Each piece goes to the ASR services and to Polish on its own; the texts are joined in order. A Recording of 60 seconds or less is one piece. Pieces exist only in memory.
+A part of a long Recording, cut at a pause, as long as the ASR services take (at most 290 seconds: SenseVoice rejects more than 300). Only the audio is cut: each piece goes to the ASR services on its own, and their texts are joined in order into one Transcript. An ASR request for a piece that fails is retried three times. A Recording of 290 seconds or less is one piece, sent as it is. Pieces exist only in memory.
 _Avoid_: chunk, segment, slice
 
 **Transcript**:
@@ -27,7 +27,7 @@ The weights an ASR service runs. Owned and downloaded by the ASR service, never 
 _Avoid_: model (on its own), speech model, weights
 
 **Polish**:
-Turning a Transcript into the final text with a single request to the Polishing endpoint; a long Recording is polished with one request per Piece.
+Turning a Transcript into the final text with a single request to the Polishing endpoint, also for a long Recording (its whole joined Transcript, with a timeout that grows with the text).
 _Avoid_: post-processing, PP, merge, fix
 
 **Short Transcript**:

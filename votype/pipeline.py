@@ -1,35 +1,34 @@
 """The voice pipeline: Recording -> both ASR services in parallel -> Polish -> final text.
 
-A long Recording is cut at pauses into pieces of at most audio.PIECE_MAX_S seconds (R1 in
-docs/requirements.md); each piece goes to the ASR services and to Polish on its own, and the texts
-are joined in order. A Recording no longer than one piece is sent as it is. Pieces exist only in
-memory: the Training data keeps the whole Recording and one CSV row with the joined texts.
+A long Recording is cut at pauses into pieces of at most audio.PIECE_MAX_S seconds, as long as the
+ASR services take (R1 in docs/requirements.md); each piece goes to the ASR services, and the texts
+are joined in order. Only the audio is cut: the joined Transcript is polished in one request, whose
+timeout grows with the text. A Recording no longer than one piece is sent as it is. Pieces exist
+only in memory: the Training data keeps the whole Recording and one CSV row with the joined texts.
 
 A Short Transcript (primary text under SHORT_TRANSCRIPT_CHARS characters) skips Polish: the
 primary text is the final text. A primary text with no letter or digit is silence: no final text.
-In a long Recording the same two rules also apply to each piece: a silent piece adds nothing and
-a short piece is added as is, without a Polish request.
 
 With Polish off: Recording -> the single chosen ASR service -> Traditional-to-Simplified
 conversion -> final text; the other ASR service and the Polishing endpoint are not called.
 
 Service URLs and models arrive as parameters; this module never decides where they come from.
 
-No step is retried and no other service is tried. Each failure is reported once
-(notification + log) and the pipeline degrades as follows:
+No other service is tried, and no step is retried except one: an ASR request for a piece of a long
+Recording is retried PIECE_RETRIES times (user decision 2026-10-05, R1). Each failure is reported
+once (notification + log) and the pipeline degrades as follows:
   - the Recording is digital silence (dead microphone): no final text, no service is called;
   - primary ASR fails: no final text, no Polish request;
   - secondary ASR fails: Polish the primary text alone (a Short Transcript: type it as is);
   - Polish fails (including empty output): the final text is the primary text;
   - Polish off, the single ASR fails: no final text;
   - Polish off, the conversion is unavailable: the final text is the unconverted ASR text.
-In a long Recording each piece degrades on its own and each failed step is reported once, naming
-the time range of every piece it failed for. When the primary (or, with Polish off, the single)
-ASR service fails for some pieces but not all, the other pieces' text is typed (proposal waiting
-for the user's decision, see R1; the whole policy is `_nothing_to_type`). Whether a short piece
-skips Polish is `_short_piece_typed_as_is` (also waiting for the user).
+In a long Recording, a piece that still fails after its retries is reported once per step, naming
+its time range, and the other pieces' text is typed; only when the primary (or, with Polish off,
+the single) ASR service fails for every piece is nothing typed.
 """
 
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -40,7 +39,7 @@ from votype.asr import AsrService, transcribe
 from votype.audio import Piece, cut, is_digital_silence, trim_leading_clipping
 from votype.config import ConfigRoot
 from votype.http_client import ServiceError
-from votype.polish import PolishingSettings, Transcript, default_system_prompt, polish
+from votype.polish import PolishingSettings, Transcript, default_system_prompt, long_polish_timeout_s, polish
 from votype.reporting import Reporter
 from votype.settings import PRIMARY_ASR, Settings
 
@@ -54,8 +53,12 @@ STEP_PRIMARY_ASR_PIECES = "primary_asr_pieces"  # the primary ASR failed for som
 STEP_SINGLE_ASR_PIECES = "single_asr_pieces"  # Polish off: the single ASR failed for some pieces, not all
 NO_OUTPUT_STEPS = (STEP_PRIMARY_ASR, STEP_SINGLE_ASR, STEP_NO_SIGNAL)
 SHORT_TRANSCRIPT_CHARS = 15  # a primary text with fewer characters (len of the stripped text) is not polished
-ASR_REQUESTS_PER_SERVICE = 2  # pieces in flight per ASR service: sensevoice.service has --max-connections 2
-POLISH_REQUESTS = 4  # Polish requests in flight for the pieces of one long Recording
+# One piece in flight per ASR service (both services at once): with ~5 minute pieces a second request
+# in flight only doubles each request's time (measured 2026-10-05: SenseVoice 4 pieces in 50.1 s with
+# 1 in flight, 47.7 s with 2, while its slowest request went from 15.7 s to 28.1 s).
+ASR_REQUESTS_PER_SERVICE = 1
+PIECE_RETRIES = 3  # an ASR request for a piece of a long Recording is retried this often (R1)
+PIECE_RETRY_DELAYS_S = (1.0, 2.0, 4.0)  # before each retry: a crashed service restarts after 3 s (RestartSec)
 
 CONSEQUENCE = {
     STEP_PRIMARY_ASR: "Nothing was typed.",
@@ -68,8 +71,7 @@ CONSEQUENCE = {
     STEP_SINGLE_ASR_PIECES: "Their text is missing; typing the other pieces.",
 }
 PIECES_CONSEQUENCE = {  # a step that failed for pieces of a long Recording (the others are in CONSEQUENCE)
-    STEP_SECONDARY_ASR: "Polishing the primary ASR text alone for those pieces.",
-    STEP_POLISH: "Using the primary ASR text unpolished for those pieces.",
+    STEP_SECONDARY_ASR: "Polishing without the secondary ASR text of those pieces.",
 }
 SHORT_SECONDARY_CONSEQUENCE = "Typing the short primary ASR text as is."
 SILENCE_SECONDARY_CONSEQUENCE = "Nothing was typed (no speech in the primary ASR text)."
@@ -138,24 +140,56 @@ def _outcome(future: Future) -> Outcome:
         return None, exc
 
 
+def _without_silent_pieces(outcomes: list[Outcome], deciding: list[Outcome]) -> list[Outcome]:
+    """In a long Recording, a piece whose `deciding` (primary or single ASR) text is silence adds no
+    text: in a pause SenseVoice says "。" and Whisper may invent a sentence. A Recording of one piece
+    is kept as it is: its silence is handled for the whole Recording."""
+    if len(deciding) == 1:
+        return outcomes
+    return [("", None) if text is not None and _is_silence(text) else outcome
+            for outcome, (text, _error) in zip(outcomes, deciding)]
+
+
+def _transcribe_retrying(service: AsrService, wav_bytes: bytes) -> str:
+    """A piece of a long Recording: retried PIECE_RETRIES times; the last failure is raised."""
+    for delay_s in PIECE_RETRY_DELAYS_S[:PIECE_RETRIES]:
+        try:
+            return transcribe(service, wav_bytes)
+        except ServiceError:
+            time.sleep(delay_s)
+    return transcribe(service, wav_bytes)
+
+
 def _transcribe_pieces(pool: ThreadPoolExecutor, service: AsrService, pieces: list[Piece]) -> list[Future]:
-    return [pool.submit(transcribe, service, piece.wav_bytes) for piece in pieces]
+    """A Recording of one piece is sent once, as always; pieces of a long Recording are retried."""
+    send = transcribe if len(pieces) == 1 else _transcribe_retrying
+    return [pool.submit(send, service, piece.wav_bytes) for piece in pieces]
 
 
 def transcribe_all(service: AsrService, pieces: list[Piece]) -> list[Outcome]:
-    """Send every piece to one ASR service, ASR_REQUESTS_PER_SERVICE at a time; (text, error) per piece."""
+    """Send every piece to one ASR service, ASR_REQUESTS_PER_SERVICE at a time; (text, error) per piece.
+
+    In a long Recording a silent piece adds no text.
+    """
     with ThreadPoolExecutor(max_workers=ASR_REQUESTS_PER_SERVICE) as pool:
-        return [_outcome(future) for future in _transcribe_pieces(pool, service, pieces)]
+        outcomes = [_outcome(future) for future in _transcribe_pieces(pool, service, pieces)]
+    return _without_silent_pieces(outcomes, outcomes)
 
 
 def transcribe_both(primary: AsrService, secondary: AsrService,
                     pieces: list[Piece]) -> tuple[list[Outcome], list[Outcome]]:
-    """Send every piece to both ASR services at once; return (text, error) per piece for each service."""
+    """Send every piece to both ASR services at once; return (text, error) per piece for each service.
+
+    In a long Recording a piece whose primary text is silence adds no text to either.
+    """
     with ThreadPoolExecutor(max_workers=ASR_REQUESTS_PER_SERVICE) as primary_pool, \
             ThreadPoolExecutor(max_workers=ASR_REQUESTS_PER_SERVICE) as secondary_pool:
         primary_futures = _transcribe_pieces(primary_pool, primary, pieces)
         secondary_futures = _transcribe_pieces(secondary_pool, secondary, pieces)
-        return [_outcome(f) for f in primary_futures], [_outcome(f) for f in secondary_futures]
+        primary_outcomes = [_outcome(f) for f in primary_futures]
+        secondary_outcomes = [_outcome(f) for f in secondary_futures]
+    return (_without_silent_pieces(primary_outcomes, primary_outcomes),
+            _without_silent_pieces(secondary_outcomes, primary_outcomes))
 
 
 def _default_reporter(settings: PipelineSettings, config_root: ConfigRoot) -> Reporter:
@@ -264,8 +298,10 @@ def _report_pieces(reporter: Reporter, step: str, pieces: list[Piece], outcomes:
     for piece, error in failed:
         by_reason.setdefault(error.reason, []).append(piece)
     reasons = "; ".join(f"{reason} ({_failed_spans(pieces, spans)})" for reason, spans in by_reason.items())
-    consequence = consequence or PIECES_CONSEQUENCE.get(step) or CONSEQUENCE[step]
-    message = f"{failed[0][1].service} failed for {len(failed)} of {len(pieces)} pieces: {reasons}. {consequence}"
+    if consequence is None and len(failed) < len(pieces):
+        consequence = PIECES_CONSEQUENCE.get(step)
+    message = (f"{failed[0][1].service} failed for {len(failed)} of {len(pieces)} pieces "
+               f"(each tried {PIECE_RETRIES + 1} times): {reasons}. {consequence or CONSEQUENCE[step]}")
     return Failure(step=step, message=reporter.report(message))
 
 
@@ -274,11 +310,8 @@ def _texts(outcomes: list[Outcome]) -> list[str]:
 
 
 def _nothing_to_type(asr_outcomes: list[Outcome]) -> bool:
-    """Whether the primary (or single) ASR service's failures leave nothing to type.
-
-    Proposal waiting for the user (R1): only when it failed for every piece; the other pieces'
-    text is typed. Typing nothing whenever any piece failed would be `any` instead of `all`.
-    """
+    """Whether the primary (or single) ASR service failed for every piece (R1: otherwise the other
+    pieces' text is typed)."""
     return all(error is not None for _text, error in asr_outcomes)
 
 
@@ -291,56 +324,21 @@ def _is_short_transcript(primary_text: str) -> bool:
     return not _is_silence(primary_text) and len(primary_text.strip()) < SHORT_TRANSCRIPT_CHARS
 
 
-def _short_piece_typed_as_is(piece_primary: str) -> bool:
-    """Whether a piece of a long Recording is added as is, without a Polish request.
-
-    Proposal waiting for the user (R1, Q3b): a short piece is treated like a Short Transcript.
-    Returning False would polish every piece that is not silent.
-    """
-    return _is_short_transcript(piece_primary)
-
-
-def _polish_or_primary(settings: PipelineSettings, transcript: Transcript) -> Outcome:
+def _polish_or_primary(settings: PipelineSettings, transcript: Transcript,
+                       timeout_s: float | None) -> tuple[str, ServiceError | None]:
     """(the Polish output with its line breaks (paragraphs), None), or (the primary text in one line,
     error) when Polish failed."""
     try:
-        return polish(settings.polishing, settings.system_prompt, transcript), None
+        return polish(settings.polishing, settings.system_prompt, transcript, timeout_s), None
     except ServiceError as exc:
         return _one_line(transcript.primary), exc
-
-
-def _polish_pieces(settings: PipelineSettings, pieces: list[Piece], primary: list[Outcome],
-                   secondary: list[Outcome], reporter: Reporter,
-                   on_polishing: Callable[[], None] | None) -> tuple[str, Failure | None]:
-    """Polish each piece's Transcript, POLISH_REQUESTS at a time, and join the final texts in order.
-
-    A piece without primary text (failed or silent) adds nothing; a short one is added as is.
-    """
-    texts: list[str] = [""] * len(pieces)
-    outcomes: list[Outcome] = [(None, None)] * len(pieces)
-    to_polish = []
-    for i, ((primary_text, _error), (secondary_text, _)) in enumerate(zip(primary, secondary)):
-        if primary_text is None or _is_silence(primary_text):
-            continue
-        if _short_piece_typed_as_is(primary_text):
-            texts[i] = _one_line(primary_text)
-        else:
-            to_polish.append((i, Transcript(primary=primary_text, secondary=secondary_text)))
-    if to_polish and on_polishing is not None:
-        on_polishing()
-    with ThreadPoolExecutor(max_workers=POLISH_REQUESTS) as pool:
-        futures = [(i, pool.submit(_polish_or_primary, settings, transcript)) for i, transcript in to_polish]
-        for i, future in futures:
-            outcomes[i] = future.result()
-            texts[i] = outcomes[i][0]
-    return join_texts(texts), _report_pieces(reporter, STEP_POLISH, pieces, outcomes)
 
 
 def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
         reporter: Reporter | None = None, on_polishing: Callable[[], None] | None = None) -> PipelineResult:
     """Run the whole pipeline once, report each failure, and append the Training data row.
 
-    `on_polishing` is called right before the first Polish request (the daemon shows it in the tray).
+    `on_polishing` is called right before the Polish request (the daemon shows it in the tray).
     """
     reporter = reporter or _default_reporter(settings, config_root)
     recording = recording.resolve()
@@ -375,9 +373,12 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     if short:
         final_text = _one_line(primary_text)
     elif primary_text is not None and not silence:
-        final_text, polish_failure = _polish_pieces(settings, pieces, primary, secondary, reporter, on_polishing)
-        if polish_failure is not None:
-            failures.append(polish_failure)
+        if on_polishing is not None:
+            on_polishing()
+        timeout_s = None if len(pieces) == 1 else long_polish_timeout_s(transcript)  # None: the normal timeout
+        final_text, polish_error = _polish_or_primary(settings, transcript, timeout_s)
+        if polish_error is not None:
+            failures.append(_report(reporter, STEP_POLISH, polish_error))
 
     result = PipelineResult(transcript=transcript, final_text=final_text, failures=tuple(failures))
     training_data.append_row(
