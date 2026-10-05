@@ -41,7 +41,7 @@ without Polish; a primary text with no letter or digit is silence and types noth
 run; the secondary text is only logged.
 
 - Decided by: the user, 2026-10-04 (data on 547 real Recordings).
-- Proven by: `tests/thin/test_short_transcript.py`. Status: **met**.
+- Proven by: `tests/thin/test_short_transcript.py`, `tests/thin/test_no_filler_removal.py` (fillers kept, counted). Status: **met**.
 
 - Filler words (嗯、啊、那个…) are removed only by Polish, never by code: there is no rule-based filler
   removal, so the 15-character count is on the primary text as the ASR service returned it, and a Short
@@ -127,14 +127,12 @@ sets it up; when it is off or fails, Polish runs without it.
 The 2026-10-02 rewrite changed the implementation, not the features: what the old version did, the new
 one does too (user, 2026-10-05: "重构只是技术重构，它只是实现重构，需求还是一致的，功能还是一致的"). Restored so far:
 
-- Filler words are removed from text typed without Polish (a Short Transcript, Polish off, the primary
-  text after a Polish failure), as the old `remove_fillers` did for every text; a text of fillers only
-  types nothing. Before Polish the text stays as the ASR service returned it: the 2026-09-27 ablation the
-  user asked for (ADR 0001) found the regex adds nothing there. The old patterns' cuts of real words
-  (额度 -> 度, 也就是说 -> 也, Error -> or) are fixed.
-  Proven by: `tests/thin/test_fillers.py`.
-- `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (the installed
-  package's through `systemctl --user stop votype.service`, then SIGTERM for a daemon started by hand).
+- Not kept, by the user's decision of 2026-10-05: the Legacy version's rule-based filler removal. Only
+  Polish removes fillers (R2); it was restored on fix/legacy-features (a89ce30) and removed again on
+  fix/no-filler-code. Proven by: `tests/thin/test_no_filler_removal.py`.
+- `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (for the installed
+  package's Production root through `systemctl --user stop votype` first, then SIGTERM for a daemon
+  started by hand).
   Proven by: `tests/thin/test_cli_commands.py`.
 - Without PipeWire, Votype records with arecord; the recorder is chosen at each Recording.
   Proven by: `tests/thin/test_recorder_fallback.py`, `test_cli_commands.py` (a daemon with only arecord).
