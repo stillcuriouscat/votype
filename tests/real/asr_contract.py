@@ -10,10 +10,11 @@ services (default 127.0.0.1:8040 and :8050) and fail when a service change break
     service (Whisper) hallucinates text such as "謝謝觀看" on such Recordings. The Polishing endpoint
     is a closed port: any attempt to polish shows up as a reported failure.
 
-Usage:  python3 tests/e2e/asr_contract.py [--fixtures local/fixtures/asr_contract]
+Usage (host, repo root; the Docker sandbox has no network):
+  python3 -m tests.real.asr_contract [--fixtures local/fixtures/asr_contract]
 The fixtures directory holds manifest.json and the Recordings it names (the user's own speech:
 local/ is never committed). Prints one PASS/FAIL line per check; exits 1 if any check fails.
-Run on the host by the pre-release check; standard library + the votype package only.
+Run on the host by scripts/pre-release-check; standard library + the votype package only.
 """
 
 import argparse
@@ -24,17 +25,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO))
+from votype import config, pipeline
+from votype.asr import AsrService, transcribe
+from votype.config import ConfigRoot
+from votype.http_client import ServiceError
+from votype.polish import PolishingSettings
+from votype.reporting import Reporter
 
-from votype import config, pipeline  # noqa: E402 - after the sys.path entry for a source checkout
-from votype.asr import AsrService, transcribe  # noqa: E402
-from votype.config import ConfigRoot  # noqa: E402
-from votype.http_client import ServiceError  # noqa: E402
-from votype.polish import PolishingSettings  # noqa: E402
-from votype.reporting import Reporter  # noqa: E402
-
-DEFAULT_FIXTURES = REPO / "local" / "fixtures" / "asr_contract"
+DEFAULT_FIXTURES = Path(__file__).resolve().parents[2] / "local" / "fixtures" / "asr_contract"
 CHINESE_PUNCTUATION = re.compile(r"[，。？！、；：]")
 SPECIAL_TAG = "<|"
 
