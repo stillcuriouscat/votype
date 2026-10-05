@@ -26,6 +26,10 @@ _Avoid_: model (on its own), speech model, weights
 Turning a Transcript into the final text with a single request to the Polishing endpoint.
 _Avoid_: post-processing, PP, merge, fix
 
+**Short Transcript**:
+A Transcript whose primary text has fewer than 15 characters (but at least one letter or digit). Its primary text is typed as is, without Polish. A primary text with no letter or digit counts as silence: nothing is typed, whatever the secondary says.
+_Avoid_: short sentence, short text, quick path
+
 **Polish off**:
 The mode in which each Recording goes only to the Single ASR and its text, converted to Simplified Chinese, is typed without Polish. The Polishing model stays stored for when Polish is turned back on.
 _Avoid_: raw mode, no-polish mode, bypass
