@@ -4,7 +4,7 @@ Global voice typing for Linux. Press a hotkey, speak, press it again, and the po
 
 Votype is a thin orchestrator. It holds no speech model of its own:
 
-1. It records with `pw-record`.
+1. It records with `pw-record` (or `arecord` when PipeWire is not installed).
 2. It sends the Recording to two ASR services at once (or, with Polish off, to one chosen ASR service and types its text directly): a primary (Chinese-strong) and a secondary (English-strong).
 3. It sends both texts to an OpenAI-compatible Polishing endpoint in one request, together with a hand-maintained Term list.
 4. It types the result into the focused window (clipboard paste via `xdotool`, `Ctrl+Shift+V` in terminals).
@@ -15,16 +15,9 @@ When a service fails, Votype reports the error (desktop notification and `errors
 
 - Linux with an X11 session (Wayland is not supported: typing uses `xdotool`)
 - Python 3.12 with PyGObject, GTK 3 and Ayatana AppIndicator for the tray; a web browser for the settings page
-- `pw-record` (PipeWire), `xdotool`, `xclip`, `notify-send`
+- `pw-record` (PipeWire) or `arecord` (ALSA), `xdotool`, `xclip`, `notify-send`
 
-On Ubuntu 24.04:
-
-```bash
-sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 \
-    pipewire-bin xdotool xclip libnotify-bin libopencc1.1 libopencc-data
-```
-
-The code uses only the Python standard library plus `gi`. There is no `pip install` step.
+All of them are Ubuntu packages named in the Package's `Depends:` (`packaging/control.in`); `sudo dpkg -i` (see [Install and upgrade](#install-and-upgrade)) is the only install step, and it names any that is missing. The code uses only the Python standard library plus `gi`, so there is no `pip install` step and no install script.
 
 ## External services
 
@@ -43,7 +36,9 @@ Votype calls up to four HTTP services. Running them is their own job (for exampl
 
 **Checks**: every change to the settings (Setup, `votype settings set`, the settings page) first checks each service that is on, with one real request: an ASR or Phoneme service gets a bundled 1 s silent 16 kHz WAV and must answer JSON with `text`; for the Polishing endpoint the key file must be readable and `GET /models` must list the chosen model (no generation request). If any check fails, nothing is saved and the error names the service.
 
-**Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed as is, without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
+**Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
+
+**Filler words**: text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure) has filler words such as 嗯, 呃, 额, 哦, a sentence-initial 啊, 那个那个, 就是说 and um/uh removed first; a text of fillers only types nothing. Polish receives the ASR text unchanged and removes fillers itself.
 
 **Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or on the settings page, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
 
@@ -55,6 +50,9 @@ Run from the source checkout with `python -m votype`:
 python -m votype setup             # first run: asks for each service, checks it, saves at the end
 python -m votype daemon            # tray icon + daemon (one per config root); --no-tray for headless
 python -m votype toggle            # start a Recording, or stop it and type the text
+python -m votype start             # start a Recording (refused while one runs)
+python -m votype stop              # stop the Recording and type the text
+python -m votype kill              # stop the daemon (installed: stops votype.service first)
 python -m votype status            # config root, channel, daemon state, Polishing model
 
 python -m votype transcribe recording.wav    # run the pipeline on a WAV file and print the text
@@ -69,7 +67,7 @@ python -m votype settings set single-asr secondary-asr
 python -m votype settings asr      # list the ASR services by the model they report (* = Single ASR)
 ```
 
-Bind a desktop hotkey to the `toggle` command (for example in GNOME: Settings, Keyboard, Custom Shortcuts). Until Setup has stored the primary ASR service, the daemon still runs but the hotkey only shows the notification "Votype is not set up: run `votype setup` first." and records nothing.
+The installed daemon binds Super+R to `toggle` itself (see [Install and upgrade](#install-and-upgrade)); a daemon run from the source checkout binds no key. Until Setup has stored the primary ASR service, the daemon still runs but the hotkey only shows the notification "Votype is not set up: run `votype setup` first." and records nothing.
 
 Setting keys are `primary-asr`, `secondary-asr`, `secondary-asr-state`, `polishing-endpoint`, `polish` (the Polishing endpoint's `on`/`off`), `polishing-model`, `api-key-file`, `phoneme-service`, `phoneme-service-state` and `single-asr`; changes apply to the next Recording without restarting the daemon.
 
@@ -77,7 +75,7 @@ Setting keys are `primary-asr`, `secondary-asr`, `secondary-asr-state`, `polishi
 
 ### Config root
 
-Everything Votype writes lives under one config root: `settings.db`, `errors.log`, and the Training data (`recording_YYYYMMDD_HHMMSS.wav` files, kept until they exceed 10 GiB in total, and one row per Recording in `transcriptions.csv`).
+Everything Votype writes lives under one config root: `settings.db`, `errors.log`, and the Training data (`recording_YYYYMMDD_HHMMSS.wav` files, kept until they exceed 10 GiB in total, and one row per Recording in `transcriptions.csv`, including how many seconds the primary ASR, the secondary ASR, Polish and typing took: `primary_asr_s`, `secondary_asr_s`, `polish_s`, `typing_s`, empty for a step that did not run).
 
 The root is `--root DIR`, else `$VOTYPE_ROOT`, else the channel's default:
 
@@ -95,7 +93,7 @@ Votype ships as one `Architecture: all` .deb with no bundled Python libraries: e
 ```bash
 scripts/build-deb.sh                          # -> dist/votype_<version>_all.deb (needs a clean checkout)
 scripts/run-candidate.sh dist/votype_<version>_all.deb status   # run it without installing
-scripts/verify-deb-lifecycle.sh               # install/upgrade/downgrade/remove in a clean ubuntu:24.04 container
+scripts/verify-deb-lifecycle.sh               # install/upgrade/downgrade/remove, and an install without PipeWire, in a clean ubuntu:24.04 container
 ```
 
 The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`.

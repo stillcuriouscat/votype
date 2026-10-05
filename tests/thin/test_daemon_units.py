@@ -148,10 +148,10 @@ def test_status_sequence_of_one_recording(tmp_path, polish_enabled, expected):
         if len(seen) > 1 and status == Status.IDLE:
             done.set()
 
-    def transcriber(_recording: Path, on_polishing) -> str:
+    def transcriber(_recording: Path, on_polishing, type_text) -> None:
         if polish_enabled:
             on_polishing()
-        return "终。"
+        type_text("终。")
 
     class Typer:
         def type_text(self, text: str) -> None:

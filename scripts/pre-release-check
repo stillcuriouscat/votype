@@ -21,7 +21,7 @@
 #      is installed with `sudo dpkg -i` and its daemon runs as on the user's desktop; then
 #      `sudo dpkg -i DEB` upgrades it (new daemon process, new version, hotkey kept); lintian; the
 #      whole desktop series on the installed system (tray, Super+R with one real Recording played
-#      through the speakers, settings dialog, notifications, recorder failures, paste into a GTK
+#      through the speakers, settings page, notifications, recorder failures, paste into a GTK
 #      window and into Google Chrome); `dpkg -r`, `dpkg -P`, a fresh install, and the downgrade to the
 #      Production .deb with `sudo dpkg -i` (its daemon runs; Settings and Training data survive)
 #   7. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)

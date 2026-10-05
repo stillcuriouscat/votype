@@ -3,6 +3,7 @@
 import argparse
 import logging
 import sqlite3
+import subprocess
 import sys
 import wave
 from dataclasses import replace
@@ -137,6 +138,10 @@ def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
     parser.set_defaults(handler=_run_daemon)
     subparsers.add_parser("toggle", help="start a Recording, or stop it and type the text").set_defaults(
         handler=_run_toggle)
+    subparsers.add_parser("start", help="start a Recording").set_defaults(handler=_run_command)
+    subparsers.add_parser("stop", help="stop the Recording and type the text").set_defaults(handler=_run_command)
+    subparsers.add_parser("kill", help="stop the daemon (the installed one through its systemd user service)"
+                          ).set_defaults(handler=_run_kill)
     subparsers.add_parser("status", help="show the daemon state and the Polishing model").set_defaults(
         handler=_run_status)
 
@@ -192,6 +197,31 @@ def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> in
         return 1
     print(reply.get("message", reply.get("status")))
     return 0 if reply.get("ok") else 1
+
+
+def _run_command(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    """start or stop: one command to the daemon; exit 1 when it refused."""
+    reply = daemon.send_command(config_root.path, args.command)
+    print(reply.get("message", reply.get("status")))
+    return 0 if reply.get("ok") else 1
+
+
+def _daemon_pid(config_root: config.ConfigRoot) -> int | None:
+    try:
+        return daemon.daemon_pid(config_root.path)
+    except daemon.DaemonNotRunning:
+        return None
+
+
+def _run_kill(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    was_running = _daemon_pid(config_root) is not None
+    if daemon.runs_under_systemd(config_root):  # stop the unit first, or systemd may start the daemon again
+        subprocess.run(["systemctl", "--user", "stop", daemon.SYSTEMD_UNIT], check=False)
+    pid = _daemon_pid(config_root)  # still there: not installed, or started by hand
+    if pid is not None:
+        daemon.terminate(config_root.path, pid)
+    print("Daemon stopped" if was_running else "Daemon is not running")
+    return 0
 
 
 def _start_daemon_for_hotkey(config_root: config.ConfigRoot) -> int:

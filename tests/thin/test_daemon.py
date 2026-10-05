@@ -151,7 +151,7 @@ def start_daemon(fake_service, tmp_path):
 
     def start(root=None, *, primary_reply=None, secondary_reply=None, polished="打好的字。", primary_delay_s=0.0,
               polish_delay_s=0.0, typing_delay_s=0.0, recorder_mode="tone", max_recording_bytes=None,
-              typing_failures=0, pipeline_crashes=0, extra_env=None, expect_ready=True,
+              typing_failures=0, pipeline_crashes=0, installed_recorder=False, extra_env=None, expect_ready=True,
               no_settings=False):
         root = root or tmp_path / f"root-{len(processes)}"
         out_dir = tmp_path / f"out-{len(processes)}"
@@ -168,6 +168,8 @@ def start_daemon(fake_service, tmp_path):
             argv.append("--no-settings")
         if max_recording_bytes is not None:
             argv += ["--max-recording-bytes", str(max_recording_bytes)]
+        if installed_recorder:
+            argv.append("--installed-recorder")
         process = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    env={**os.environ, **(extra_env or {})})
         processes.append(process)

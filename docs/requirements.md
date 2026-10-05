@@ -43,6 +43,11 @@ run; the secondary text is only logged.
 - Decided by: the user, 2026-10-04 (data on 547 real Recordings).
 - Proven by: `tests/thin/test_short_transcript.py`. Status: **met**.
 
+- Filler words (嗯、啊、那个…) are removed only by Polish, never by code: there is no rule-based filler
+  removal, so the 15-character count is on the primary text as the ASR service returned it, and a Short
+  Transcript keeps its fillers (user, 2026-10-05: "代码的方式去的话，这一步可以省略…我批准你和旧版不一样";
+  the Legacy version removed fillers with regular expressions).
+
 ## R3. Nothing goes wrong silently
 
 Every failure (a service down, Polish empty or cut off, a dead microphone, a recorder crash, typing failure)
@@ -103,3 +108,26 @@ sets it up; when it is off or fails, Polish runs without it.
 
 - Decided by: the user, 2026-10-04/05 (A/B on 95 real Recordings: English-term recall 75% -> 79%).
 - Proven by: open (feat/zipa-service, then Votype integration).
+
+## R8. The refactor keeps the old features
+
+The 2026-10-02 rewrite changed the implementation, not the features: what the old version did, the new
+one does too (user, 2026-10-05: "重构只是技术重构，它只是实现重构，需求还是一致的，功能还是一致的"). Restored so far:
+
+- Filler words are removed from text typed without Polish (a Short Transcript, Polish off, the primary
+  text after a Polish failure), as the old `remove_fillers` did for every text; a text of fillers only
+  types nothing. Before Polish the text stays as the ASR service returned it: the 2026-09-27 ablation the
+  user asked for (ADR 0001) found the regex adds nothing there. The old patterns' cuts of real words
+  (额度 -> 度, 也就是说 -> 也, Error -> or) are fixed.
+  Proven by: `tests/thin/test_fillers.py`.
+- `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (the installed
+  package's through `systemctl --user stop votype.service`, then SIGTERM for a daemon started by hand).
+  Proven by: `tests/thin/test_cli_commands.py`.
+- Without PipeWire, Votype records with arecord; the recorder is chosen at each Recording.
+  Proven by: `tests/thin/test_recorder_fallback.py`, `test_cli_commands.py` (a daemon with only arecord).
+- Each Recording's step times (primary ASR, secondary ASR, Polish, typing) are kept, now as four CSV
+  columns appended to the Training data (older files keep their rows as they are).
+  Proven by: `tests/thin/test_step_times.py`.
+
+- Decided by: the user, 2026-10-05.
+- Status: **met** for the items above.
