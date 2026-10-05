@@ -7,11 +7,16 @@ Regressions from the pre-release check of 8090b59 (2026-10-05 22:52):
     checkout that tests/gui/votype.mjs derives from its own path (two levels up) had no tests/drivers.
 """
 
+import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from tests.gate import desktop_gate
+import pytest
+
+from tests.gate import desktop_gate, host_notify
 from tests.quota import is_quota_error
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -81,3 +86,90 @@ def test_a_second_of_digital_zero_is_silence():
 
 def test_a_second_of_sound_is_not_silence():
     assert not desktop_gate.is_silent((1000).to_bytes(2, "little", signed=True) * (SECOND // 2))
+
+
+# --- the user pauses their own audio only while the smoke needs the speaker (user, 2026-10-06) -----
+
+LOUD = (1000).to_bytes(2, "little", signed=True) * (SECOND // 2)
+QUIET = b"\0" * SECOND
+
+
+def measured(*captures: bytes):
+    """A speaker that plays CAPTURES in turn, then stays silent; also returns the captures handed out."""
+    remaining = iter(captures)
+    calls = []
+
+    def measure() -> bytes:
+        calls.append(next(remaining, QUIET))
+        return calls[-1]
+
+    return measure, calls
+
+
+def test_silence_must_last_a_few_seconds_before_the_fixture_plays():
+    measure, calls = measured(LOUD, QUIET, LOUD, QUIET)  # a pause of one capture is not enough
+
+    quiet, _sound = desktop_gate.wait_for_silence(measure, timeout_s=30)
+
+    assert quiet
+    assert len(calls) == 5  # LOUD, QUIET, LOUD, then QUIET twice in a row
+
+
+def test_a_speaker_that_stays_loud_fails_after_the_timeout():
+    measure, _calls = measured(*[LOUD] * 1000)
+
+    quiet, sound = desktop_gate.wait_for_silence(measure, timeout_s=0.2)
+
+    assert not quiet
+    assert sound == LOUD
+
+
+@pytest.fixture
+def notify_send(tmp_path, path_with, monkeypatch):
+    """notify-send on PATH is tests/thin/fake_bin/notify/notify-send; returns its calls' arguments."""
+    log = tmp_path / "notify-send.jsonl"
+    monkeypatch.setenv("VOTYPE_FAKE_NOTIFY_LOG", str(log))
+    path_with(REPO_ROOT / "tests" / "thin" / "fake_bin" / "notify")
+    return lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_the_gate_asks_the_user_once_on_their_desktop_to_pause_audio(tmp_path, notify_send):
+    events = tmp_path / "events"
+    events.mkdir()
+    relay = subprocess.Popen([sys.executable, "-m", "tests.gate.host_notify", str(events)], cwd=REPO_ROOT,
+                             env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
+    try:
+        desktop_gate.tell_host("speaker-needed", events)
+        desktop_gate.tell_host("speaker-needed", events)  # shown once
+        assert wait_until(lambda: len(notify_send()) == 1)
+        desktop_gate.tell_host("speaker-done", events)
+        assert wait_until(lambda: len(notify_send()) == 2)
+    finally:
+        relay.terminate()
+        relay.wait(timeout=10)
+
+    needed, done = notify_send()
+    assert "--urgency=critical" in needed
+    assert "请暂停视频/音乐" in needed[-1] and "约 1 分钟" in needed[-1]
+    assert "放完了，可以继续" in done[-1]
+
+
+def test_the_relay_ignores_unknown_event_files(tmp_path, notify_send):
+    events = tmp_path / "events"
+    events.mkdir()
+    (events / "rm -rf ~").write_text("")
+    (events / "speaker-done").write_text("any text the container wrote")
+
+    host_notify.relay_once(events, set())
+
+    assert len(notify_send()) == 1
+    assert notify_send()[0][-1] == "放完了，可以继续"
+
+
+def wait_until(predicate, timeout_s: float = 10) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
