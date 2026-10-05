@@ -17,7 +17,7 @@ SCRIPTS = sorted(path.stem for path in (REPO_ROOT / "tests" / "real").glob("*.py
 
 
 def test_every_real_service_script_is_listed():
-    assert SCRIPTS == ["asr_contract", "long_recordings", "polish_contract"]
+    assert SCRIPTS == ["asr_contract", "long_recordings", "phoneme_polish", "polish_contract"]
 
 
 @pytest.mark.parametrize("script", SCRIPTS)

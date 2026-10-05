@@ -17,7 +17,10 @@
 #      Polish on the 5-minute Recording (--polish 5): complete text, no failure reported
 #   5. real Polishing endpoint contract on this host (tests/real/polish_contract.py, 1 request): a
 #      dictated question comes back edited, not answered; the reply names finish_reason "stop"
-#   6. install test in the gate container (tests/gate/desktop_gate.py): the current Production .deb
+#   6. real Phoneme service + Polish on this host (tests/real/phoneme_polish.py, 8040/8050/8060/8317,
+#      1 Polish request): a Recording's IPA from the Phoneme service is the last line of the Polish
+#      request, Polish succeeds and the final text holds no IPA (R7)
+#   7. install test in the gate container (tests/gate/desktop_gate.py): the current Production .deb
 #      is installed with `sudo dpkg -i` and its daemon runs as on the user's desktop; then
 #      `sudo dpkg -i DEB` upgrades it (new daemon process, new version, hotkey kept); lintian; the
 #      whole desktop series on the installed system (tray, Super+R with one real Recording played
@@ -26,18 +29,19 @@
 #      over; settings page, notifications, recorder failures, paste into a GTK
 #      window and into Google Chrome); `dpkg -r`, `dpkg -P`, a fresh install, and the downgrade to the
 #      Production .deb with `sudo dpkg -i` (its daemon runs; Settings and Training data survive)
-#   7. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
-#   8. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
+#   8. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
+#   9. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
 #      earlier releases; the last line printed is the install command
 #
 # Env: VOTYPE_PRODUCTION_DEB (the .deb installed before the upgrade; default: the releases
 # directory's .deb of the version dpkg reports installed on this host), VOTYPE_GATE_FIXTURE (the
-# WAV played in step 6), VOTYPE_GATE_REPLAY (JSON list of {"wav", "ref"}; the typed text must match
+# WAV played in step 7), VOTYPE_GATE_REPLAY (JSON list of {"wav", "ref"}; the typed text must match
 # the fixture's ref), VOTYPE_GATE_PLAY_VOLUME (its paplay stream volume, default 65536 = 100%),
 # VOTYPE_ASR_CONTRACT_FIXTURES (manifest.json and the Recordings of step 3), VOTYPE_LONG_FIXTURES
-# (the directory of step 4's 37 s and 187 s WAVs), VOTYPE_RELEASES_DIR. The only host volume
-# change: the default speaker is at 100% and unmuted while the fixture plays, then its exact volume
-# and mute are restored (voice_input-846.19 notes, "USER DECISION" 2026-10-02).
+# (the directory of step 4's 37 s and 187 s WAVs), VOTYPE_PHONEME_FIXTURE (the Recording of step 6),
+# VOTYPE_RELEASES_DIR. The only host volume change: the default speaker is at 100% and unmuted while
+# the fixture plays, then its exact volume and mute are restored (voice_input-846.19 notes, "USER
+# DECISION" 2026-10-02).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +51,8 @@ FIXTURE="${VOTYPE_GATE_FIXTURE:-$REPO_ROOT/local/fixtures/audio/recording_202609
 REPLAY="${VOTYPE_GATE_REPLAY:-$REPO_ROOT/local/fixtures/e2e_replay.json}"  # holds the fixture's reference text
 ASR_CONTRACT_FIXTURES="${VOTYPE_ASR_CONTRACT_FIXTURES:-$REPO_ROOT/local/fixtures/asr_contract}"
 LONG_FIXTURES="${VOTYPE_LONG_FIXTURES:-$REPO_ROOT/local/fixtures/long}"
+# An A/B Recording where the phonemes helped: "Xvfb" (both ASR services heard "XBFB").
+PHONEME_FIXTURE="${VOTYPE_PHONEME_FIXTURE:-$REPO_ROOT/local/fixtures/audio/recording_20260929_165452.wav}"
 API_KEY_FILE="$HOME/.config/cli-proxy-api/client_api_key"
 HOST_RUNTIME="/run/user/$(id -u)"
 SERVICE_PORTS=(8040 8050 8317)
@@ -266,6 +272,11 @@ polish_contract() {
     (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.polish_contract)
 }
 
+phoneme_polish() {
+    [ -f "$PHONEME_FIXTURE" ] || die "no Phoneme service fixture $PHONEME_FIXTURE (set VOTYPE_PHONEME_FIXTURE)"
+    (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.phoneme_polish "$PHONEME_FIXTURE" --key-term Xvfb)
+}
+
 # --- gate -----------------------------------------------------------------------------------------
 
 RESULTS=()
@@ -294,6 +305,7 @@ run_gate() {
     run_step asr-contract asr_contract
     run_step long-recordings long_recordings
     run_step polish-contract polish_contract
+    run_step phoneme-polish phoneme_polish
     run_step install install_test "$deb" "$run_dir/install"
     run_step lifecycle "$REPO_ROOT/scripts/verify-deb-lifecycle.sh"
     [ "$(sha256_of "$deb")" = "$sha" ] || die "$deb changed while the check ran; no stamp written"

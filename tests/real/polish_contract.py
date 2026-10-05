@@ -54,15 +54,17 @@ class Checks:
 
 
 class RecordingProxy:
-    """Relays every request to the real endpoint unchanged and keeps each reply body."""
+    """Relays every request to the real endpoint unchanged and keeps each request and reply body."""
 
     def __init__(self, upstream: str) -> None:
+        self.requests: list[bytes] = []
         self.replies: list[bytes] = []
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                proxy.requests.append(body)
                 headers = {k: self.headers[k] for k in ("Content-Type", "Authorization") if self.headers[k]}
                 request = urllib.request.Request(upstream.rstrip("/") + self.path.removeprefix("/v1"), body, headers)
                 try:

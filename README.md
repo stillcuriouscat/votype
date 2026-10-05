@@ -125,9 +125,10 @@ scripts/pre-release-check dist/votype_<version>_all.deb   # last line: the sudo 
 It refuses a checkout with uncommitted changes in `votype/ packaging/ scripts/ tests/` or a .deb built from other packaged sources. Then:
 
 1. the sandbox tests;
-2. the install test (`tests/gate/desktop_gate.py`) in the gate container: the current Production .deb (`VOTYPE_PRODUCTION_DEB`, default: the release of the version installed on this host) is installed with `sudo dpkg -i`, enabled and running, with the user's Super+R binding; `sudo dpkg -i` of the Candidate must replace the running daemon with one that reports the Candidate's version and keep the hotkey; lintian must report no errors or warnings; then the whole desktop series runs on the installed system, followed by `dpkg -r`, `dpkg -P` and a fresh install that must enable and start the daemon and bind Super+R;
-3. the .deb lifecycle in a clean container (`scripts/verify-deb-lifecycle.sh`);
-4. on success a pass stamp `~/.local/share/votype-releases/gate/<sha256>.ok`, the .deb copied to `~/.local/share/votype-releases/`, and the install command printed.
+2. the real-service checks on this host (`tests/real/`): the ASR service contract, long Recordings, the Polish contract, and the Phoneme service with Polish (R7: the Recording's IPA is the last line of the Polish request);
+3. the install test (`tests/gate/desktop_gate.py`) in the gate container: the current Production .deb (`VOTYPE_PRODUCTION_DEB`, default: the release of the version installed on this host) is installed with `sudo dpkg -i`, enabled and running, with the user's Super+R binding; `sudo dpkg -i` of the Candidate must replace the running daemon with one that reports the Candidate's version and keep the hotkey; lintian must report no errors or warnings; then the whole desktop series runs on the installed system, followed by `dpkg -r`, `dpkg -P` and a fresh install that must enable and start the daemon and bind Super+R;
+4. the .deb lifecycle in a clean container (`scripts/verify-deb-lifecycle.sh`);
+5. on success a pass stamp `~/.local/share/votype-releases/gate/<sha256>.ok`, the .deb copied to `~/.local/share/votype-releases/`, and the install command printed.
 
 Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gate/logs/`.
 
@@ -175,6 +176,8 @@ scripts/install-git-hooks.sh                # run the suite before every git pus
 ```
 
 Edit the Polish prompt in `votype/resources/polish-system.txt` and the Term list in `votype/resources/terms.txt`.
+
+With the Phoneme service on, the Recording also goes to it (at the same time as to the ASR services, piece by piece for a long Recording), the Polish request gets a last user-message line `Phonemes (IPA): ...`, and the note in `votype/resources/polish-phonemes.txt` is appended to the Polish prompt. When the Phoneme service is off, fails or hears nothing, Polish runs without phonemes (a failure is reported once).
 
 ## License
 
