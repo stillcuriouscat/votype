@@ -16,7 +16,6 @@ DEVELOPMENT_CONFIG_ROOT = Path("~/.config/votype-dev")
 PRODUCTION_CONFIG_ROOT = Path("~/.config/voice-input")
 PRODUCT_NAME = "Votype"
 INSTALLED_PACKAGE_DIR = Path("/usr/share/votype")
-SERVICE_UNIT = "votype.service"  # the installed package's systemd user service (packaging/votype.service)
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 DEFAULT_PRIMARY_ASR_URL = "http://127.0.0.1:8040/v1"
@@ -102,3 +101,13 @@ def read_api_key(path: Path) -> str:
     if not key:
         raise ValueError(f"API key file is empty: {path}")
     return key
+
+
+def read_api_key_for_polish(path: Path) -> tuple[str, str]:
+    """(key, "") or ("", why the key cannot be used): a missing or empty key file fails Polish, not the Recording."""
+    try:
+        return read_api_key(path), ""
+    except OSError as exc:
+        return "", f"cannot read the API key file {path}: {exc.strerror or exc}"
+    except ValueError as exc:
+        return "", str(exc)

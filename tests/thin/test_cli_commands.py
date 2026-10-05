@@ -196,20 +196,24 @@ def test_kill_of_the_installed_package_stops_the_systemd_service(start_daemon, c
     path_with(FAKE_BIN / "systemd")
     monkeypatch.setattr(config, "is_installed", lambda *_args: True)
     under_test = start_daemon()  # started by hand: the fake `systemctl stop` leaves it running
+    monkeypatch.setattr(daemon, "PRODUCTION_CONFIG_ROOT", under_test.root)  # this root is Production
 
     exit_code, output = votype(capsys, under_test.root, "kill")
 
     assert exit_code == 0, output
-    assert [json.loads(line) for line in log.read_text().splitlines()] == [["--user", "stop", "votype.service"]]
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [["--user", "stop", "votype"]]
     assert under_test.process.wait(timeout=10) == 0
     assert_socket_free(under_test.root)
 
 
-def test_kill_of_a_development_daemon_never_touches_systemd(start_daemon, capsys, monkeypatch, path_with,
-                                                            tmp_path):
+@pytest.mark.parametrize("installed", [False, True], ids=["development", "installed-other-root"])
+def test_kill_off_the_production_root_never_touches_systemd(start_daemon, capsys, monkeypatch, path_with,
+                                                            tmp_path, installed):
+    """Only the installed package's Production root is the systemd unit; `kill --root X` must not stop it."""
     log = tmp_path / "systemctl.jsonl"
     monkeypatch.setenv("VOTYPE_FAKE_SYSTEMCTL_LOG", str(log))
     path_with(FAKE_BIN / "systemd")
+    monkeypatch.setattr(config, "is_installed", lambda *_args: installed)
     under_test = start_daemon()
 
     assert votype(capsys, under_test.root, "kill")[0] == 0
@@ -232,7 +236,6 @@ def test_daemon_on_a_machine_without_pipewire_records_with_arecord(start_daemon,
     assert under_test.typed == ["打好的字。"]
     assert [json.loads(line)["name"] for line in log.read_text().splitlines()] == ["arecord"]
     assert under_test.notified == []
-
 
 
 def test_daemon_pid_is_read_from_the_kernel(start_daemon):

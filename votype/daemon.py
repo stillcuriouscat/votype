@@ -18,6 +18,9 @@ import signal
 import socket
 import sqlite3
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import wave
@@ -27,8 +30,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
-from votype import __version__, config, pipeline, recordings, settings
-from votype.config import ConfigRoot
+from votype import __version__, pipeline, recordings, settings
+from votype.config import PACKAGE_DIR, PRODUCTION_CONFIG_ROOT, ConfigRoot
 from votype.recorder import RecorderError
 from votype.reporting import Reporter
 
@@ -41,6 +44,10 @@ MAX_REQUEST_BYTES = 4096
 ACCEPT_POLL_S = 0.2
 MAX_RECORDING_BYTES = 10 * 1024 ** 3
 MIN_WAV_BYTES = 44  # a WAV header with no audio
+SYSTEMD_UNIT = "votype"
+DAEMON_START_TIMEOUT_S = 30.0  # the old version's toggle waited as long for its daemon
+DAEMON_START_POLL_S = 0.2
+DAEMON_LOG_NAME = "daemon.log"
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +72,10 @@ class DaemonNotRunning(Exception):
 
 class DaemonNotResponding(Exception):
     """The daemon accepted the connection but did not reply in time (hung)."""
+
+
+class DaemonStartFailed(Exception):
+    """A daemon started in the background exited or did not answer in time."""
 
 
 class ActiveRecording(Protocol):
@@ -98,6 +109,7 @@ class Components:
     typer: Typer
     notifier: Notifier
     polishing_model: Callable[[], str]
+    check_settings: Callable[[], object] = lambda: None  # raises settings.SettingsDamaged: refuse to record
 
 
 def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, ...] = ()) -> Reporter:
@@ -114,9 +126,8 @@ def pipeline_transcriber(root: ConfigRoot, api_key_file: Path, notifier: Notifie
 
     def transcribe(recording: Path, on_polishing: Callable[[], None], type_text: Callable[[str], None]) -> None:
         current = settings.load(root)
-        api_key = config.read_api_key(api_key_file) if current.polish_enabled else ""
-        pipeline_settings = pipeline.settings_from(current, api_key)
-        reporter = failure_reporter(root, notifier, secrets=(api_key,) if api_key else ())
+        pipeline_settings = pipeline.settings_from(current, api_key_file)
+        reporter = failure_reporter(root, notifier, secrets=(pipeline_settings.polishing.api_key,))
         pipeline.run(recording, pipeline_settings, root, reporter=reporter, on_polishing=on_polishing,
                      type_text=type_text)
 
@@ -125,6 +136,64 @@ def pipeline_transcriber(root: ConfigRoot, api_key_file: Path, notifier: Notifie
 
 def stored_polishing_model(root: ConfigRoot) -> Callable[[], str]:
     return lambda: settings.load(root).polishing_model
+
+
+def stored_settings_check(root: ConfigRoot) -> Callable[[], object]:
+    return lambda: settings.load(root)
+
+
+# --- starting a daemon (the hotkey with no daemon running) ------------------------
+
+def runs_under_systemd(root: ConfigRoot) -> bool:
+    """Whether this root's daemon is the systemd user unit: only the installed package's Production root."""
+    production = os.path.realpath(PRODUCTION_CONFIG_ROOT.expanduser())
+    return root.installed and os.path.realpath(root.path) == production
+
+
+def start_command(root: ConfigRoot) -> list[str]:
+    """How to start the daemon for this root: the systemd user unit for the installed package's Production
+    root (so systemd keeps managing it), `votype daemon` on the root for anything else."""
+    if runs_under_systemd(root):
+        return ["systemctl", "--user", "start", SYSTEMD_UNIT]
+    return [sys.executable, "-m", "votype", "--root", str(root.path), "daemon"]
+
+
+def start_in_background(root: ConfigRoot, timeout_s: float = DAEMON_START_TIMEOUT_S) -> None:
+    """Start the daemon for this root, detached, and wait until it answers; raise DaemonStartFailed.
+
+    Its output goes to <root>/daemon.log (a systemd unit logs to the journal instead).
+    """
+    argv = start_command(root)
+    log_path = root.path / DAEMON_LOG_NAME
+    where = f"`journalctl --user -u {SYSTEMD_UNIT}`" if runs_under_systemd(root) else str(log_path)
+    # The package the hotkey's votype runs from, whatever the current directory.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        filter(None, (str(PACKAGE_DIR.parent), os.environ.get("PYTHONPATH"))))}
+    try:
+        root.path.mkdir(parents=True, exist_ok=True)
+        output = open(log_path, "ab")
+    except OSError as exc:
+        output, where = subprocess.DEVNULL, f"no log: {log_path}: {exc.strerror or exc}"
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                   env=env, start_new_session=True)
+    except OSError as exc:
+        raise DaemonStartFailed(f"cannot run {argv[0]}: {exc.strerror or exc}") from exc
+    finally:
+        if output is not subprocess.DEVNULL:
+            output.close()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            send_command(root.path, "status")
+            return
+        except (DaemonNotRunning, DaemonNotResponding):
+            pass
+        code = process.poll()
+        if code not in (None, 0):  # `systemctl start` exits 0 once the unit is started
+            raise DaemonStartFailed(f"`{' '.join(argv)}` exited with code {code}; see {where}")
+        time.sleep(DAEMON_START_POLL_S)
+    raise DaemonStartFailed(f"no answer within {timeout_s:g} s; see {where}")
 
 
 # --- socket ---------------------------------------------------------------------
@@ -239,6 +308,7 @@ class Daemon:
         self._status = Status.IDLE
         self._active: ActiveRecording | None = None
         self._recording_path: Path | None = None
+        self._recording_unsaved: str | None = None  # why the Recording could not go into the config root
         self._listeners: list[Callable[[Status], None]] = []
 
     def add_status_listener(self, listener: Callable[[Status], None]) -> None:
@@ -329,22 +399,43 @@ class Daemon:
             self._set_status_locked(status)
 
     def _start_locked(self) -> dict:
-        self.root.path.mkdir(parents=True, exist_ok=True)
-        path = recordings.new_recording_path(self.root.path)
+        try:
+            self._components.check_settings()
+        except settings.SettingsDamaged as exc:
+            message = failure_reporter(self.root, self._components.notifier).report(f"{exc}. Not recording.")
+            return {"ok": False, "status": self._status.value, "message": message}
+        path, unsaved = self._new_recording_file()
         try:
             self._active = self._components.recorder.start(path)
         except RecorderError as exc:
+            if path.exists() and path.stat().st_size == 0:
+                path.unlink()  # nothing was recorded into the file made for it
             message = f"Recording failed to start: {exc}"
             log.error(message)
             self._components.notifier.notify(message, urgent=True)
             return {"ok": False, "status": self._status.value, "message": message}
-        self._recording_path = path
+        self._recording_path, self._recording_unsaved = path, unsaved
         self._set_status_locked(Status.RECORDING)
         return {"ok": True, "status": Status.RECORDING.value, "message": f"recording to {path}"}
+
+    def _new_recording_file(self) -> tuple[Path, str | None]:
+        """(a new Recording file in the config root, None), or a temporary file and why the root cannot be
+        written (full disk, permissions): the text is still typed (decision 2026-10-05, 7a)."""
+        try:
+            self.root.path.mkdir(parents=True, exist_ok=True)
+            path = recordings.new_recording_path(self.root.path)
+            path.touch(exist_ok=False)
+            return path, None
+        except OSError as exc:
+            descriptor, temporary = tempfile.mkstemp(prefix="votype-recording-", suffix=".wav",
+                                                     dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+            os.close(descriptor)
+            return Path(temporary), exc.strerror or str(exc)
 
     def _stop_locked(self) -> dict:
         active, self._active = self._active, None
         path, self._recording_path = self._recording_path, None
+        unsaved, self._recording_unsaved = self._recording_unsaved, None
         try:
             active.stop()
         except RecorderError as exc:  # the Recording ended early: report the recorder's error, type nothing
@@ -353,16 +444,20 @@ class Daemon:
             self._set_status_locked(Status.IDLE)
             return {"ok": False, "status": Status.IDLE.value, "message": message}
         self._set_status_locked(Status.PROCESSING)
-        threading.Thread(target=self._process, args=(path,), name="pipeline", daemon=True).start()
+        threading.Thread(target=self._process, args=(path, unsaved), name="pipeline", daemon=True).start()
         return {"ok": True, "status": Status.PROCESSING.value, "message": "recording stopped, processing"}
 
-    def _process(self, path: Path) -> None:
+    def _process(self, path: Path, unsaved: str | None) -> None:
         try:
             self._transcribe_and_type(path)
         except Exception as exc:  # thread boundary: always report and return to idle
             log.exception("pipeline crashed")
             failure_reporter(self.root, self._components.notifier).report(f"Internal error: {exc}")
         finally:
+            if unsaved is not None:
+                path.unlink(missing_ok=True)
+                failure_reporter(self.root, self._components.notifier).report(
+                    f"Recording not saved in {self.root.path}: {unsaved}.")
             self._set_status(Status.IDLE)
             recordings.enforce_retention(self.root.path, self._max_recording_bytes)
 

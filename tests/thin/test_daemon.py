@@ -151,7 +151,7 @@ def start_daemon(fake_service, tmp_path):
 
     def start(root=None, *, primary_reply=None, secondary_reply=None, polished="打好的字。", primary_delay_s=0.0,
               polish_delay_s=0.0, typing_delay_s=0.0, recorder_mode="tone", max_recording_bytes=None,
-              typing_failures=0, pipeline_crashes=0, installed_recorder=False, expect_ready=True):
+              typing_failures=0, pipeline_crashes=0, installed_recorder=False, extra_env=None, expect_ready=True):
         root = root or tmp_path / f"root-{len(processes)}"
         out_dir = tmp_path / f"out-{len(processes)}"
         out_dir.mkdir()
@@ -167,7 +167,8 @@ def start_daemon(fake_service, tmp_path):
             argv += ["--max-recording-bytes", str(max_recording_bytes)]
         if installed_recorder:
             argv.append("--installed-recorder")
-        process = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   env={**os.environ, **(extra_env or {})})
         processes.append(process)
         roots.append(root)
         under_test = DaemonUnderTest(root, out_dir, process, primary, secondary, polishing)
@@ -784,3 +785,129 @@ def test_hung_daemon_gives_a_clear_answer_instead_of_hanging(tmp_path):
             assert client.returncode == 1, command
             assert took < daemon.CLIENT_TIMEOUT_S + 3, f"{command} took {took:.1f}s"
             assert "not responding" in out + err, (command, out, err)
+
+
+# --- failure paths decided by the user (2026-10-05: 5a, 6a, 7a) ------------------------------
+
+def test_missing_api_key_file_is_a_polish_failure(start_daemon):
+    """Decision 5a: the API key file is missing. Before: the whole Recording was dropped (no ASR request,
+    no CSV row, nothing typed). Now as any Polish failure: the primary text is typed, reported once."""
+    under_test = start_daemon()
+    key_file = under_test.out_dir / "client_api_key"
+    key_file.unlink()
+
+    toggle_round(under_test)
+
+    assert under_test.typed == [LONG_PRIMARY]
+    message = under_test.only_report()
+    assert "Polishing endpoint" in message and str(key_file) in message
+    assert "Using the primary ASR text unpolished." in message
+    assert under_test.polishing.requests == []
+    row = training_rows(under_test.root)[0]
+    assert (row["primary_asr"], row["polished"], row["failed_step"]) == (LONG_PRIMARY, LONG_PRIMARY, "polish")
+
+
+def test_empty_api_key_file_is_a_polish_failure(start_daemon):
+    under_test = start_daemon()
+    key_file = under_test.out_dir / "client_api_key"
+    key_file.write_text("\n")
+
+    toggle_round(under_test)
+
+    assert under_test.typed == [LONG_PRIMARY]
+    message = under_test.only_report()
+    assert "empty" in message and str(key_file) in message
+    assert under_test.polishing.requests == []
+
+
+def test_short_transcript_needs_no_api_key(start_daemon):
+    under_test = start_daemon(primary_reply=asr_reply("好的，可以。"))
+    (under_test.out_dir / "client_api_key").unlink()
+
+    toggle_round(under_test)
+
+    assert under_test.typed == ["好的，可以。"]
+    assert under_test.notified == []
+
+
+def test_daemon_starts_without_an_api_key_file(tmp_path):
+    """A missing key no longer stops the daemon: it would make the hotkey useless even for Polish off and
+    Short Transcripts, and the hotkey's automatic start (decision 4b) would fail every time."""
+    root = tmp_path / "no-key-root"
+    process = subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), "daemon", "--no-tray",
+                                "--api-key-file", str(tmp_path / "missing-key")],
+                               cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: process.poll() is not None or daemon_answers(root), timeout=STARTUP_TIMEOUT_S)
+        assert process.poll() is None, process.communicate(timeout=10)
+        assert daemon.send_command(root, "status")["status"] == "idle"
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def daemon_answers(root: Path) -> bool:
+    try:
+        daemon.send_command(root, "status")
+    except daemon.DaemonNotRunning:
+        return False
+    return True
+
+
+def corrupt(path: Path) -> None:
+    path.write_bytes(b"this is not an SQLite database, it was damaged" * 100)
+
+
+def test_damaged_settings_database_refuses_the_hotkey_and_says_how_to_repair(start_daemon):
+    """Decision 6a: settings.db is damaged. Before: every Recording failed with "file is not a database",
+    naming no file. Now the hotkey refuses to record; the notification names the file and `votype setup`."""
+    under_test = start_daemon()
+    corrupt(under_test.root / "settings.db")
+
+    reply = under_test.send("toggle")
+
+    assert reply["ok"] is False
+    assert under_test.status() == "idle"
+    assert live_recorders(under_test.root) == []
+    assert list(under_test.root.glob("recording_*.wav")) == []
+    message = under_test.only_report()
+    assert str(under_test.root / "settings.db") in message and "votype setup" in message
+    assert reply["message"] == message
+
+
+def test_settings_database_damaged_while_recording_types_nothing_and_says_how_to_repair(start_daemon):
+    under_test = start_daemon()
+    assert under_test.send("toggle")["ok"]
+    corrupt(under_test.root / "settings.db")
+
+    under_test.send("toggle")
+    under_test.wait_idle()
+
+    assert under_test.typed == []
+    message = under_test.only_report()
+    assert str(under_test.root / "settings.db") in message and "votype setup" in message
+    assert len(list(under_test.root.glob("recording_*.wav"))) == 1  # the Recording is kept
+
+
+def test_unwritable_config_root_still_types_and_says_what_was_not_saved(start_daemon, tmp_path):
+    """Decision 7a: the config root cannot be written (permissions here; a full disk alike). Before:
+    nothing was typed and the cause was lost (writing errors.log failed too). Now the text is typed;
+    the notifications say the Recording and the Training data row were not saved, and why."""
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    under_test = start_daemon(polished="照样打出来的字。", extra_env={"XDG_RUNTIME_DIR": str(runtime_dir)})
+    under_test.root.chmod(0o555)
+    try:
+        toggle_round(under_test)
+        contents = sorted(p.name for p in under_test.root.iterdir())
+    finally:
+        under_test.root.chmod(0o755)
+
+    assert under_test.typed == ["照样打出来的字。"]
+    messages = [n["message"] for n in under_test.notified]
+    assert all(n["urgent"] for n in under_test.notified)
+    assert any("Recording" in m and "not saved" in m and "Permission denied" in m for m in messages), messages
+    assert any("Training data" in m and "not saved" in m and "Permission denied" in m for m in messages), messages
+    assert all("errors.log" in m for m in messages), messages  # each one also says the log could not be written
+    assert contents == ["settings.db"]
+    assert list(runtime_dir.iterdir()) == []  # the temporary Recording is gone
