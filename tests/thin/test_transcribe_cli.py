@@ -165,6 +165,23 @@ def test_leading_clipping_is_trimmed_before_upload(services, tmp_path, config_ro
         assert wav.getnframes() == int(1.2 * 16000)
 
 
+def test_short_clean_dip_inside_the_clipping_is_trimmed_too(services, tmp_path, config_root, api_key_file):
+    """Regression (recording_111219, 2026-03-07): a 20 ms clean dip inside the startup burst ended the trim
+    there, so the clipping after the dip reached the ASR services and the first words were lost.
+    """
+    dip = [0] * int(0.02 * 16000)
+    clipped = write_wav(tmp_path / "clipped.wav", square(0.2, 32000) + dip + square(0.3, 32000) + tone(1.0, 3000))
+    primary, secondary, polishing = services()
+
+    run_cli(clipped, config_root, api_key_file, primary, secondary, polishing)
+
+    uploaded = tmp_path / "uploaded.wav"
+    uploaded.write_bytes(primary.requests[0].multipart_fields()["file"])
+    with wave.open(str(uploaded)) as wav:
+        seconds = wav.getnframes() / wav.getframerate()
+    assert 0.95 <= seconds <= 1.05, f"expected ~1.0s after trim, got {seconds:.3f}s"
+
+
 def test_clean_recording_is_uploaded_unchanged(services, recording, config_root, api_key_file):
     primary, secondary, polishing = services()
 

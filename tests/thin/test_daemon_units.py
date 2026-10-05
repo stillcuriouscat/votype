@@ -3,6 +3,7 @@
 import os
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 
 from votype import daemon, recordings
 from votype.config import ConfigRoot, PRODUCTION_CONFIG_ROOT
+from votype.daemon import Status
 from votype.recorder import RecorderError, SubprocessRecorder
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -113,6 +115,57 @@ def test_retention_deletes_oldest_first_until_under_cap(tmp_path):
 
 def test_default_cap_is_ten_gib():
     assert daemon.MAX_RECORDING_BYTES == 10 * 1024 ** 3
+
+
+# --- status sequence (the tray icon) -----------------------------------------------
+
+class InstantRecording:
+    pid = 1
+
+    def stop(self) -> None:
+        pass
+
+
+class InstantRecorder:
+    def start(self, output: Path) -> InstantRecording:
+        output.write_bytes(b"\0" * 1000)
+        return InstantRecording()
+
+
+@pytest.mark.parametrize("polish_enabled, expected", [
+    (True, [Status.IDLE, Status.RECORDING, Status.PROCESSING, Status.POLISHING, Status.IDLE]),
+    (False, [Status.IDLE, Status.RECORDING, Status.PROCESSING, Status.IDLE]),
+])
+def test_status_sequence_of_one_recording(tmp_path, polish_enabled, expected):
+    """Regression (bd 183, 2026-04-04): the tray icon flickered polishing -> processing -> idle and
+    switched to processing repeatedly. Each status appears once, in order, and idle comes after typing."""
+    seen, seen_when_typing = [], []
+    done = threading.Event()
+
+    def on_status(status: Status) -> None:
+        seen.append(status)
+        if len(seen) > 1 and status == Status.IDLE:
+            done.set()
+
+    def transcriber(_recording: Path, on_polishing) -> str:
+        if polish_enabled:
+            on_polishing()
+        return "终。"
+
+    class Typer:
+        def type_text(self, text: str) -> None:
+            seen_when_typing.append(list(seen))
+
+    components = daemon.Components(recorder=InstantRecorder(), transcriber=transcriber, typer=Typer(),
+                                   notifier=None, polishing_model=lambda: "test-model")
+    core = daemon.Daemon(ConfigRoot(tmp_path), components)
+    core.add_status_listener(on_status)
+
+    assert core.toggle()["ok"] and core.toggle()["ok"]
+    assert done.wait(timeout=5)
+
+    assert seen == expected
+    assert seen_when_typing == [expected[:-1]]
 
 
 # --- recorder -----------------------------------------------------------------------
