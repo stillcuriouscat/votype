@@ -40,8 +40,10 @@ multi-line result is typed as one line, so it never presses Enter.
 
 - Decided by: the user, 2026-10-01 (ADR 0001) and 2026-10-02/05 (dead microphone, recorder crash, empty or
   cut-off Polish, newlines).
-- Proven by: `tests/thin/test_failure_reporting.py`, `test_no_signal.py`, `test_daemon.py`,
-  `test_transcribe_cli.py`. Status: **met** for the listed cases.
+- Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard and cut-off output),
+  `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash). Status: **open** —
+  not yet proven: empty Polish output (fix on fix/silent-polish, not merged), typing failure, empty Recording,
+  internal error, the hotkey pressed while the daemon is not running.
 
 ## R4. Text reaches every kind of window
 
