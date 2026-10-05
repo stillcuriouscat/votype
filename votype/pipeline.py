@@ -8,11 +8,16 @@ only in memory: the Training data keeps the whole Recording and one CSV row with
 
 A Short Transcript (primary text under SHORT_TRANSCRIPT_CHARS characters) skips Polish: the
 primary text is the final text. A primary text with no letter or digit is silence: no final text.
+Text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure)
+has its filler words removed, as the old version did (votype.fillers); Polish gets the ASR text as is.
 
 With Polish off: Recording -> the single chosen ASR service -> Traditional-to-Simplified
 conversion -> final text; the other ASR service and the Polishing endpoint are not called.
 
 Service URLs and models arrive as parameters; this module never decides where they come from.
+
+When the caller passes `type_text`, the final text is typed before the Training data row is written,
+so the row holds how long each step took (training_data.StepTimes), typing included.
 
 No other service is tried, and no step is retried except one: an ASR request for a piece of a long
 Recording is retried PIECE_RETRIES times (user decision 2026-10-05, R1). Each failure is reported
@@ -34,7 +39,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from votype import chinese, config, training_data
+from votype import chinese, config, fillers, training_data
 from votype.asr import AsrService, transcribe
 from votype.audio import Piece, cut, is_digital_silence, trim_leading_clipping
 from votype.config import ConfigRoot
@@ -93,16 +98,20 @@ class PipelineSettings:
         return self.primary if self.single_asr == PRIMARY_ASR else self.secondary
 
 
-def settings_from(user_settings: Settings, api_key: str) -> PipelineSettings:
+def settings_from(user_settings: Settings, api_key_file: Path) -> PipelineSettings:
     """Pipeline settings for one Recording from the user settings (load them fresh per Recording).
 
-    `api_key` may be empty when Polish is off: no Polish request is made then.
+    The API key is read only when Polish is on. A key file that cannot be used makes every Polish attempt
+    fail with the reason (the primary text is typed).
     """
+    api_key, api_key_error = (config.read_api_key_for_polish(api_key_file) if user_settings.polish_enabled
+                              else ("", ""))
     return PipelineSettings(
         primary=AsrService("primary ASR service", user_settings.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL),
         secondary=AsrService("secondary ASR service", user_settings.secondary_asr,
                              config.DEFAULT_SECONDARY_ASR_MODEL),
-        polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key),
+        polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key,
+                                    api_key_error),
         system_prompt=default_system_prompt(),
         polish_enabled=user_settings.polish_enabled,
         single_asr=user_settings.single_asr,
@@ -160,10 +169,12 @@ def _transcribe_retrying(service: AsrService, wav_bytes: bytes) -> str:
     return transcribe(service, wav_bytes)
 
 
-def _transcribe_pieces(pool: ThreadPoolExecutor, service: AsrService, pieces: list[Piece]) -> list[Future]:
+def _transcribe_unfiltered(service: AsrService, pieces: list[Piece]) -> list[Outcome]:
     """A Recording of one piece is sent once, as always; pieces of a long Recording are retried."""
     send = transcribe if len(pieces) == 1 else _transcribe_retrying
-    return [pool.submit(send, service, piece.wav_bytes) for piece in pieces]
+    with ThreadPoolExecutor(max_workers=ASR_REQUESTS_PER_SERVICE) as pool:
+        futures = [pool.submit(send, service, piece.wav_bytes) for piece in pieces]
+        return [_outcome(future) for future in futures]
 
 
 def transcribe_all(service: AsrService, pieces: list[Piece]) -> list[Outcome]:
@@ -171,9 +182,31 @@ def transcribe_all(service: AsrService, pieces: list[Piece]) -> list[Outcome]:
 
     In a long Recording a silent piece adds no text.
     """
-    with ThreadPoolExecutor(max_workers=ASR_REQUESTS_PER_SERVICE) as pool:
-        outcomes = [_outcome(future) for future in _transcribe_pieces(pool, service, pieces)]
+    outcomes = _transcribe_unfiltered(service, pieces)
     return _without_silent_pieces(outcomes, outcomes)
+
+
+def _timed_transcribe(service: AsrService, pieces: list[Piece]) -> tuple[list[Outcome], float]:
+    """Every piece through one service (unfiltered) and the seconds until it had answered every piece."""
+    started = time.monotonic()
+    return _transcribe_unfiltered(service, pieces), time.monotonic() - started
+
+
+def _timed_transcribe_all(service: AsrService, pieces: list[Piece]) -> tuple[list[Outcome], float]:
+    """transcribe_all and the seconds until the service had answered every piece."""
+    outcomes, seconds = _timed_transcribe(service, pieces)
+    return _without_silent_pieces(outcomes, outcomes), seconds
+
+
+def _timed_transcribe_both(primary: AsrService, secondary: AsrService,
+                           pieces: list[Piece]) -> tuple[tuple[list[Outcome], float], tuple[list[Outcome], float]]:
+    """Both services at once. In a long Recording a piece whose primary text is silence adds no text to either."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        primary_run = pool.submit(_timed_transcribe, primary, pieces)
+        secondary_run = pool.submit(_timed_transcribe, secondary, pieces)
+        (primary_outcomes, primary_s), (secondary_outcomes, secondary_s) = primary_run.result(), secondary_run.result()
+    return ((_without_silent_pieces(primary_outcomes, primary_outcomes), primary_s),
+            (_without_silent_pieces(secondary_outcomes, primary_outcomes), secondary_s))
 
 
 def transcribe_both(primary: AsrService, secondary: AsrService,
@@ -182,23 +215,42 @@ def transcribe_both(primary: AsrService, secondary: AsrService,
 
     In a long Recording a piece whose primary text is silence adds no text to either.
     """
-    with ThreadPoolExecutor(max_workers=ASR_REQUESTS_PER_SERVICE) as primary_pool, \
-            ThreadPoolExecutor(max_workers=ASR_REQUESTS_PER_SERVICE) as secondary_pool:
-        primary_futures = _transcribe_pieces(primary_pool, primary, pieces)
-        secondary_futures = _transcribe_pieces(secondary_pool, secondary, pieces)
-        primary_outcomes = [_outcome(f) for f in primary_futures]
-        secondary_outcomes = [_outcome(f) for f in secondary_futures]
-    return (_without_silent_pieces(primary_outcomes, primary_outcomes),
-            _without_silent_pieces(secondary_outcomes, primary_outcomes))
+    (primary_outcomes, _), (secondary_outcomes, _) = _timed_transcribe_both(primary, secondary, pieces)
+    return primary_outcomes, secondary_outcomes
 
 
 def _default_reporter(settings: PipelineSettings, config_root: ConfigRoot) -> Reporter:
     return Reporter(config_root.error_log, secrets=(settings.polishing.api_key,))
 
 
+def _save_training_row(reporter: Reporter, csv_path: Path, *row: str,
+                       **columns: str | training_data.StepTimes) -> None:
+    """Append the Training data row. A config root that cannot be written (full disk, permissions)
+    is reported and never costs the user the text (decision 2026-10-05, 7a)."""
+    try:
+        training_data.append_row(csv_path, *row, **columns)
+    except OSError as exc:
+        reporter.report(f"Training data row not saved to {csv_path}: {exc.strerror or exc}.")
+
+
 def _one_line(text: str) -> str:
     """Join the ASR service's per-segment lines (segment breaks are not paragraphs)."""
     return " ".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def _unpolished(text: str) -> str:
+    """ASR text typed without Polish: one line, filler words removed; empty if only fillers were said."""
+    cleaned = fillers.remove(_one_line(text))
+    return "" if _is_silence(cleaned) else cleaned
+
+
+def _type(type_text: Callable[[str], None] | None, final_text: str) -> float | None:
+    """Type the final text if there is one; the seconds it took, or None when nothing was typed."""
+    if type_text is None or not final_text:
+        return None
+    started = time.monotonic()
+    type_text(final_text)
+    return time.monotonic() - started
 
 
 def join_texts(texts: list[str]) -> str:
@@ -226,10 +278,10 @@ def _simplified_or_unchanged(text: str, reporter: Reporter) -> tuple[str, Failur
 
 
 def _run_single_asr(recording: Path, pieces: list[Piece], settings: PipelineSettings, config_root: ConfigRoot,
-                    reporter: Reporter) -> PipelineResult:
+                    reporter: Reporter, type_text: Callable[[str], None] | None) -> PipelineResult:
     """Polish off: the chosen ASR service alone, converted to Simplified Chinese, no Polish request."""
     service = settings.single
-    outcomes = transcribe_all(service, pieces)
+    outcomes, asr_s = _timed_transcribe_all(service, pieces)
     nothing = _nothing_to_type(outcomes)
     failures = []
     failure = _report_pieces(reporter, STEP_SINGLE_ASR if nothing else STEP_SINGLE_ASR_PIECES, pieces, outcomes)
@@ -238,15 +290,19 @@ def _run_single_asr(recording: Path, pieces: list[Piece], settings: PipelineSett
     text = "" if nothing else join_texts(_texts(outcomes))
     final_text = ""
     if text.strip():
-        final_text, simplify_failure = _simplified_or_unchanged(_one_line(text), reporter)
+        simplified, simplify_failure = _simplified_or_unchanged(_one_line(text), reporter)
+        final_text = _unpolished(simplified)
         if simplify_failure is not None:
             failures.append(simplify_failure)
     result = PipelineResult(transcript=None, final_text=final_text, failures=tuple(failures))
     is_primary = settings.single_asr == PRIMARY_ASR
-    training_data.append_row(
-        config_root.training_csv, recording, text if is_primary else "", "" if is_primary else text,
+    times = training_data.StepTimes(primary_asr=asr_s if is_primary else None,
+                                    secondary_asr=None if is_primary else asr_s,
+                                    typing=_type(type_text, final_text))
+    _save_training_row(
+        reporter, config_root.training_csv, recording, text if is_primary else "", "" if is_primary else text,
         final_text, "", "+".join(result.failed_steps),
-        polish=training_data.POLISH_OFF, asr_service=service.base_url, asr_model=service.model,
+        polish=training_data.POLISH_OFF, asr_service=service.base_url, asr_model=service.model, times=times,
     )
     return result
 
@@ -260,8 +316,8 @@ def _no_signal(recording: Path, settings: PipelineSettings, config_root: ConfigR
         polishing_model, polish_state = settings.polishing.model, training_data.POLISH_ON
     else:
         polishing_model, polish_state = "", training_data.POLISH_OFF
-    training_data.append_row(config_root.training_csv, recording, "", "", "", polishing_model, STEP_NO_SIGNAL,
-                             polish=polish_state)
+    _save_training_row(reporter, config_root.training_csv, recording, "", "", "", polishing_model, STEP_NO_SIGNAL,
+                       polish=polish_state)
     return PipelineResult(transcript=None, final_text="", failures=(failure,))
 
 
@@ -326,19 +382,21 @@ def _is_short_transcript(primary_text: str) -> bool:
 
 def _polish_or_primary(settings: PipelineSettings, transcript: Transcript,
                        timeout_s: float | None) -> tuple[str, ServiceError | None]:
-    """(the Polish output with its line breaks (paragraphs), None), or (the primary text in one line,
-    error) when Polish failed."""
+    """(the Polish output with its line breaks (paragraphs), None), or (the primary text in one line
+    without fillers, error) when Polish failed."""
     try:
         return polish(settings.polishing, settings.system_prompt, transcript, timeout_s), None
     except ServiceError as exc:
-        return _one_line(transcript.primary), exc
+        return _unpolished(transcript.primary), exc
 
 
 def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
-        reporter: Reporter | None = None, on_polishing: Callable[[], None] | None = None) -> PipelineResult:
-    """Run the whole pipeline once, report each failure, and append the Training data row.
+        reporter: Reporter | None = None, on_polishing: Callable[[], None] | None = None,
+        type_text: Callable[[str], None] | None = None) -> PipelineResult:
+    """Run the whole pipeline once, report each failure, type the final text, and append the Training data row.
 
     `on_polishing` is called right before the Polish request (the daemon shows it in the tray).
+    `type_text` types a non-empty final text; it reports its own failures.
     """
     reporter = reporter or _default_reporter(settings, config_root)
     recording = recording.resolve()
@@ -347,8 +405,9 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
         return _no_signal(recording, settings, config_root, reporter)
     pieces = cut(wav_bytes)
     if not settings.polish_enabled:
-        return _run_single_asr(recording, pieces, settings, config_root, reporter)
-    primary, secondary = transcribe_both(settings.primary, settings.secondary, pieces)
+        return _run_single_asr(recording, pieces, settings, config_root, reporter, type_text)
+    (primary, primary_s), (secondary, secondary_s) = _timed_transcribe_both(settings.primary, settings.secondary,
+                                                                            pieces)
     nothing = _nothing_to_type(primary)
     primary_text = None if nothing else join_texts(_texts(primary))
     secondary_text = None if all(error is not None for _text, error in secondary) else join_texts(_texts(secondary))
@@ -368,22 +427,27 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
 
     transcript = None
     final_text = ""
+    polish_s = None
     if primary_text is not None:
         transcript = Transcript(primary=primary_text, secondary=secondary_text)
     if short:
-        final_text = _one_line(primary_text)
+        final_text = _unpolished(primary_text)
     elif primary_text is not None and not silence:
         if on_polishing is not None:
             on_polishing()
         timeout_s = None if len(pieces) == 1 else long_polish_timeout_s(transcript)  # None: the normal timeout
+        started = time.monotonic()
         final_text, polish_error = _polish_or_primary(settings, transcript, timeout_s)
+        polish_s = time.monotonic() - started
         if polish_error is not None:
             failures.append(_report(reporter, STEP_POLISH, polish_error))
 
     result = PipelineResult(transcript=transcript, final_text=final_text, failures=tuple(failures))
-    training_data.append_row(
-        config_root.training_csv, recording, primary_text or "", secondary_text or "",
+    times = training_data.StepTimes(primary_asr=primary_s, secondary_asr=secondary_s, polish=polish_s,
+                                    typing=_type(type_text, final_text))
+    _save_training_row(
+        reporter, config_root.training_csv, recording, primary_text or "", secondary_text or "",
         final_text, "" if short or silence else settings.polishing.model, "+".join(result.failed_steps),
-        polish=training_data.POLISH_SHORT if short else training_data.POLISH_ON,
+        polish=training_data.POLISH_SHORT if short else training_data.POLISH_ON, times=times,
     )
     return result

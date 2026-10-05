@@ -18,7 +18,11 @@ import signal
 import socket
 import sqlite3
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import wave
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,18 +30,24 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
-from votype import __version__, config, pipeline, recordings, settings
-from votype.config import ConfigRoot
+from votype import __version__, pipeline, recordings, settings
+from votype.config import PACKAGE_DIR, PRODUCTION_CONFIG_ROOT, ConfigRoot
 from votype.recorder import RecorderError
 from votype.reporting import Reporter
 
 SOCKET_PREFIX = "votype-"
 SOCKET_HASH_CHARS = 16
 CLIENT_TIMEOUT_S = 5.0
+KILL_TIMEOUT_S = 5.0  # `votype kill` waits this long for the daemon to exit after SIGTERM
+KILL_POLL_S = 0.05
 MAX_REQUEST_BYTES = 4096
 ACCEPT_POLL_S = 0.2
 MAX_RECORDING_BYTES = 10 * 1024 ** 3
 MIN_WAV_BYTES = 44  # a WAV header with no audio
+SYSTEMD_UNIT = "votype"
+DAEMON_START_TIMEOUT_S = 30.0  # the old version's toggle waited as long for its daemon
+DAEMON_START_POLL_S = 0.2
+DAEMON_LOG_NAME = "daemon.log"
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +74,10 @@ class DaemonNotResponding(Exception):
     """The daemon accepted the connection but did not reply in time (hung)."""
 
 
+class DaemonStartFailed(Exception):
+    """A daemon started in the background exited or did not answer in time."""
+
+
 class ActiveRecording(Protocol):
     pid: int
 
@@ -82,8 +96,8 @@ class Notifier(Protocol):
     def notify(self, message: str, urgent: bool = False) -> None: ...
 
 
-# (Recording, on_polishing callback) -> final text
-Transcriber = Callable[[Path, Callable[[], None]], str]
+# (Recording, on_polishing callback, type_text) -> None: runs the pipeline and types its final text
+Transcriber = Callable[[Path, Callable[[], None], Callable[[str], None]], None]
 
 
 @dataclass(frozen=True)
@@ -95,6 +109,7 @@ class Components:
     typer: Typer
     notifier: Notifier
     polishing_model: Callable[[], str]
+    check_settings: Callable[[], object] = lambda: None  # raises settings.SettingsDamaged: refuse to record
 
 
 def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, ...] = ()) -> Reporter:
@@ -106,22 +121,79 @@ def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, .
 def pipeline_transcriber(root: ConfigRoot, api_key_file: Path, notifier: Notifier) -> Transcriber:
     """The real pipeline. Settings and the API key are read per Recording, so changes apply to the next one.
 
-    The pipeline reports its own failures; the returned text is empty when there is nothing to type.
+    The pipeline reports its own failures and types only when there is a final text.
     """
 
-    def transcribe(recording: Path, on_polishing: Callable[[], None]) -> str:
+    def transcribe(recording: Path, on_polishing: Callable[[], None], type_text: Callable[[str], None]) -> None:
         current = settings.load(root)
-        api_key = config.read_api_key(api_key_file) if current.polish_enabled else ""
-        pipeline_settings = pipeline.settings_from(current, api_key)
-        reporter = failure_reporter(root, notifier, secrets=(api_key,) if api_key else ())
-        return pipeline.run(recording, pipeline_settings, root, reporter=reporter,
-                            on_polishing=on_polishing).final_text
+        pipeline_settings = pipeline.settings_from(current, api_key_file)
+        reporter = failure_reporter(root, notifier, secrets=(pipeline_settings.polishing.api_key,))
+        pipeline.run(recording, pipeline_settings, root, reporter=reporter, on_polishing=on_polishing,
+                     type_text=type_text)
 
     return transcribe
 
 
 def stored_polishing_model(root: ConfigRoot) -> Callable[[], str]:
     return lambda: settings.load(root).polishing_model
+
+
+def stored_settings_check(root: ConfigRoot) -> Callable[[], object]:
+    return lambda: settings.load(root)
+
+
+# --- starting a daemon (the hotkey with no daemon running) ------------------------
+
+def runs_under_systemd(root: ConfigRoot) -> bool:
+    """Whether this root's daemon is the systemd user unit: only the installed package's Production root."""
+    production = os.path.realpath(PRODUCTION_CONFIG_ROOT.expanduser())
+    return root.installed and os.path.realpath(root.path) == production
+
+
+def start_command(root: ConfigRoot) -> list[str]:
+    """How to start the daemon for this root: the systemd user unit for the installed package's Production
+    root (so systemd keeps managing it), `votype daemon` on the root for anything else."""
+    if runs_under_systemd(root):
+        return ["systemctl", "--user", "start", SYSTEMD_UNIT]
+    return [sys.executable, "-m", "votype", "--root", str(root.path), "daemon"]
+
+
+def start_in_background(root: ConfigRoot, timeout_s: float = DAEMON_START_TIMEOUT_S) -> None:
+    """Start the daemon for this root, detached, and wait until it answers; raise DaemonStartFailed.
+
+    Its output goes to <root>/daemon.log (a systemd unit logs to the journal instead).
+    """
+    argv = start_command(root)
+    log_path = root.path / DAEMON_LOG_NAME
+    where = f"`journalctl --user -u {SYSTEMD_UNIT}`" if runs_under_systemd(root) else str(log_path)
+    # The package the hotkey's votype runs from, whatever the current directory.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        filter(None, (str(PACKAGE_DIR.parent), os.environ.get("PYTHONPATH"))))}
+    try:
+        root.path.mkdir(parents=True, exist_ok=True)
+        output = open(log_path, "ab")
+    except OSError as exc:
+        output, where = subprocess.DEVNULL, f"no log: {log_path}: {exc.strerror or exc}"
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                   env=env, start_new_session=True)
+    except OSError as exc:
+        raise DaemonStartFailed(f"cannot run {argv[0]}: {exc.strerror or exc}") from exc
+    finally:
+        if output is not subprocess.DEVNULL:
+            output.close()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            send_command(root.path, "status")
+            return
+        except (DaemonNotRunning, DaemonNotResponding):
+            pass
+        code = process.poll()
+        if code not in (None, 0):  # `systemctl start` exits 0 once the unit is started
+            raise DaemonStartFailed(f"`{' '.join(argv)}` exited with code {code}; see {where}")
+        time.sleep(DAEMON_START_POLL_S)
+    raise DaemonStartFailed(f"no answer within {timeout_s:g} s; see {where}")
 
 
 # --- socket ---------------------------------------------------------------------
@@ -159,26 +231,29 @@ def peer_is_same_user(connection: socket.socket) -> bool:
     return uid == os.getuid()
 
 
-def _read_line(connection: socket.socket) -> bytes:
+def _read_line(connection: socket.socket) -> bytes | None:
+    """The first line received; None when the peer hung up without sending a byte."""
     data = b""
     while b"\n" not in data and len(data) < MAX_REQUEST_BYTES:
         chunk = connection.recv(MAX_REQUEST_BYTES)
         if not chunk:
             break
         data += chunk
-    return data.split(b"\n", 1)[0]
+    return data.split(b"\n", 1)[0] if data else None
+
+
+def _connect(client: socket.socket, root: Path) -> None:
+    try:
+        client.connect(socket_name(root))
+    except (ConnectionRefusedError, FileNotFoundError) as exc:
+        raise DaemonNotRunning(f"daemon not running for config root {root} (start it with `votype daemon`)") from exc
 
 
 def send_command(root: Path, command: str) -> dict:
     """Send one command to the daemon for this root and return its reply."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(CLIENT_TIMEOUT_S)
-        try:
-            client.connect(socket_name(root))
-        except (ConnectionRefusedError, FileNotFoundError) as exc:
-            raise DaemonNotRunning(
-                f"daemon not running for config root {root} (start it with `votype daemon`)"
-            ) from exc
+        _connect(client, root)
         try:
             client.sendall(json.dumps({"command": command}).encode() + b"\n")
             reply = _read_line(client)
@@ -189,6 +264,34 @@ def send_command(root: Path, command: str) -> dict:
     if not reply:
         raise ConnectionError("daemon closed the connection without a reply")
     return json.loads(reply)
+
+
+def daemon_pid(root: Path) -> int:
+    """PID of the daemon holding this root's socket, from the kernel (SO_PEERCRED): a hung daemon is found too."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        _connect(client, root)
+        credentials = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    pid, uid, _gid = struct.unpack("3i", credentials)
+    if uid != os.getuid():
+        raise PermissionError(f"the socket of config root {root} belongs to another user (uid {uid})")
+    return pid
+
+
+def terminate(root: Path, pid: int, timeout_s: float = KILL_TIMEOUT_S) -> None:
+    """SIGTERM the daemon and wait until its socket is free; raise DaemonNotResponding if it outlives timeout_s."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            bind_socket(root).close()
+            return
+        except DaemonAlreadyRunning:
+            time.sleep(KILL_POLL_S)
+    raise DaemonNotResponding(f"daemon (PID {pid}) for config root {root} did not stop within {timeout_s:g} s "
+                              f"of SIGTERM")
 
 
 # --- state machine ----------------------------------------------------------------
@@ -205,6 +308,7 @@ class Daemon:
         self._status = Status.IDLE
         self._active: ActiveRecording | None = None
         self._recording_path: Path | None = None
+        self._recording_unsaved: str | None = None  # why the Recording could not go into the config root
         self._listeners: list[Callable[[Status], None]] = []
 
     def add_status_listener(self, listener: Callable[[Status], None]) -> None:
@@ -215,6 +319,10 @@ class Daemon:
         command = request.get("command") if isinstance(request, dict) else None
         if command == "toggle":
             return self.toggle()
+        if command == "start":
+            return self.start()
+        if command == "stop":
+            return self.stop()
         if command == "status":
             return self.status()
         return {"ok": False, "message": f"unknown command: {command!r}"}
@@ -239,12 +347,36 @@ class Daemon:
     def toggle(self) -> dict:
         with self._lock:
             if self._status in BUSY_STATUSES:
-                message = "Still processing the previous Recording; not starting a new one"
-                self._components.notifier.notify(message)
-                return {"ok": False, "status": self._status.value, "message": message}
+                return self._refuse_busy_locked()
             if self._status == Status.RECORDING:
                 return self._stop_locked()
             return self._start_locked()
+
+    def start(self) -> dict:
+        """`votype start`: start a Recording; refused while one is running or being processed."""
+        with self._lock:
+            if self._status in BUSY_STATUSES:
+                return self._refuse_busy_locked()
+            if self._status == Status.RECORDING:
+                return self._refuse_locked("Already recording; stop it with `votype stop` or the hotkey")
+            return self._start_locked()
+
+    def stop(self) -> dict:
+        """`votype stop`: stop the Recording and type its text; refused when nothing is being recorded."""
+        with self._lock:
+            if self._status != Status.RECORDING:
+                return self._refuse_locked("No Recording in progress; start one with `votype start` or the hotkey")
+            return self._stop_locked()
+
+    def _refuse_busy_locked(self) -> dict:
+        message = "Still processing the previous Recording; not starting a new one"
+        self._components.notifier.notify(message)
+        return {"ok": False, "status": self._status.value, "message": message}
+
+    def _refuse_locked(self, message: str) -> dict:
+        log.warning(message)
+        self._components.notifier.notify(message, urgent=True)
+        return {"ok": False, "status": self._status.value, "message": message}
 
     def shutdown(self) -> None:
         """Stop a running recorder so it never outlives the daemon."""
@@ -267,22 +399,43 @@ class Daemon:
             self._set_status_locked(status)
 
     def _start_locked(self) -> dict:
-        self.root.path.mkdir(parents=True, exist_ok=True)
-        path = recordings.new_recording_path(self.root.path)
+        try:
+            self._components.check_settings()
+        except settings.SettingsDamaged as exc:
+            message = failure_reporter(self.root, self._components.notifier).report(f"{exc}. Not recording.")
+            return {"ok": False, "status": self._status.value, "message": message}
+        path, unsaved = self._new_recording_file()
         try:
             self._active = self._components.recorder.start(path)
         except RecorderError as exc:
+            if path.exists() and path.stat().st_size == 0:
+                path.unlink()  # nothing was recorded into the file made for it
             message = f"Recording failed to start: {exc}"
             log.error(message)
             self._components.notifier.notify(message, urgent=True)
             return {"ok": False, "status": self._status.value, "message": message}
-        self._recording_path = path
+        self._recording_path, self._recording_unsaved = path, unsaved
         self._set_status_locked(Status.RECORDING)
         return {"ok": True, "status": Status.RECORDING.value, "message": f"recording to {path}"}
+
+    def _new_recording_file(self) -> tuple[Path, str | None]:
+        """(a new Recording file in the config root, None), or a temporary file and why the root cannot be
+        written (full disk, permissions): the text is still typed (decision 2026-10-05, 7a)."""
+        try:
+            self.root.path.mkdir(parents=True, exist_ok=True)
+            path = recordings.new_recording_path(self.root.path)
+            path.touch(exist_ok=False)
+            return path, None
+        except OSError as exc:
+            descriptor, temporary = tempfile.mkstemp(prefix="votype-recording-", suffix=".wav",
+                                                     dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+            os.close(descriptor)
+            return Path(temporary), exc.strerror or str(exc)
 
     def _stop_locked(self) -> dict:
         active, self._active = self._active, None
         path, self._recording_path = self._recording_path, None
+        unsaved, self._recording_unsaved = self._recording_unsaved, None
         try:
             active.stop()
         except RecorderError as exc:  # the Recording ended early: report the recorder's error, type nothing
@@ -291,38 +444,45 @@ class Daemon:
             self._set_status_locked(Status.IDLE)
             return {"ok": False, "status": Status.IDLE.value, "message": message}
         self._set_status_locked(Status.PROCESSING)
-        threading.Thread(target=self._process, args=(path,), name="pipeline", daemon=True).start()
+        threading.Thread(target=self._process, args=(path, unsaved), name="pipeline", daemon=True).start()
         return {"ok": True, "status": Status.PROCESSING.value, "message": "recording stopped, processing"}
 
-    def _process(self, path: Path) -> None:
+    def _process(self, path: Path, unsaved: str | None) -> None:
         try:
             self._transcribe_and_type(path)
         except Exception as exc:  # thread boundary: always report and return to idle
             log.exception("pipeline crashed")
             failure_reporter(self.root, self._components.notifier).report(f"Internal error: {exc}")
         finally:
+            if unsaved is not None:
+                path.unlink(missing_ok=True)
+                failure_reporter(self.root, self._components.notifier).report(
+                    f"Recording not saved in {self.root.path}: {unsaved}.")
             self._set_status(Status.IDLE)
             recordings.enforce_retention(self.root.path, self._max_recording_bytes)
 
     def _transcribe_and_type(self, path: Path) -> None:
-        """Run the pipeline and type its text. Service failures are reported by the pipeline itself;
+        """Run the pipeline, which types its text. Service failures are reported by the pipeline itself;
         only failures around it (empty Recording, unreadable settings or API key, typing) are reported here.
         """
         reporter = failure_reporter(self.root, self._components.notifier)
         if not path.exists() or path.stat().st_size <= MIN_WAV_BYTES:
             reporter.report(f"Recording is empty: {path}. Nothing was typed.")
             return
+        typed = []
+
+        def type_text(text: str) -> None:
+            typed.append(text)
+            try:
+                self._components.typer.type_text(text)
+            except OSError as exc:
+                reporter.report(f"Could not type the text ({exc}): {text}")
+
         try:
-            text = self._components.transcriber(path, lambda: self._set_status(Status.POLISHING))
+            self._components.transcriber(path, lambda: self._set_status(Status.POLISHING), type_text)
         except (OSError, ValueError, wave.Error, sqlite3.Error) as exc:
-            reporter.report(f"Could not process {path.name}: {exc}. Nothing was typed.")
-            return
-        if not text:
-            return  # primary ASR failed (already reported) or silence
-        try:
-            self._components.typer.type_text(text)
-        except OSError as exc:
-            reporter.report(f"Could not type the text ({exc}): {text}")
+            consequence = "The text was typed." if typed else "Nothing was typed."
+            reporter.report(f"Could not process {path.name}: {exc}. {consequence}")
 
 
 # --- server -----------------------------------------------------------------------
@@ -334,8 +494,10 @@ def _serve_connection(connection: socket.socket, core: Daemon) -> None:
             if not peer_is_same_user(connection):
                 log.warning("rejected a connection from another user")
                 return
-            request = json.loads(_read_line(connection) or b"null")
-            reply = core.handle(request)
+            line = _read_line(connection)
+            if line is None:
+                return  # the client hung up without a request (`votype kill` reading the daemon's PID)
+            reply = core.handle(json.loads(line or b"null"))
         except (OSError, ValueError) as exc:
             reply = {"ok": False, "message": f"bad request: {exc}"}
         try:

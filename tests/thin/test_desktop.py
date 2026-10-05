@@ -1,6 +1,9 @@
 """Typing target selection: the Kitty window inside the X-focused OS window, never another one;
 the paste key (ctrl+shift+v in terminals, ctrl+v elsewhere) chosen from the window's WM_CLASS."""
 
+import json
+import socket
+
 import pytest
 
 from votype import desktop
@@ -36,11 +39,6 @@ def test_malformed_listing_has_no_target():
 def test_kitty_send_text_uses_the_focused_windows_own_socket(tmp_path, monkeypatch):
     """Regression (2026-10-02): the legacy daemon took the first /tmp/kitty-socket* in sort order,
     so a second kitty (a test session on another display) received the user's dictation."""
-    import json
-    import socket
-
-    from votype import desktop
-
     sockets = {}
     for pid in ("2355595", "8887"):  # the other kitty sorts first, as in the incident
         path = tmp_path / f"kitty-socket-{pid}"
@@ -66,6 +64,43 @@ def test_kitty_send_text_uses_the_focused_windows_own_socket(tmp_path, monkeypat
             s.close()
     remote_targets = {argv[3] for argv in calls if argv[:2] == ["kitty", "@"]}
     assert remote_targets == {f"unix:{tmp_path / 'kitty-socket-8887'}"}
+
+
+@pytest.mark.parametrize("failure", ["send-text fails", "no window in the focused OS window"])
+def test_kitty_that_cannot_take_the_text_gets_it_pasted(tmp_path, monkeypatch, failure):
+    """The Legacy version fell back to the clipboard when `kitty @ send-text` failed; the text must
+    still arrive, pasted with ctrl+shift+v (ported from the unmerged a3c17c98 worktree)."""
+    monkeypatch.setattr(desktop, "KITTY_SOCKET_TEMPLATE", str(tmp_path / "kitty-socket-{pid}"))
+    focused_os_window = 48234510 if failure == "send-text fails" else 999
+    calls, clipboard = [], []
+
+    def fake_run(argv, input_bytes=None):
+        calls.append(argv)
+        if argv[:2] == ["xdotool", "getactivewindow"]:
+            return "48234510\n"
+        if argv[0] == "xprop":
+            return 'WM_CLASS(STRING) = "kitty", "kitty"\n'
+        if argv[:2] == ["xdotool", "getwindowpid"]:
+            return "8887\n"
+        if argv[-1] == "ls":
+            return json.dumps([{"id": 1, "platform_window_id": focused_os_window, "tabs": [
+                {"id": 1, "is_active": True, "windows": [{"id": 1, "is_active": True}]}]}])
+        if "send-text" in argv:
+            raise TypingError("kitty @ --to failed: No matching windows")
+        if argv[:3] == ["xclip", "-selection", "clipboard"]:
+            raise TypingError("empty clipboard")
+        return ""
+
+    monkeypatch.setattr(desktop, "_run", fake_run)
+    monkeypatch.setattr(desktop, "_set_clipboard", clipboard.append)
+    monkeypatch.setattr(desktop.time, "sleep", lambda _s: None)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(tmp_path / "kitty-socket-8887"))
+        XdotoolTyper().type_text("你好\n第二行")
+
+    assert clipboard == ["你好\n第二行"]
+    assert [argv[-1] for argv in calls if argv[:2] == ["xdotool", "key"]] == ["ctrl+shift+v"]
+    assert any("send-text" in argv for argv in calls) == (failure == "send-text fails")
 
 
 # WM_CLASS as `xprop -id <window> WM_CLASS` prints it for real windows (read from Ubuntu 24.04 desktops).

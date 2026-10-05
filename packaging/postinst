@@ -1,0 +1,42 @@
+#!/bin/sh
+# votype postinst. The two blocks below are debhelper's own code for systemd user units
+# (dh_installsystemduser 13.14.1: /usr/share/debhelper/autoscripts/postinst-systemd-user-enable
+# and postinst-systemd-user-restart), copied verbatim with #UNITFILE(S)# = votype.service:
+#   - install: enable votype.service for every user (the link in /etc/systemd/user);
+#   - install and upgrade: reload every running user manager and restart votype.service where it
+#     runs or is enabled, so the daemon runs the new code.
+# Every call outside an `if` test ends in `|| true`: a user manager that cannot be reached
+# never fails the package.
+set -e
+
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ] ; then
+	if [ -z "${DPKG_ROOT:-}" ] ; then
+		# The following line should be removed in trixie or trixie+1
+		deb-systemd-helper --user unmask votype.service >/dev/null || true
+
+		# was-enabled defaults to true, so new installations run enable.
+		if deb-systemd-helper --quiet --user was-enabled votype.service ; then
+			# Enables the unit on first installation, creates new
+			# symlinks on upgrades if the unit file has changed.
+			deb-systemd-helper --user enable votype.service >/dev/null || true
+		else
+			# Update the statefile to add new symlinks (if any), which need to be
+			# cleaned up on purge. Also remove old symlinks.
+			deb-systemd-helper --user update-state votype.service >/dev/null || true
+		fi
+	fi
+fi
+
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ] ; then
+	if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+		# Here we reload synchronously, as we really need to block in
+		# order to ensure the following restart also works. Furthermore,
+		# if there is no D-Bus user session, the restart won't work either,
+		# so there's no point if falling back to signals - so either both
+		# of these operations work, or both fail.
+		deb-systemd-invoke --user daemon-reload >/dev/null || true
+		deb-systemd-invoke --user restart votype.service >/dev/null || true
+	fi
+fi
+
+exit 0

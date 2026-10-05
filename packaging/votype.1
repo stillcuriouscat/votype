@@ -1,0 +1,58 @@
+.TH VOTYPE 1 2026-10-05 votype "User Commands"
+.SH NAME
+votype \- global voice typing for Linux (X11)
+.SH SYNOPSIS
+.B votype
+.RB [ \-\-root
+.IR DIR ]
+.I COMMAND
+.RI [ ARGS ...]
+.SH DESCRIPTION
+Press a hotkey, speak, press it again, and the polished text is typed into the focused window.
+.B votype
+records with
+.BR pw\-record ,
+sends the Recording to two ASR services, polishes the text through an OpenAI\-compatible
+endpoint and types it with
+.BR xdotool .
+.PP
+The package runs the daemon as the systemd user unit
+.BR votype.service .
+On start, the daemon binds Super+R to
+.B votype toggle
+unless the user already has a GNOME custom keybinding for votype.
+.SH COMMANDS
+.TP
+.B daemon
+Run the daemon (tray icon, hotkey toggle); one per config root.
+.TP
+.B toggle
+Start a Recording, or stop it and type the text.
+.TP
+.B status
+Show the daemon state, the version of the code the running daemon loaded, and the Polishing model.
+.TP
+.BI "transcribe " RECORDING
+Run the pipeline on a WAV Recording and print the final text.
+.TP
+.B settings show\fR|\fBset\fR|\fBmodels\fR|\fBasr\fR|\fBdialog
+Show or change the service URLs, the Polishing model, Polish on/off and the single ASR.
+.PP
+Run
+.B votype \-\-help
+or
+.B votype
+.I COMMAND
+.B \-\-help
+for all options.
+.SH FILES
+.TP
+.I ~/.config/voice\-input/
+Config root of the installed package: settings.db, errors.log and the Training data
+(recordings and transcriptions.csv). Installing, upgrading and removing the package never touch it.
+.TP
+.I ~/.config/cli\-proxy\-api/client_api_key
+API key of the Polishing endpoint.
+.SH SEE ALSO
+.BR systemctl (1),
+.BR gsettings (1)

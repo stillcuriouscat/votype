@@ -59,8 +59,10 @@ MIN_TOTAL_RECALL = 0.85  # of all clips' characters, found in order
 # Chinese one, sent whole); the primary text, which is typed when Polish fails, must miss nothing.
 MAX_MISSING_SHARE = (0.0, 0.03)
 CHINESE_SHARE = 0.5  # Whisper runs with -l zh: on English speech it invents a different Chinese text each run
-# Polish removes repetitions and fillers: on the 60 minute Transcript it returned 0.81 of the primary
-# length (2026-10-05), every passage still present; far less means text was dropped or cut off.
+# Polish removes filler words and repetitions, as the Legacy version's prompts said ("删口头禅…和重复",
+# "短语级回读去重"; kept in votype/resources/polish-system.txt). On the 60 minute Transcript it returned
+# 0.81-0.85 of the primary length (2026-10-05), every passage still present; completeness is this
+# ratio, not character recall. Far less means text was dropped or cut off.
 MIN_POLISH_RATIO, MAX_POLISH_RATIO = 0.7, 1.3
 QUOTA_MARKERS = ("429", "usage_limit_reached")
 

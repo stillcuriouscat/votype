@@ -51,12 +51,12 @@ def crashing_first(transcriber: daemon.Transcriber, crashes: int) -> daemon.Tran
     """The first `crashes` Recordings hit an unexpected bug inside the pipeline."""
     remaining = crashes
 
-    def transcribe(recording: Path, on_polishing) -> str:
+    def transcribe(recording: Path, on_polishing, type_text) -> None:
         nonlocal remaining
         if remaining > 0:
             remaining -= 1
             raise RuntimeError("unexpected bug in the pipeline")
-        return transcriber(recording, on_polishing)
+        transcriber(recording, on_polishing, type_text)
 
     return transcribe
 
@@ -79,6 +79,8 @@ def main() -> int:
     parser.add_argument("--typing-delay-s", type=float, default=0.0)
     parser.add_argument("--typing-failures", type=int, default=0)
     parser.add_argument("--pipeline-crashes", type=int, default=0)
+    parser.add_argument("--installed-recorder", action="store_true",
+                        help="record with the recorder found on PATH, as `votype daemon` does")
     args = parser.parse_args()
 
     root = ConfigRoot(args.root)
@@ -96,11 +98,12 @@ def main() -> int:
     recorder_argv = [sys.executable, "-m", "tests.thin.fake_recorder", "--mode", args.recorder_mode]
     notifier = FakeNotifier(args.out_dir / "notified.jsonl")
     components = daemon.Components(
-        recorder=SubprocessRecorder(recorder_argv),
+        recorder=SubprocessRecorder(None if args.installed_recorder else recorder_argv),
         transcriber=crashing_first(daemon.pipeline_transcriber(root, api_key_file, notifier), args.pipeline_crashes),
         typer=FakeTyper(args.out_dir / "typed.jsonl", args.typing_delay_s, args.typing_failures),
         notifier=notifier,
         polishing_model=daemon.stored_polishing_model(root),
+        check_settings=daemon.stored_settings_check(root),
     )
     core = daemon.Daemon(root, components, max_recording_bytes=args.max_recording_bytes)
     print("ready", flush=True)

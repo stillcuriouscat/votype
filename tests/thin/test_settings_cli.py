@@ -278,3 +278,18 @@ def test_transcribe_rejects_malformed_override_url(stored_services, config_root,
     assert exit_code != 0
     assert primary.requests == [] and chat_requests(polishing) == []
 
+
+@pytest.mark.parametrize("command", [["settings", "show"], ["settings", "set", "primary-asr", "http://h:1/v1"],
+                                     ["status"]])
+def test_damaged_settings_database_names_the_file_and_votype_setup(config_root, capsys, command):
+    """Decision 6a: refuse to work on a damaged settings.db; say which file and how to repair it."""
+    config_root.mkdir()
+    damaged = config_root / "settings.db"
+    damaged.write_bytes(b"not an SQLite database" * 200)
+
+    exit_code = votype(config_root, *command)
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert str(damaged) in captured.err and "votype setup" in captured.err
+    assert damaged.read_bytes() == b"not an SQLite database" * 200  # never overwritten

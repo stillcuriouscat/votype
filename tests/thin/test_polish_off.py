@@ -249,7 +249,7 @@ def test_polish_off_csv_row_records_the_service_model_and_polish_off(root, servi
     transcribe(root, recording, api_key_file)
 
     record = read_records(root)[0]
-    assert list(record)[-3:] == POLISH_OFF_COLUMNS
+    assert list(record)[7:10] == POLISH_OFF_COLUMNS  # then the step times (tests/thin/test_step_times.py)
     assert record["primary_asr"] == "" and record["secondary_asr"] == "這個軟體"
     assert record["polished"] == "这个软体" and record["post_processor"] == ""
     assert (record["polish"], record["asr_service"], record["asr_model"]) == ("off", secondary.base_url, "small")
@@ -273,14 +273,15 @@ def test_polish_on_behaves_as_before(root, services, recording, api_key_file, ca
 
 def test_daemon_transcriber_reads_polish_off_per_recording(root, services, recording, api_key_file):
     primary, _secondary, polishing = services
-    polishing_started = []
+    polishing_started, typed = [], []
     transcriber = daemon.pipeline_transcriber(root, api_key_file, notifier=_SilentNotifier())
 
     settings.set_polish(root, False)
-    assert transcriber(recording, lambda: polishing_started.append(1)) == LONG_PRIMARY
+    transcriber(recording, lambda: polishing_started.append(1), typed.append)
     settings.set_polish(root, True)
-    assert transcriber(recording, lambda: polishing_started.append(1)) == "润色。"
+    transcriber(recording, lambda: polishing_started.append(1), typed.append)
 
+    assert typed == [LONG_PRIMARY, "润色。"]
     assert polishing_started == [1]
     assert [r.path for r in polishing.requests] == ["/v1/chat/completions"]
 
@@ -306,9 +307,9 @@ def test_older_csv_headers_get_the_new_columns_appended(root, services, recordin
     with open(root.training_csv, newline="", encoding="utf-8") as f:
         rows = list(csv.reader(f))
     assert rows[0] == training_data.CSV_HEADER
-    assert rows[0][-3:] == POLISH_OFF_COLUMNS
+    assert rows[0][7:10] == POLISH_OFF_COLUMNS
     assert rows[1] == old_row
-    assert rows[2][-3:][0] == "off"
+    assert rows[2][7] == "off"
 
 
 # --- the dialog logic shares the store with the CLI ----------------------------------------------

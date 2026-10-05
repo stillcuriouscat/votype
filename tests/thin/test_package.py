@@ -21,6 +21,7 @@ REQUIRED_DEPENDS = (
     "pipewire-bin", "xdotool", "x11-utils", "xclip", "libnotify-bin", "libglib2.0-bin", "libopencc1.1",
     "libopencc-data",
 )
+MAINTAINER_SCRIPTS = ("postinst", "prerm", "postrm")
 
 
 @pytest.fixture(scope="module")
@@ -81,6 +82,15 @@ def test_control_fields(deb):
     assert int(control_field(deb, "Installed-Size")) > 0
 
 
+def test_depends_accept_alsa_utils_instead_of_pipewire(deb):
+    """The recorder falls back to arecord when pw-record is missing (Legacy behaviour), so a machine with
+    ALSA but no PipeWire can install the Package; apt still prefers pipewire-bin (bd voice_input-z3k)."""
+    depends = control_field(deb, "Depends").split(",")
+    alternatives = [[name.split()[0] for name in group.split("|")] for group in depends]
+
+    assert ["pipewire-bin", "alsa-utils"] in alternatives
+
+
 def test_files_and_modes(deb):
     entries = listing(deb)
 
@@ -90,7 +100,7 @@ def test_files_and_modes(deb):
                  "/usr/share/votype/votype/resources/terms.txt",
                  "/usr/share/votype/votype/resources/icons/mic-idle.svg",
                  "/usr/lib/systemd/user/votype.service", "/usr/share/doc/votype/copyright",
-                 "/usr/share/doc/votype/changelog.gz"):
+                 "/usr/share/doc/votype/changelog.gz", "/usr/share/man/man1/votype.1.gz"):
         assert entries[path] == "-rw-r--r-- root/root", path
     assert all(mode.split()[1] == "root/root" for mode in entries.values())
 
@@ -100,18 +110,48 @@ def test_only_runtime_files_are_shipped(deb):
 
     assert not [p for p in paths if "__pycache__" in p or p.endswith(".pyc")]
     assert not [p for p in paths if "/tests/" in p or "test_" in p]
-    parent_dirs = {"/", "/usr/", "/usr/share/", "/usr/share/doc/", "/usr/lib/", "/usr/lib/systemd/"}
-    owned = ("/usr/bin/", "/usr/share/votype/", "/usr/share/doc/votype/", "/usr/lib/systemd/user/")
+    parent_dirs = {"/", "/usr/", "/usr/share/", "/usr/share/doc/", "/usr/share/man/", "/usr/share/man/man1/",
+                   "/usr/lib/", "/usr/lib/systemd/"}
+    owned = ("/usr/bin/", "/usr/share/votype/", "/usr/share/doc/votype/", "/usr/lib/systemd/user/",
+             "/usr/share/man/man1/votype.1.gz")
     assert [p for p in paths if p not in parent_dirs and not p.startswith(owned)] == []
 
 
-def test_no_maintainer_scripts(deb):
-    members = subprocess.run(["dpkg-deb", "--ctrl-tarfile", str(deb)], check=True,
-                             capture_output=True, timeout=30).stdout
-    names = subprocess.run(["tar", "-t"], input=members, check=True, capture_output=True,
-                           timeout=30).stdout.decode().split()
+@pytest.fixture(scope="module")
+def control_area(deb, tmp_path_factory) -> dict[str, Path]:
+    """The control area of the .deb, extracted: {name: path}."""
+    out = tmp_path_factory.mktemp("control") / "DEBIAN"
+    subprocess.run(["dpkg-deb", "--control", str(deb), str(out)], check=True, timeout=30)
+    return {p.name: p for p in out.iterdir()}
 
-    assert {n.removeprefix("./") for n in names} - {"", "control", "md5sums"} == set()
+
+def test_maintainer_scripts_manage_the_user_unit(deb, control_area):
+    """debhelper's user-unit code: enable on install, reload + restart on install/upgrade so the
+    running daemons run the new code, stop on remove, clean the enable links on purge."""
+    scripts = {name: control_area[name].read_text() for name in MAINTAINER_SCRIPTS}
+
+    assert set(control_area) == {"control", "md5sums", *MAINTAINER_SCRIPTS}
+    assert all(control_area[name].stat().st_mode & 0o777 == 0o755 for name in MAINTAINER_SCRIPTS)
+    assert "deb-systemd-helper --user enable votype.service >/dev/null || true" in scripts["postinst"]
+    assert "deb-systemd-invoke --user daemon-reload >/dev/null || true" in scripts["postinst"]
+    assert "deb-systemd-invoke --user restart votype.service >/dev/null || true" in scripts["postinst"]
+    assert '[ "$1" = remove ]' in scripts["prerm"]
+    assert "deb-systemd-invoke --user stop votype.service >/dev/null || true" in scripts["prerm"]
+    assert "deb-systemd-helper --user purge votype.service >/dev/null || true" in scripts["postrm"]
+    assert "init-system-helpers (>= 1.66~)" in control_field(deb, "Depends")
+
+
+def test_a_failing_user_manager_never_fails_the_package(control_area):
+    """dpkg must finish even when no user manager can be reached: every systemd helper call that is
+    not an `if` condition ends in `|| true`. (Their behaviour is tested in the gate container.)"""
+    calls = [line.strip() for name in MAINTAINER_SCRIPTS
+             for line in control_area[name].read_text().splitlines()
+             if "deb-systemd-" in line and not line.strip().startswith(("#", "if "))]
+
+    assert len(calls) == 8
+    assert [call for call in calls if not call.endswith("|| true")] == []
+    for name in MAINTAINER_SCRIPTS:
+        assert subprocess.run(["sh", "-n", str(control_area[name])], timeout=30).returncode == 0, name
 
 
 def test_systemd_unit_runs_the_installed_command(extracted):

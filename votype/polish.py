@@ -18,6 +18,7 @@ class PolishingSettings:
     endpoint: str
     model: str
     api_key: str = field(repr=False)
+    api_key_error: str = ""  # why the key file could not be used; Polish then fails without a request
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,8 @@ def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcri
 
     `timeout_s` defaults to POLISH_TIMEOUT_S.
     """
+    if settings.api_key_error:
+        raise PolishError(settings.api_key_error)
     payload = {
         "model": settings.model,
         "messages": [

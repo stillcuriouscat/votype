@@ -3,6 +3,7 @@
 import argparse
 import logging
 import sqlite3
+import subprocess
 import sys
 import wave
 from dataclasses import replace
@@ -40,8 +41,7 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
             settings.validate_url(overrides[name])
     user_settings = replace(settings.load(config_root),
                             **{name: value for name, value in overrides.items() if value is not None})
-    api_key = config.read_api_key(args.api_key_file) if user_settings.polish_enabled else ""
-    pipeline_settings = pipeline.settings_from(user_settings, api_key)
+    pipeline_settings = pipeline.settings_from(user_settings, args.api_key_file)
     result = pipeline.run(args.recording, pipeline_settings, config_root)
     for failure in result.failures:
         print(f"votype: {failure.message}", file=sys.stderr)
@@ -128,6 +128,10 @@ def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
     parser.set_defaults(handler=_run_daemon)
     subparsers.add_parser("toggle", help="start a Recording, or stop it and type the text").set_defaults(
         handler=_run_toggle)
+    subparsers.add_parser("start", help="start a Recording").set_defaults(handler=_run_command)
+    subparsers.add_parser("stop", help="stop the Recording and type the text").set_defaults(handler=_run_command)
+    subparsers.add_parser("kill", help="stop the daemon (the installed one through its systemd user service)"
+                          ).set_defaults(handler=_run_kill)
     subparsers.add_parser("status", help="show the daemon state and the Polishing model").set_defaults(
         handler=_run_status)
 
@@ -139,7 +143,6 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
     except daemon.DaemonAlreadyRunning as exc:
         print(f"votype: {exc}", file=sys.stderr)
         return 1
-    config.read_api_key(args.api_key_file)  # fail fast; it is re-read for every Recording
     if config_root.installed:  # the hotkey runs /usr/bin/votype, so only the installed daemon may add it
         logging.info(hotkey.ensure_toggle_hotkey())
     notifier = NotifySendNotifier(config_root.display_name)
@@ -149,6 +152,7 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
         typer=XdotoolTyper(),
         notifier=notifier,
         polishing_model=daemon.stored_polishing_model(config_root),
+        check_settings=daemon.stored_settings_check(config_root),
     )
     core = daemon.Daemon(config_root, components)
     if args.no_tray:
@@ -160,9 +164,59 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
 
 
 def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    reply = daemon.send_command(config_root.path, "toggle")
+    """The hotkey. With no daemon running, start one and say so (the old version's toggle_recording)."""
+    try:
+        reply = daemon.send_command(config_root.path, "toggle")
+    except daemon.DaemonNotRunning as exc:
+        print(f"votype: {exc}; starting it", file=sys.stderr)
+        return _start_daemon_for_hotkey(config_root)
+    except daemon.DaemonNotResponding as exc:
+        # It still holds the socket, so no other daemon can start; the old version also only waited.
+        message = daemon.failure_reporter(config_root, NotifySendNotifier(config_root.display_name)).report(
+            f"Service is not responding: {exc}\nRecording unavailable; if this lasts, restart it")
+        print(f"votype: {message}", file=sys.stderr)
+        return 1
     print(reply.get("message", reply.get("status")))
     return 0 if reply.get("ok") else 1
+
+
+def _run_command(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    """start or stop: one command to the daemon; exit 1 when it refused."""
+    reply = daemon.send_command(config_root.path, args.command)
+    print(reply.get("message", reply.get("status")))
+    return 0 if reply.get("ok") else 1
+
+
+def _daemon_pid(config_root: config.ConfigRoot) -> int | None:
+    try:
+        return daemon.daemon_pid(config_root.path)
+    except daemon.DaemonNotRunning:
+        return None
+
+
+def _run_kill(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    was_running = _daemon_pid(config_root) is not None
+    if daemon.runs_under_systemd(config_root):  # stop the unit first, or systemd may start the daemon again
+        subprocess.run(["systemctl", "--user", "stop", daemon.SYSTEMD_UNIT], check=False)
+    pid = _daemon_pid(config_root)  # still there: not installed, or started by hand
+    if pid is not None:
+        daemon.terminate(config_root.path, pid)
+    print("Daemon stopped" if was_running else "Daemon is not running")
+    return 0
+
+
+def _start_daemon_for_hotkey(config_root: config.ConfigRoot) -> int:
+    notifier = NotifySendNotifier(config_root.display_name)
+    notifier.notify("Starting service, please wait...\nRecording unavailable until startup completes")
+    try:
+        daemon.start_in_background(config_root)
+    except daemon.DaemonStartFailed as exc:
+        daemon.failure_reporter(config_root, notifier).report(f"Service failed to start\n{exc}")
+        print(f"votype: the daemon failed to start: {exc}", file=sys.stderr)
+        return 1
+    notifier.notify("Service started!\nPress the hotkey again to start recording")
+    print("daemon started; press the hotkey again to start recording")
+    return 0
 
 
 def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:

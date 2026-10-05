@@ -125,7 +125,12 @@ def setup(env: Env) -> None:
         if socket_path.is_socket():
             break
         time.sleep(0.25)
-    active = run(["xdotool", "getactivewindow", "getwindowname"], env=env.child_env()).stdout.strip()
+    active = ""
+    for _ in range(40):  # Kitty can take seconds to map and focus its window after the socket appears
+        active = run(["xdotool", "getactivewindow", "getwindowname"], env=env.child_env(), check=False).stdout.strip()
+        if active == "e2e-target":
+            break
+        time.sleep(0.25)
     if active != "e2e-target":
         sys.exit(f"setup: focused window on {DISPLAY} is {active!r}")
     start_daemon(env)
