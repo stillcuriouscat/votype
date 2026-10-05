@@ -18,8 +18,9 @@ services. In order:
   - the settings page flow (tests/gui/settings-page.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
   - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
-    first on the service's PATH): a dead microphone (digital zero) and a recorder that dies mid-Recording
-    -> nothing typed, errors.log, and a Votype notification sent to the session's notification daemon;
+    first on the service's PATH): a dead microphone (digital zero) -> nothing typed; a recorder that dies
+    mid-Recording -> "Recording interrupted" and what it recorded is processed (one Training data row);
+    both: errors.log and a Votype notification sent to the session's notification daemon;
   - clipboard paste into GUI windows that are not Kitty, a GTK text box (tests/thin/paste_target.py)
     and Google Chrome: Super+R with the stand-in delivering the fixture and Polish off (no Polish
     call), the text must arrive in the window (regression: every paste into Chrome/Obsidian timed
@@ -567,9 +568,11 @@ class Gate:
     def recorder_died(self) -> None:
         r, notified = self.stub_recording("dies", "<<GATE-RECORDER-DIED>>")
         reason = "device disappeared"
+        # Decision 8a (approved 2026-10-05): what was recorded is transcribed as usual, so the Recording
+        # gets its Training data row; what it types depends on the ASR services, so it is not checked.
         self.check("recorder_death_reported_with_its_stderr",
                    r["idle"] and "stopped while recording" in r["errors"] and reason in r["errors"]
-                   and not r["typed"] and not r["orphans"] and not r["rows"],
+                   and "Recording interrupted" in r["errors"] and not r["orphans"] and len(r["rows"]) == 1,
                    f"{r['errors'][:160]} typed={r['typed'][:40]!r} rows={len(r['rows'])}")
         self.check("recorder_death_notification_sent", reason in notified, notified[-300:])
 

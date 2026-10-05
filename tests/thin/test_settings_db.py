@@ -2,6 +2,7 @@
 
 """
 
+import ast
 import sqlite3
 import subprocess
 import sys
@@ -39,12 +40,24 @@ def test_nothing_is_configured_without_a_database(root):
     assert not root.path.exists()
 
 
+def code_strings(path: Path) -> list[str]:
+    """The string values a module uses: every string constant except docstrings (notes may name a model)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docstrings = {id(node.body[0].value) for node in ast.walk(tree)
+                  if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                  and node.body and isinstance(node.body[0], ast.Expr)
+                  and isinstance(node.body[0].value, ast.Constant)}
+    return [node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings]
+
+
 def test_the_code_holds_no_service_address():
-    """Settings live only in settings.db: no module of the package names a service port."""
-    sources = "".join(p.read_text(encoding="utf-8") for p in (REPO_ROOT / "votype").glob("*.py")
-                      if p.name != "setup.py")  # Setup's suggestions are prompts, never fallbacks
-    for port in ("8040", "8050", "8060", "8317", "gpt-5", "client_api_key"):
-        assert port not in sources, port
+    """Settings live only in settings.db: no value in the package names a service port, model or key file."""
+    strings = [text for path in (REPO_ROOT / "votype").glob("*.py")
+               if path.name != "setup.py"  # Setup's suggestions are prompts, never fallbacks
+               for text in code_strings(path)]
+    for needle in ("8040", "8050", "8060", "8317", "gpt-5", "client_api_key"):
+        assert not [text for text in strings if needle in text], needle
 
 
 def test_a_database_without_the_primary_asr_url_is_not_configured(root):

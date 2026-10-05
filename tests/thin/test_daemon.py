@@ -495,18 +495,21 @@ def test_dead_microphone_is_reported_once_and_types_nothing(start_daemon):
 
 
 def test_recorder_dying_mid_recording_reports_its_error(start_daemon):
-    """The recorder exits on its own while recording: report its exit code and stderr, type nothing."""
+    """The recorder exits on its own while recording: report its exit code and stderr once, and type what
+    it recorded (decision 8a, 2026-10-05; before: nothing was typed)."""
     under_test = start_daemon(recorder_mode="dies")
     assert under_test.send("toggle")["ok"]
     wait_for(lambda: live_recorders(under_test.root) == [])
 
     reply = under_test.send("toggle")
+    under_test.wait_idle()
 
-    assert reply["ok"] is False
-    assert under_test.status() == "idle"
-    assert under_test.typed == []
+    assert reply["ok"] is True and reply["status"] == "processing"
+    assert under_test.typed == ["打好的字。"]
     message = under_test.only_report()
     assert "stopped while recording" in message and "code 3" in message and "device disappeared" in message
+    assert "Recording interrupted" in message
+    assert [row["polished"] for row in training_rows(under_test.root)] == ["打好的字。"]
     toggle_round(start_daemon())  # an unrelated daemon still works: nothing global was left behind
 
 
@@ -669,24 +672,26 @@ def test_many_recordings_leak_no_file_descriptors_or_threads(start_daemon):
     assert under_test.typed == ["打好的字。"] * (MANY_ROUNDS + 1)
 
 
-def test_recorder_failing_as_it_is_stopped_is_reported_once_and_not_processed(start_daemon):
+def test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed(start_daemon):
     """Regression (2026-10-05, bd voice_input-yoh): a recorder that exited with code 3 in the moment the
-    second toggle stopped it was taken for a normal stop, so its failure went unreported and the
-    Recording went through the pipeline (seen as a flaky test_recorder_dying_mid_recording_reports_its_error)."""
+    second toggle stopped it was taken for a normal stop, so its failure went unreported (seen as a flaky
+    test_recorder_dying_mid_recording_reports_its_error). Since decision 8a (2026-10-05) the Recording is
+    typed; the failure must still be reported exactly once."""
     under_test = start_daemon(recorder_mode="dies-on-stop")
     assert under_test.send("toggle")["ok"]
     assert under_test.status() == "recording"
 
     reply = under_test.send("toggle")
+    under_test.wait_idle()
 
-    assert reply["ok"] is False
-    assert under_test.status() == "idle"
-    assert under_test.typed == []
+    assert reply["ok"] is True
+    assert under_test.typed == ["打好的字。"]
     assert len(under_test.notified) == 1, under_test.notified
     message = under_test.notified[0]["message"]
     assert "stopped while recording" in message and "code 3" in message and "device disappeared" in message
+    assert "Recording interrupted" in message
     assert message in (under_test.root / "errors.log").read_text(encoding="utf-8")
-    assert not (under_test.root / "transcriptions.csv").exists()  # the Recording was not processed
+    assert [row["polished"] for row in training_rows(under_test.root)] == ["打好的字。"]  # processed and kept
 
 
 # --- retention ------------------------------------------------------------------
@@ -786,24 +791,21 @@ def test_cli_toggle_without_daemon_is_clear(tmp_path, capsys):
     assert "not running" in capsys.readouterr().err
 
 
-def test_hung_daemon_gives_a_clear_answer_instead_of_hanging(tmp_path):
+def test_hung_daemon_gives_a_clear_answer_instead_of_hanging(tmp_path, hung_daemon):
     """Old test_daemon_not_responsive (2026-03-19): a daemon that accepts connections but never
     answers. `status` and `toggle` give up after the client timeout and say so."""
     root = tmp_path / "hung"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hung:
-        hung.bind(daemon.socket_name(root))
-        hung.listen()  # connections queue up; nobody ever accepts or answers them
+    hung_daemon(root)  # its own process: `toggle` kills a daemon that does not answer (decision 4b)
+    for command in ("status", "toggle"):  # one after the other: `toggle` ends the hung daemon
         started = time.monotonic()
-        clients = {command: subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), command],
-                                             cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                   for command in ("status", "toggle")}
-        for command, client in clients.items():
-            out, err = client.communicate(timeout=30)
-            took = time.monotonic() - started
+        client = subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), command],
+                                  cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = client.communicate(timeout=30)
+        took = time.monotonic() - started
 
-            assert client.returncode == 1, command
-            assert took < daemon.CLIENT_TIMEOUT_S + 3, f"{command} took {took:.1f}s"
-            assert "not responding" in out + err, (command, out, err)
+        assert client.returncode == 1, command
+        assert took < daemon.CLIENT_TIMEOUT_S + 3, f"{command} took {took:.1f}s"
+        assert "not responding" in out + err, (command, out, err)
 
 
 # --- failure paths decided by the user (2026-10-05: 5a, 6a, 7a) ------------------------------
@@ -930,3 +932,44 @@ def test_unwritable_config_root_still_types_and_says_what_was_not_saved(start_da
     assert all("errors.log" in m for m in messages), messages  # each one also says the log could not be written
     assert contents == ["settings.db"]
     assert list(runtime_dir.iterdir()) == []  # the temporary Recording is gone
+
+
+# --- decision 8a (2026-10-05): a Recording interrupted by its recorder is still typed --------
+# (the typed case: test_recorder_dying_mid_recording_reports_its_error and
+#  test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed above)
+
+def stop_after_recorder_exit(under_test: DaemonUnderTest) -> dict:
+    assert under_test.send("toggle")["ok"]
+    wait_for(lambda: live_recorders(under_test.root) == [])
+    reply = under_test.send("toggle")
+    under_test.wait_idle()
+    return reply
+
+
+def test_recorder_exiting_before_any_audio_types_nothing_and_reports_once(start_daemon):
+    """Nothing was recorded before the recorder exited: one notification with the recorder's reason,
+    no service called (not a second "Recording is empty")."""
+    under_test = start_daemon(recorder_mode="dies-empty")
+
+    reply = stop_after_recorder_exit(under_test)
+
+    assert reply["ok"] is False
+    assert under_test.typed == []
+    message = under_test.only_report()
+    assert "code 3" in message and "device disappeared" in message and "Nothing was typed" in message
+    assert under_test.primary.requests == [] and under_test.polishing.requests == []
+
+
+def test_interrupted_recording_of_digital_zero_reports_both_and_types_nothing(start_daemon):
+    """The dead-microphone rule still applies to what was recorded: an interrupted Recording of
+    digital zero types nothing and calls no service; both facts are reported."""
+    under_test = start_daemon(recorder_mode="dies-zeros")
+
+    stop_after_recorder_exit(under_test)
+
+    assert under_test.typed == []
+    messages = [n["message"] for n in under_test.notified]
+    assert len(messages) == 2, messages
+    assert "Recording interrupted" in messages[0] and "device disappeared" in messages[0]
+    assert "Microphone delivered no signal" in messages[1]
+    assert under_test.primary.requests == []

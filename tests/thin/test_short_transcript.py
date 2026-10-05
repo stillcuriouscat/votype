@@ -4,7 +4,7 @@ Both ASR services still run and are awaited (the secondary text is kept as Train
 only the primary text decides. Characters are counted with len() of the stripped text: Chinese
 characters, letters, digits, punctuation and spaces count 1 each. A primary text with no letter
 or digit is silence: nothing is typed or reported, whatever the secondary says. Filler words are
-removed from the typed text (tests/thin/test_fillers.py).
+kept and counted: only Polish removes them (tests/thin/test_no_filler_removal.py).
 
 | primary text                    | Polish request | typed            | CSV polish |
 |---------------------------------|----------------|------------------|------------|

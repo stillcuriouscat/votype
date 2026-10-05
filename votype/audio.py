@@ -76,8 +76,8 @@ def is_digital_silence(wav_bytes: bytes) -> bool:
     return not frames.strip(b"\0")
 
 
-PIECE_MAX_S = 60.0  # no piece is longer: far below the ASR services' limits and timeout (see cut())
-CUT_SEARCH_S = 20.0  # each cut is the quietest point in the last CUT_SEARCH_S seconds of a piece
+PIECE_MAX_S = 290.0  # as long as the ASR services take: SenseVoice rejects more than 300 s (--max-audio-seconds)
+CUT_SEARCH_S = 30.0  # each cut is the quietest point in the last CUT_SEARCH_S seconds of a piece
 QUIET_WINDOW_MS = 300  # loudness is averaged over this window: a pause, not the gap inside a word
 
 

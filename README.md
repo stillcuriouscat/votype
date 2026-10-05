@@ -9,7 +9,7 @@ Votype is a thin orchestrator. It holds no speech model of its own:
 3. It sends both texts to an OpenAI-compatible Polishing endpoint in one request, together with a hand-maintained Term list.
 4. It types the result into the focused window (clipboard paste via `xdotool`, `Ctrl+Shift+V` in terminals).
 
-When a service fails, Votype reports the error (desktop notification and `errors.log`). It does not retry, fall back to other services, or keep services alive. Two exceptions keep text flowing: if the secondary ASR fails, the primary text is polished alone; if Polish fails, the primary text is typed. See [CONTEXT.md](CONTEXT.md) for the vocabulary and [docs/adr/0001](docs/adr/0001-asr-as-external-services.md) for why ASR lives outside this project.
+When a service fails, Votype reports the error (desktop notification and `errors.log`). It does not retry, fall back to other services, or keep services alive. Two exceptions keep text flowing: if the secondary ASR fails, the primary text is polished alone; if Polish fails, the primary text is typed. See [GLOSSARY.md](GLOSSARY.md) for the vocabulary and [docs/adr/0001](docs/adr/0001-asr-as-external-services.md) for why ASR lives outside this project.
 
 ## Requirements
 
@@ -38,7 +38,7 @@ Votype calls up to four HTTP services. Running them is their own job (for exampl
 
 **Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
 
-**Filler words**: text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure) has filler words such as 嗯, 呃, 额, 哦, a sentence-initial 啊, 那个那个, 就是说 and um/uh removed first; a text of fillers only types nothing. Polish receives the ASR text unchanged and removes fillers itself.
+**Filler words** (嗯, 啊, 那个 ...) are removed only by Polish. No code removes them, so text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure) is the ASR text as returned, and the 15 characters are counted on it.
 
 **Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or on the settings page, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
 
