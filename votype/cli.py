@@ -148,6 +148,7 @@ def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
 
 def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    daemon.catch_termination_signals()
     try:
         listener = daemon.bind_socket(config_root.path)  # before anything else: a second daemon exits here
     except daemon.DaemonAlreadyRunning as exc:

@@ -14,7 +14,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3, Gio, GLib, Gtk  # noqa: E402 - must follow require_version
 
-from votype.daemon import Daemon, Status  # noqa: E402
+from votype.daemon import Daemon, Status, termination_requested  # noqa: E402
 
 ICONS = {
     Status.IDLE: ("mic-idle", "Idle"),
@@ -71,6 +71,8 @@ class Tray:
         """Main loop until Quit, SIGTERM or SIGINT."""
         for signum in (signal.SIGTERM, signal.SIGINT):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, self._quit)
+        if termination_requested():  # a signal caught during the startup, before GLib took them over
+            return
         Gtk.main()
 
     @staticmethod
