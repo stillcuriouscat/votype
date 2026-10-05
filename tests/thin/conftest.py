@@ -21,26 +21,10 @@ from typing import Callable
 
 import pytest
 
-from tests.thin import awaiting_approval
 from votype import settings
 from votype.config import ConfigRoot
 
 SAMPLE_RATE = 16000
-collect_ignore = list(awaiting_approval.UNIMPORTABLE_FILES)
-
-
-def pytest_collection_modifyitems(items):
-    """Skip the old tests that await the user's approval to retire (tests/thin/awaiting_approval.py)."""
-    for item in items:
-        entry = awaiting_approval.find(item.nodeid)
-        if entry is not None:
-            item.add_marker(pytest.mark.skip(reason=awaiting_approval.reason(entry)))
-
-
-def pytest_terminal_summary(terminalreporter):
-    terminalreporter.write_sep(
-        "-", f"{len(awaiting_approval.RETIRING)} old tests await the user's approval to retire: "
-             f"see tests/thin/awaiting_approval.py")
 
 
 @dataclass

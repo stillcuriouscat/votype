@@ -6,7 +6,6 @@ Traditional -> Simplified conversion, failure semantics and the Training data ro
 """
 
 import csv
-import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -86,13 +85,6 @@ def read_records(root) -> list[dict]:
 # --- settings -----------------------------------------------------------------------------
 
 
-def test_polish_is_on_and_primary_is_the_single_asr_by_default(root):
-    current = settings.load(root)
-
-    assert current.polish_enabled
-    assert current.single_asr == settings.PRIMARY_ASR
-
-
 def test_cli_sets_polish_off_and_the_single_asr(root, services, capsys):
     assert votype(root, "settings", "set", "polish", "off") == 0
     assert votype(root, "settings", "set", "single-asr", "secondary-asr") == 0
@@ -122,17 +114,6 @@ def test_polish_off_keeps_the_stored_polishing_model(root, services):
     change(root, polish_enabled=True)
 
     assert settings.load(root).polishing_model == "gpt-y"
-
-
-def test_unknown_stored_values_fall_back_to_defaults(root, services):
-    """Downgrade/upgrade safety: a value this version does not know never breaks loading."""
-    change(root, polish_enabled=False)
-    with sqlite3.connect(root.settings_db) as db:
-        db.execute("UPDATE settings SET value = 'later' WHERE key = 'polish'")
-        db.execute("INSERT INTO settings VALUES ('single-asr', 'tertiary-asr', 'now')")
-
-    current = settings.load(root)
-    assert current.polish_enabled and current.single_asr == settings.PRIMARY_ASR
 
 
 # --- the ASR list, built at runtime from GET /v1/models ------------------------------------
@@ -314,63 +295,6 @@ def test_older_csv_headers_get_the_new_columns_appended(root, services, recordin
 # --- the dialog logic shares the store with the CLI ----------------------------------------------
 
 
-def test_dialog_state_shows_polish_flag_and_asr_choices(root, services, api_key_file):
-    votype(root, "settings", "set", "polish", "off")
-    votype(root, "settings", "set", "single-asr", "secondary-asr")
-
-    state = model_picker.fetch_state(root, api_key_file)
-
-    assert not state.polish_enabled
-    assert state.single_asr == settings.SECONDARY_ASR
-    assert [c.label for c in state.asr_choices] == ["sensevoice-small", services[1].base_url]
-    assert state.selected_asr_index == 1
-    assert not state.polishing_model_sensitive
-    assert state.models == ("gpt-x",)  # the stored model list is kept, only greyed out
-
-
-def test_dialog_save_polish_off_is_shown_by_the_cli(root, services, api_key_file, capsys):
-    settings.set_polishing_model(root, "gpt-x", ["gpt-x"])
-    state = model_picker.fetch_state(root, api_key_file)
-
-    model_picker.save(root, state, None, polish_enabled=False, single_asr=settings.SECONDARY_ASR)
-
-    capsys.readouterr()
-    votype(root, "settings", "show")
-    shown = capsys.readouterr().out.splitlines()
-    assert "polish = off" in shown and "single-asr = secondary-asr" in shown
-    assert "polishing-model = gpt-x" in shown
-
-
-def test_dialog_can_turn_polish_off_while_the_endpoint_is_down(root, services, api_key_file, closed_port_url):
-    settings.set_url(root, settings.POLISHING_ENDPOINT, closed_port_url)
-    state = model_picker.fetch_state(root, api_key_file)
-    assert not state.can_save and state.can_save_polish_off
-
-    model_picker.save(root, state, None, polish_enabled=False, single_asr=settings.PRIMARY_ASR)
-
-    assert not settings.load(root).polish_enabled
-
-
-def test_dialog_turning_polish_on_still_checks_the_model(root, services, api_key_file):
-    settings.set_polish(root, False)
-    state = model_picker.fetch_state(root, api_key_file)
-
-    with pytest.raises(settings.UnknownModelError):
-        model_picker.save(root, state, "not-offered", polish_enabled=True, single_asr=settings.PRIMARY_ASR)
-    assert not settings.load(root).polish_enabled  # nothing stored
-
-    model_picker.save(root, state, "gpt-x", polish_enabled=True, single_asr=settings.PRIMARY_ASR)
-    assert settings.load(root).polish_enabled and settings.load(root).polishing_model == "gpt-x"
-
-
-def test_dialog_rejects_an_unknown_single_asr(root, services, api_key_file):
-    state = model_picker.fetch_state(root, api_key_file)
-
-    with pytest.raises(settings.InvalidSettingError):
-        model_picker.save(root, state, None, polish_enabled=False, single_asr="nope")
-    assert settings.load(root).polish_enabled
-
-
 # --- the real converter (libopencc via ctypes; skipped where the library is missing) -------------
 
 
@@ -388,15 +312,6 @@ def test_real_converter_without_the_library_raises_conversion_unavailable(monkey
 
     with pytest.raises(chinese.ConversionUnavailable):
         chinese.to_simplified("這")
-
-
-def test_dialog_texts_name_the_asr_and_the_polish_mode(root):
-    choice = settings.AsrChoice(settings.SECONDARY_ASR, "http://h:1/v1", "http://h:1/v1", error="refused")
-    off = settings.Settings("a", "b", "c", "gpt-x", polish="off", single_asr=settings.SECONDARY_ASR)
-
-    assert model_picker.asr_choice_text(choice) == "http://h:1/v1 (secondary-asr) - unreachable"
-    assert "only secondary-asr" in model_picker.saved_message(off)
-    assert "gpt-x" in model_picker.saved_message(settings.Settings("a", "b", "c", "gpt-x"))
 
 
 def test_polish_off_joins_segment_lines_so_no_enter_is_typed(root, fake_service, recording, api_key_file, capsys):

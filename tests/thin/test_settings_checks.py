@@ -1,7 +1,6 @@
 """Black-box tests for `votype settings ...` without defaults: show, set (every service that is on is
 checked before saving), models, and `transcribe` reading the stored Settings.
 
-New tests next to test_settings_cli.py; see tests/thin/awaiting_approval.py for which old test each replaces.
 """
 
 import csv

@@ -1,6 +1,5 @@
 """The settings store without defaults: everything read from settings.db, saved all at once.
 
-New tests next to test_settings_store.py; see tests/thin/awaiting_approval.py for which old test each replaces.
 """
 
 import sqlite3

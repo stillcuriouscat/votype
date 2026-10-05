@@ -1,7 +1,6 @@
 """The settings page server at the HTTP level: who may talk to it, and what save/models do.
 
-The page in a real browser is covered by the Chinese scenarios in tests/features/. Several tests
-here replace tests of the removed GTK dialog logic; see tests/thin/awaiting_approval.py.
+The page in a real browser is covered by the Chinese scenarios in tests/features/.
 """
 
 import http.client
