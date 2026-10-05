@@ -490,18 +490,21 @@ def test_dead_microphone_is_reported_once_and_types_nothing(start_daemon):
 
 
 def test_recorder_dying_mid_recording_reports_its_error(start_daemon):
-    """The recorder exits on its own while recording: report its exit code and stderr, type nothing."""
+    """The recorder exits on its own while recording: report its exit code and stderr once, and type what
+    it recorded (decision 8a, 2026-10-05; before: nothing was typed)."""
     under_test = start_daemon(recorder_mode="dies")
     assert under_test.send("toggle")["ok"]
     wait_for(lambda: live_recorders(under_test.root) == [])
 
     reply = under_test.send("toggle")
+    under_test.wait_idle()
 
-    assert reply["ok"] is False
-    assert under_test.status() == "idle"
-    assert under_test.typed == []
+    assert reply["ok"] is True and reply["status"] == "processing"
+    assert under_test.typed == ["打好的字。"]
     message = under_test.only_report()
     assert "stopped while recording" in message and "code 3" in message and "device disappeared" in message
+    assert "Recording interrupted" in message
+    assert [row["polished"] for row in training_rows(under_test.root)] == ["打好的字。"]
     toggle_round(start_daemon())  # an unrelated daemon still works: nothing global was left behind
 
 
@@ -664,24 +667,26 @@ def test_many_recordings_leak_no_file_descriptors_or_threads(start_daemon):
     assert under_test.typed == ["打好的字。"] * (MANY_ROUNDS + 1)
 
 
-def test_recorder_failing_as_it_is_stopped_is_reported_once_and_not_processed(start_daemon):
+def test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed(start_daemon):
     """Regression (2026-10-05, bd voice_input-yoh): a recorder that exited with code 3 in the moment the
-    second toggle stopped it was taken for a normal stop, so its failure went unreported and the
-    Recording went through the pipeline (seen as a flaky test_recorder_dying_mid_recording_reports_its_error)."""
+    second toggle stopped it was taken for a normal stop, so its failure went unreported (seen as a flaky
+    test_recorder_dying_mid_recording_reports_its_error). Since decision 8a (2026-10-05) the Recording is
+    typed; the failure must still be reported exactly once."""
     under_test = start_daemon(recorder_mode="dies-on-stop")
     assert under_test.send("toggle")["ok"]
     assert under_test.status() == "recording"
 
     reply = under_test.send("toggle")
+    under_test.wait_idle()
 
-    assert reply["ok"] is False
-    assert under_test.status() == "idle"
-    assert under_test.typed == []
+    assert reply["ok"] is True
+    assert under_test.typed == ["打好的字。"]
     assert len(under_test.notified) == 1, under_test.notified
     message = under_test.notified[0]["message"]
     assert "stopped while recording" in message and "code 3" in message and "device disappeared" in message
+    assert "Recording interrupted" in message
     assert message in (under_test.root / "errors.log").read_text(encoding="utf-8")
-    assert not (under_test.root / "transcriptions.csv").exists()  # the Recording was not processed
+    assert [row["polished"] for row in training_rows(under_test.root)] == ["打好的字。"]  # processed and kept
 
 
 # --- retention ------------------------------------------------------------------
@@ -912,9 +917,8 @@ def test_unwritable_config_root_still_types_and_says_what_was_not_saved(start_da
 
 
 # --- decision 8a (2026-10-05): a Recording interrupted by its recorder is still typed --------
-# Conflicts, awaiting the user's approval (kept unchanged, they fail on this branch):
-#   test_recorder_dying_mid_recording_reports_its_error
-#   test_recorder_failing_as_it_is_stopped_is_reported_once_and_not_processed
+# (the typed case: test_recorder_dying_mid_recording_reports_its_error and
+#  test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed above)
 
 def stop_after_recorder_exit(under_test: DaemonUnderTest) -> dict:
     assert under_test.send("toggle")["ok"]
@@ -922,37 +926,6 @@ def stop_after_recorder_exit(under_test: DaemonUnderTest) -> dict:
     reply = under_test.send("toggle")
     under_test.wait_idle()
     return reply
-
-
-def test_recording_interrupted_by_the_recorder_is_typed_and_reported(start_daemon):
-    """Decision 8a: the recorder exits while recording (microphone unplugged). What it recorded is
-    transcribed and typed, and one notification says the Recording was interrupted and why."""
-    under_test = start_daemon(recorder_mode="dies", polished="录到一半也照样打出来。")
-
-    reply = stop_after_recorder_exit(under_test)
-
-    assert reply["ok"] is True and reply["status"] == "processing"
-    assert under_test.typed == ["录到一半也照样打出来。"]
-    message = under_test.only_report()
-    assert "Recording interrupted" in message
-    assert "code 3" in message and "device disappeared" in message
-    assert [row["polished"] for row in training_rows(under_test.root)] == ["录到一半也照样打出来。"]
-    assert len(list(under_test.root.glob("recording_*.wav"))) == 1
-
-
-def test_recorder_failing_as_it_is_stopped_is_typed_and_reported(start_daemon):
-    """Decision 8a for f754e1f's case: the recorder fails in the moment it is stopped; its file is
-    transcribed and typed, and the failure is reported once."""
-    under_test = start_daemon(recorder_mode="dies-on-stop", polished="停的时候出错也照样打。")
-    assert under_test.send("toggle")["ok"]
-
-    reply = under_test.send("toggle")
-    under_test.wait_idle()
-
-    assert reply["ok"] is True
-    assert under_test.typed == ["停的时候出错也照样打。"]
-    message = under_test.only_report()
-    assert "Recording interrupted" in message and "code 3" in message and "device disappeared" in message
 
 
 def test_recorder_exiting_before_any_audio_types_nothing_and_reports_once(start_daemon):
