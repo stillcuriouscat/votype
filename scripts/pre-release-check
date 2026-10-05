@@ -8,26 +8,30 @@
 # Steps (any failure stops the check; nothing on the host is installed or restarted):
 #   1. the checkout is clean and its packaged sources are the ones DEB was built from
 #   2. sandbox tests (docker-sandbox/run-tests.sh)
-#   3. long Recordings against the real ASR services on this host (tests/real/long_recordings.py):
+#   3. real ASR service contract on this host (tests/real/asr_contract.py, 8040/8050, no Polish
+#      call): the primary text has punctuation, digits and no <|...|> tags; quiet-room Recordings
+#      type nothing
+#   4. long Recordings against the real ASR services on this host (tests/real/long_recordings.py):
 #      37 s and 187 s fixtures and 5/30/60-minute Recordings joined from the Production Training
 #      data (read only) must come back complete and in order; needs 8040/8050, no Polish quota
-#   4. install test in the gate container (tests/gate/desktop_gate.py): the current Production .deb
+#   5. install test in the gate container (tests/gate/desktop_gate.py): the current Production .deb
 #      is installed with `sudo dpkg -i` and its daemon runs as on the user's desktop; then
 #      `sudo dpkg -i DEB` upgrades it (new daemon process, new version, hotkey kept); lintian; the
 #      whole desktop series on the installed system (tray, Super+R with one real Recording played
 #      through the speakers, settings dialog, notifications, recorder failures, paste into a GTK
 #      window and into Google Chrome); `dpkg -r`, `dpkg -P`, and a fresh install
-#   5. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
-#   6. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
+#   6. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
+#   7. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
 #      earlier releases; the last line printed is the install command
 #
 # Env: VOTYPE_PRODUCTION_DEB (the .deb installed before the upgrade; default: the releases
 # directory's .deb of the version dpkg reports installed on this host), VOTYPE_GATE_FIXTURE (the
-# WAV played in step 4), VOTYPE_GATE_REPLAY (JSON list of {"wav", "ref"}; the typed text must match
+# WAV played in step 5), VOTYPE_GATE_REPLAY (JSON list of {"wav", "ref"}; the typed text must match
 # the fixture's ref), VOTYPE_GATE_PLAY_VOLUME (its paplay stream volume, default 65536 = 100%),
-# VOTYPE_LONG_FIXTURES (the directory of step 3's 37 s and 187 s WAVs), VOTYPE_RELEASES_DIR. The
-# only host volume change: the default speaker is at 100% and unmuted while the fixture plays, then
-# its exact volume and mute are restored (voice_input-846.19 notes, "USER DECISION" 2026-10-02).
+# VOTYPE_ASR_CONTRACT_FIXTURES (manifest.json and the Recordings of step 3), VOTYPE_LONG_FIXTURES
+# (the directory of step 4's 37 s and 187 s WAVs), VOTYPE_RELEASES_DIR. The only host volume
+# change: the default speaker is at 100% and unmuted while the fixture plays, then its exact volume
+# and mute are restored (voice_input-846.19 notes, "USER DECISION" 2026-10-02).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,6 +39,7 @@ RELEASES="${VOTYPE_RELEASES_DIR:-$HOME/.local/share/votype-releases}"
 GATE_DIR="$RELEASES/gate"
 FIXTURE="${VOTYPE_GATE_FIXTURE:-$REPO_ROOT/local/fixtures/audio/recording_20260929_153430.wav}"
 REPLAY="${VOTYPE_GATE_REPLAY:-$REPO_ROOT/local/fixtures/e2e_replay.json}"  # holds the fixture's reference text
+ASR_CONTRACT_FIXTURES="${VOTYPE_ASR_CONTRACT_FIXTURES:-$REPO_ROOT/local/fixtures/asr_contract}"
 LONG_FIXTURES="${VOTYPE_LONG_FIXTURES:-$REPO_ROOT/local/fixtures/long}"
 API_KEY_FILE="$HOME/.config/cli-proxy-api/client_api_key"
 HOST_RUNTIME="/run/user/$(id -u)"
@@ -223,6 +228,12 @@ install_test() {
 
 # Runs on the host, where the real ASR services listen. Assembled WAVs and texts are cached in
 # ~/.cache/votype-tests/long-recordings/ (the user's speech; never commit them).
+asr_contract() {
+    [ -f "$ASR_CONTRACT_FIXTURES/manifest.json" ] \
+        || die "no ASR contract fixtures in $ASR_CONTRACT_FIXTURES (set VOTYPE_ASR_CONTRACT_FIXTURES)"
+    (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.asr_contract --fixtures "$ASR_CONTRACT_FIXTURES")
+}
+
 long_recordings() {
     [ -d "$LONG_FIXTURES" ] || die "no long-Recording fixtures in $LONG_FIXTURES (set VOTYPE_LONG_FIXTURES)"
     (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.long_recordings --fixtures "$LONG_FIXTURES")
@@ -253,6 +264,7 @@ run_gate() {
     LOG="$run_dir/gate.log"
     say "pre-release check of $(basename "$deb") (sha256 $sha), log: $LOG"
     run_step sandbox "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
+    run_step asr-contract asr_contract
     run_step long-recordings long_recordings
     run_step install install_test "$deb" "$run_dir/install"
     run_step lifecycle "$REPO_ROOT/scripts/verify-deb-lifecycle.sh"
@@ -281,7 +293,7 @@ run_gate() {
 main() {
     local deb
     case "${1:-}" in
-        -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,34p' "${BASH_SOURCE[0]}"; exit 0 ;;
     esac
     [ "$#" -eq 1 ] || die "usage: scripts/pre-release-check DEB"
     deb="$(realpath "$1")"

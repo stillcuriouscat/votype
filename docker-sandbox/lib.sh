@@ -5,6 +5,7 @@
 #   - non-root user, read-only root filesystem, source mounted read-only
 #   - no network (loopback only), all capabilities dropped, no-new-privileges
 #   - no host home/config mounts; the only writable path is a tmpfs at /tmp
+#   - an init process (--init) reaps orphaned children, so zombies never fill the process limit
 
 SANDBOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SANDBOX_DIR/.." && pwd)"
@@ -46,6 +47,7 @@ sandbox_run() {
     done
     [ "${1:-}" = "--" ] && shift
     docker run --rm \
+        --init \
         --user sandbox \
         --network none \
         --cap-drop=ALL \

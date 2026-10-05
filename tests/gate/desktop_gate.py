@@ -91,6 +91,8 @@ MAX_SMOKE_CER = 0.5
 STARTUP_TIMEOUT_S = 60
 PIPELINE_TIMEOUT_S = 120
 QUOTA_MARKERS = ("429", "usage_limit_reached")
+# cer() ignores punctuation, so a Polish prompt or model that drops it would still pass the smoke.
+CHINESE_PUNCTUATION = re.compile(r"[，。？！、；：]")
 
 
 class Stop(Exception):
@@ -489,6 +491,8 @@ class Gate:
         self.check("real_mic_fixture_text_typed_into_kitty", bool(FIXTURE_REF) and error_rate <= MAX_SMOKE_CER,
                    f"CER={error_rate:.2f} (max {MAX_SMOKE_CER}) typed={r['typed'][:100]!r} "
                    f"recording RMS={wav_rms(Path(row.get('audio_path', '')))}")
+        self.check("real_mic_typed_text_has_chinese_punctuation", bool(CHINESE_PUNCTUATION.search(r["typed"])),
+                   f"typed={r['typed'][:100]!r}")
         self.check("training_row_matches_typed_text",
                    len(r["rows"]) == 1 and "".join(row.get("polished", "").split()) == r["typed"],
                    f"polished={row.get('polished', '')[:80]!r}")

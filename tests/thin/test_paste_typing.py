@@ -23,14 +23,17 @@ shell or Claude Code would get.
 import logging
 import os
 import re
+import shutil
+import signal
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
-from votype.desktop import TERMINAL_WM_CLASSES, XdotoolTyper
+from votype.desktop import TERMINAL_WM_CLASSES, TypingError, XdotoolTyper
 
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
 RECORDER_SCRIPT = Path(__file__).with_name("paste_recorder.py")
@@ -55,8 +58,8 @@ def wait_for(predicate, timeout_s: float = STARTUP_TIMEOUT_S, interval_s: float 
     raise AssertionError(f"condition not met within {timeout_s}s")
 
 
-def x(*argv: str) -> str:
-    return subprocess.run(list(argv), capture_output=True, text=True, timeout=5).stdout.strip()
+def x(*argv: str, env: dict | None = None) -> str:
+    return subprocess.run(list(argv), capture_output=True, text=True, timeout=5, env=env).stdout.strip()
 
 
 @dataclass
@@ -65,16 +68,18 @@ class PrivateDisplay:
     processes: list = field(default_factory=list)
 
     def start(self, argv: list[str]) -> None:
-        """Start an application on this display in its own D-Bus session."""
+        """Start an application on this display in its own D-Bus session and process group, so the
+        bus and the services it activates (dconf-service, xfconfd) end with it."""
         self.processes.append(subprocess.Popen(["dbus-run-session", "--", *argv], env=self.env,
-                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                               start_new_session=True))
 
     def open_focused(self, argv: list[str], title: str) -> str:
         """Start an application, wait for its window and focus it."""
         self.start(argv)
-        window = wait_for(lambda: x("xdotool", "search", "--name", f"^{title}$")).split()[0]
-        x("xdotool", "windowactivate", "--sync", window)
-        wait_for(lambda: x("xdotool", "getactivewindow") == window)
+        window = wait_for(lambda: x("xdotool", "search", "--name", f"^{title}$", env=self.env)).split()[0]
+        x("xdotool", "windowactivate", "--sync", window, env=self.env)
+        wait_for(lambda: x("xdotool", "getactivewindow", env=self.env) == window)
         return window
 
 
@@ -102,25 +107,46 @@ def desktop_env(home: Path, display: str) -> dict:
     return env
 
 
-@pytest.fixture
-def private_display(tmp_path, monkeypatch) -> PrivateDisplay:
+def stop_process_group(process: subprocess.Popen) -> None:
+    """Stop the process and, if it leads its own process group, everything left in that group."""
+    group = os.getpgid(process.pid) if process.poll() is None else None
+    process.terminate()
+    process.wait(timeout=10)
+    if group == process.pid:
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(group, signum)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+
+
+@contextmanager
+def private_display_session(home: Path):
+    """An Xvfb display with a window manager; every process started on it is gone afterwards."""
     read_fd, write_fd = os.pipe()
     xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
                             pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.close(write_fd)
     with os.fdopen(read_fd) as displayfd:
         display = f":{displayfd.readline().strip()}"
-    monkeypatch.setenv("DISPLAY", display)
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
-    private = PrivateDisplay(desktop_env(tmp_path / "desktop-home", display), [xvfb])
+    private = PrivateDisplay(desktop_env(home, display), [xvfb])
     try:
         private.start(["metacity", "--no-composite"])
-        wait_for(lambda: x("xprop", "-root", "_NET_SUPPORTING_WM_CHECK").startswith("_NET_SUPPORTING_WM_CHECK(WINDOW)"))
+        wait_for(lambda: x("xprop", "-root", "_NET_SUPPORTING_WM_CHECK", env=private.env)
+                 .startswith("_NET_SUPPORTING_WM_CHECK(WINDOW)"))
         yield private
     finally:
         for process in reversed(private.processes):  # xclip's selection owners exit with their X server
-            process.terminate()
-            process.wait(timeout=10)
+            stop_process_group(process)
+
+
+@pytest.fixture
+def private_display(tmp_path, monkeypatch) -> PrivateDisplay:
+    with private_display_session(tmp_path / "desktop-home") as private:
+        monkeypatch.setenv("DISPLAY", private.env["DISPLAY"])
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        yield private
 
 
 @pytest.fixture
@@ -239,3 +265,85 @@ def test_kitty_program_without_bracketed_paste_gets_the_plain_text(kitty_termina
 
     assert "typed via kitty send-text" in caplog.text
     assert received_bytes(received) == DICTATION.encode()
+
+
+# Shell metacharacters, quotes, escapes, format directives and markup: typed as is, never interpreted.
+SPECIAL = "echo \"$HOME\" && ls -- '*.txt' | grep `whoami`; 100% \\n {x} <b>&amp;</b> ~!@#^()[]=+?"
+
+
+def test_special_characters_are_pasted_as_is_into_a_gui_window(private_desktop):
+    """Old test_handles_special_characters_in_terminal (2026-01-24): the text reaches the window
+    byte for byte; nothing passes through a shell or an escape-interpreting layer."""
+    XdotoolTyper().type_text(SPECIAL)
+
+    assert wait_for(lambda: private_desktop.typed() == SPECIAL, timeout_s=2.0), private_desktop.typed()
+
+
+def test_special_characters_are_pasted_as_is_into_a_terminal(private_terminal):
+    XdotoolTyper().type_text(SPECIAL)
+
+    assert wait_for(lambda: private_terminal.typed() == SPECIAL, timeout_s=2.0), private_terminal.typed()
+
+
+def test_special_characters_reach_kitty_as_is(kitty_terminal):
+    """`kitty @ send-text --stdin`: no escape interpretation, so backslashes and $ arrive unchanged."""
+    received = kitty_terminal(bracketed_paste=False)
+
+    XdotoolTyper().type_text(SPECIAL)
+
+    assert received_bytes(received) == SPECIAL.encode()
+
+
+def session_processes() -> dict[int, str]:
+    """{pid: state} of every process in this container except the test runner itself."""
+    processes = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and int(entry.name) != os.getpid():
+            try:
+                processes[int(entry.name)] = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                pass
+    return processes
+
+
+def test_private_desktop_leaves_no_process_behind(tmp_path):
+    """Regression (2026-10-05): each private desktop left its session bus services (dbus-daemon,
+    dconf-service, xfconfd) running and its children as zombies (pytest is PID 1 in the sandbox and
+    never reaps orphans). They piled up until the sandbox's process limit made unrelated tests fail
+    at random (`pthread_create failed: Resource temporarily unavailable`)."""
+    before = set(session_processes())
+
+    with private_display_session(tmp_path / "desktop-home") as private:
+        terminal_file = tmp_path / "terminal.txt"
+        private.open_focused(["xfce4-terminal", "--disable-server", "--title", TERMINAL_TITLE, "-x", "sh", "-c",
+                              f"exec cat > '{terminal_file}'"], TERMINAL_TITLE)
+        private.open_focused([SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(tmp_path / "pasted.txt")],
+                             TARGET_TITLE)
+
+    def left_behind() -> dict[int, str]:
+        return {pid: state for pid, state in session_processes().items() if pid not in before}
+
+    try:
+        wait_for(lambda: not left_behind(), timeout_s=5.0)
+    except AssertionError:
+        names = {pid: Path(f"/proc/{pid}/comm").read_text().strip() for pid in left_behind()}
+        pytest.fail(f"left behind (pid: name state): {[(pid, names[pid], state) for pid, state in left_behind().items()]}")
+
+
+@pytest.mark.parametrize("missing", ["xclip", "xdotool"])
+def test_missing_typing_tool_fails_fast_with_a_typing_error(private_desktop, tmp_path, monkeypatch, missing):
+    """Old TestEnvironmentChecks (2026-01-24) and bd e4k ("xclip timed out", 2026-10-02): without a
+    typing tool, typing fails at once with a TypingError naming it, which the daemon reports together
+    with the full text (see test_daemon.py); it never hangs and never types half."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in {"xclip", "xdotool", "xprop"} - {missing}:
+        (bin_dir / tool).symlink_to(shutil.which(tool))
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    started = time.monotonic()
+    with pytest.raises(TypingError, match=f"{missing} is not installed"):
+        XdotoolTyper().type_text(DICTATION)
+
+    assert time.monotonic() - started < MAX_TYPING_S
+    assert private_desktop.typed() == ""

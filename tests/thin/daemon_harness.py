@@ -16,7 +16,10 @@ from pathlib import Path
 from tests.thin.fake_recorder import MODES as RECORDER_MODES
 from votype import daemon, settings
 from votype.config import ConfigRoot
+from votype.desktop import TypingError
 from votype.recorder import SubprocessRecorder
+
+TYPING_FAILURE = "xdotool getactivewindow failed: XGetWindowProperty[_NET_ACTIVE_WINDOW] failed"
 
 
 class FileSink:
@@ -29,13 +32,33 @@ class FileSink:
 
 
 class FakeTyper(FileSink):
-    def __init__(self, path: Path, delay_s: float) -> None:
+    """Records typed text; the first `failures` calls fail like xdotool without a focused window."""
+
+    def __init__(self, path: Path, delay_s: float, failures: int = 0) -> None:
         super().__init__(path)
         self.delay_s = delay_s
+        self.failures = failures
 
     def type_text(self, text: str) -> None:
+        if self.failures > 0:
+            self.failures -= 1
+            raise TypingError(TYPING_FAILURE)
         time.sleep(self.delay_s)  # typing a long text into a window takes time too
         self.append({"text": text})
+
+
+def crashing_first(transcriber: daemon.Transcriber, crashes: int) -> daemon.Transcriber:
+    """The first `crashes` Recordings hit an unexpected bug inside the pipeline."""
+    remaining = crashes
+
+    def transcribe(recording: Path, on_polishing) -> str:
+        nonlocal remaining
+        if remaining > 0:
+            remaining -= 1
+            raise RuntimeError("unexpected bug in the pipeline")
+        return transcriber(recording, on_polishing)
+
+    return transcribe
 
 
 class FakeNotifier(FileSink):
@@ -54,6 +77,8 @@ def main() -> int:
     parser.add_argument("--recorder-mode", choices=RECORDER_MODES, default="tone")
     parser.add_argument("--max-recording-bytes", type=int, default=daemon.MAX_RECORDING_BYTES)
     parser.add_argument("--typing-delay-s", type=float, default=0.0)
+    parser.add_argument("--typing-failures", type=int, default=0)
+    parser.add_argument("--pipeline-crashes", type=int, default=0)
     args = parser.parse_args()
 
     root = ConfigRoot(args.root)
@@ -72,8 +97,8 @@ def main() -> int:
     notifier = FakeNotifier(args.out_dir / "notified.jsonl")
     components = daemon.Components(
         recorder=SubprocessRecorder(recorder_argv),
-        transcriber=daemon.pipeline_transcriber(root, api_key_file, notifier),
-        typer=FakeTyper(args.out_dir / "typed.jsonl", args.typing_delay_s),
+        transcriber=crashing_first(daemon.pipeline_transcriber(root, api_key_file, notifier), args.pipeline_crashes),
+        typer=FakeTyper(args.out_dir / "typed.jsonl", args.typing_delay_s, args.typing_failures),
         notifier=notifier,
         polishing_model=daemon.stored_polishing_model(root),
     )

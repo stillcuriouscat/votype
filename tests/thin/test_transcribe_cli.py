@@ -236,3 +236,26 @@ def test_module_entrypoint_runs_transcribe(services, recording, config_root, api
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "终。"
     assert polishing.requests[0].json()["model"] == "gpt-5.6-terra"  # default Polishing model
+
+
+@pytest.mark.parametrize("samples", [0, 1, 160, 1440, 1600], ids=["0ms", "1-sample", "10ms", "90ms", "100ms"])
+def test_very_short_all_clipping_recording_does_not_crash(services, tmp_path, config_root, api_key_file, capsys,
+                                                         samples):
+    """Old test_trim_clipping.py (eb08904, 2026-03-07): Recordings shorter than the trim window, or made
+    only of clipping, must not crash the startup-clipping trim. Clipping all the way through is kept as is;
+    an empty Recording has no signal."""
+    short = write_wav(tmp_path / f"short_{samples}.wav", square(samples / 16000, 32000))
+    primary, secondary, polishing = services()
+
+    exit_code = run_cli(short, config_root, api_key_file, primary, secondary, polishing)
+
+    captured = capsys.readouterr()
+    if samples == 0:
+        assert exit_code == 1
+        assert "Microphone delivered no signal" in captured.err
+        assert primary.requests == [] and secondary.requests == [] and polishing.requests == []
+    else:
+        assert exit_code == 0, captured.err
+        assert captured.out.strip() == "最终文本。"
+        assert primary.requests[0].multipart_fields()["file"] == short.read_bytes()
+    assert len(read_rows(config_root / "transcriptions.csv")) == 2

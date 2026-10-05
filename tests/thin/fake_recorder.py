@@ -10,6 +10,8 @@ code for a normal stop (1). Modes:
                 fails in the moment it is stopped (it was already exiting, or could not finish the file)
   noisy-stderr  write more to stderr than a pipe buffer holds before writing the WAV
   copy          the WAV given by --source (a known utterance, so real ASR services produce text)
+  empty         a WAV header with no audio (the microphone delivered nothing before the stop)
+  no-file       no file at all (the recorder never got to write one)
 
 Standard library only: the gate also runs this file directly as a stand-in for pw-record.
 """
@@ -30,12 +32,12 @@ DIES_AFTER_S = 0.5  # after the recorder's start check, before the test stops it
 DIES_EXIT_CODE = 3
 STOPPED_EXIT_CODE = 1  # what pw-record (PipeWire 1.0.5) returns after SIGTERM
 NOISY_STDERR_BYTES = 256 * 1024  # several pipe buffers (64 KiB each)
-MODES = ("tone", "zeros", "fail", "dies", "dies-on-stop", "noisy-stderr", "copy")
+MODES = ("tone", "zeros", "fail", "dies", "dies-on-stop", "noisy-stderr", "copy", "empty", "no-file")
 
 
-def write_wav(path: str, amplitude: int) -> None:
+def write_wav(path: str, amplitude: int, seconds: float = SECONDS) -> None:
     samples = array.array("h", (
-        int(amplitude * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE)) for i in range(int(SECONDS * SAMPLE_RATE))
+        int(amplitude * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE)) for i in range(int(seconds * SAMPLE_RATE))
     ))
     with wave.open(path, "wb") as wav:
         wav.setnchannels(1)
@@ -66,7 +68,9 @@ def main() -> int:
         sys.stderr.flush()
     if args.mode == "copy":
         shutil.copyfile(args.source, args.output)
-    else:
+    elif args.mode == "empty":
+        write_wav(args.output, 0, seconds=0)
+    elif args.mode != "no-file":
         write_wav(args.output, 0 if args.mode == "zeros" else 3000)
     if args.mode == "dies":
         time.sleep(DIES_AFTER_S)

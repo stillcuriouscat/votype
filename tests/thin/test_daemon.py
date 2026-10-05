@@ -9,6 +9,7 @@ import csv
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -18,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply
+from tests.thin.conftest import LONG_PRIMARY, FakeService, asr_reply, polish_reply
+from tests.thin.daemon_harness import TYPING_FAILURE
 from votype import __version__, cli, daemon
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -61,6 +63,44 @@ def live_recorders(root: Path) -> list[int]:
     return pids
 
 
+def training_rows(root: Path) -> list[dict]:
+    with open(root / "transcriptions.csv", newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def numbered_text(sentence: str, length: int) -> str:
+    """`length` characters of numbered sentences: any cut, anywhere, changes the text."""
+    text, i = "", 0
+    while len(text) < length:
+        i += 1
+        text += sentence.format(i)
+    return text[:length]
+
+
+def open_fds(pid: int) -> int:
+    return len(os.listdir(f"/proc/{pid}/fd"))
+
+
+def threads(pid: int) -> int:
+    return len(os.listdir(f"/proc/{pid}/task"))
+
+
+def raw_exchange(root: Path, payload: bytes) -> bytes | None:
+    """Send raw bytes to the daemon's socket; its reply, or None if it hung up before replying."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(10)
+        client.connect(daemon.socket_name(root))
+        try:
+            client.sendall(payload)
+            client.shutdown(socket.SHUT_WR)
+            reply = b""
+            while chunk := client.recv(4096):
+                reply += chunk
+        except (BrokenPipeError, ConnectionResetError):
+            return None
+    return reply
+
+
 def read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
@@ -72,6 +112,9 @@ class DaemonUnderTest:
     root: Path
     out_dir: Path
     process: subprocess.Popen
+    primary: FakeService
+    secondary: FakeService
+    polishing: FakeService
 
     def send(self, command: str) -> dict:
         return daemon.send_command(self.root, command)
@@ -90,6 +133,15 @@ class DaemonUnderTest:
     def wait_idle(self) -> None:
         wait_for(lambda: self.status() == "idle")
 
+    def only_report(self) -> str:
+        """The one failure reported so far: urgent, and written to errors.log as well."""
+        notified = self.notified
+        assert len(notified) == 1, notified
+        assert notified[0]["urgent"]
+        message = notified[0]["message"]
+        assert message in (self.root / "errors.log").read_text(encoding="utf-8")
+        return message
+
 
 @pytest.fixture
 def start_daemon(fake_service, tmp_path):
@@ -99,7 +151,7 @@ def start_daemon(fake_service, tmp_path):
 
     def start(root=None, *, primary_reply=None, secondary_reply=None, polished="打好的字。", primary_delay_s=0.0,
               polish_delay_s=0.0, typing_delay_s=0.0, recorder_mode="tone", max_recording_bytes=None,
-              expect_ready=True):
+              typing_failures=0, pipeline_crashes=0, expect_ready=True):
         root = root or tmp_path / f"root-{len(processes)}"
         out_dir = tmp_path / f"out-{len(processes)}"
         out_dir.mkdir()
@@ -109,13 +161,14 @@ def start_daemon(fake_service, tmp_path):
         argv = [sys.executable, "-m", "tests.thin.daemon_harness", "--root", str(root),
                 "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
                 "--polishing-endpoint", polishing.base_url, "--out-dir", str(out_dir)]
-        argv += ["--recorder-mode", recorder_mode, "--typing-delay-s", str(typing_delay_s)]
+        argv += ["--recorder-mode", recorder_mode, "--typing-delay-s", str(typing_delay_s),
+                 "--typing-failures", str(typing_failures), "--pipeline-crashes", str(pipeline_crashes)]
         if max_recording_bytes is not None:
             argv += ["--max-recording-bytes", str(max_recording_bytes)]
         process = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         processes.append(process)
         roots.append(root)
-        under_test = DaemonUnderTest(root, out_dir, process)
+        under_test = DaemonUnderTest(root, out_dir, process, primary, secondary, polishing)
         if expect_ready:
             wait_for(lambda: process.stdout.readline().strip() == "ready", timeout=STARTUP_TIMEOUT_S)
         return under_test
@@ -408,8 +461,7 @@ def test_short_transcript_types_primary_without_polish(start_daemon):
 
     assert under_test.typed == ["好的，可以。"]
     assert under_test.notified == []
-    with open(under_test.root / "transcriptions.csv", newline="", encoding="utf-8") as f:
-        row = list(csv.DictReader(f))[0]
+    row = training_rows(under_test.root)[0]
     assert (row["secondary_asr"], row["post_processor"], row["polish"]) == ("Okay, that works for me.", "", "short")
 
 
@@ -447,12 +499,168 @@ def test_recorder_dying_mid_recording_reports_its_error(start_daemon):
     assert reply["ok"] is False
     assert under_test.status() == "idle"
     assert under_test.typed == []
-    assert len(under_test.notified) == 1, under_test.notified
-    message = under_test.notified[0]["message"]
+    message = under_test.only_report()
     assert "stopped while recording" in message and "code 3" in message and "device disappeared" in message
-    assert under_test.notified[0]["urgent"]
-    assert message in (under_test.root / "errors.log").read_text(encoding="utf-8")
     toggle_round(start_daemon())  # an unrelated daemon still works: nothing global was left behind
+
+
+def test_typing_failure_reports_the_full_text_and_the_next_recording_works(start_daemon):
+    """Regression (Production errors.log 2026-10-04 17:25:53, "Could not type the text (xdotool
+    getactivewindow failed ...)"): the text that could not be typed must not be lost. The one
+    notification and errors.log carry it in full, the CSV keeps it, and the next Recording is typed."""
+    polished = "这句话没能打进窗口，但它的全文必须出现在通知、错误日志和训练数据里。"
+    under_test = start_daemon(polished=polished, typing_failures=1)
+
+    toggle_round(under_test)
+
+    assert under_test.typed == []
+    message = under_test.only_report()
+    assert "Could not type the text" in message and TYPING_FAILURE in message and polished in message
+    assert [row["polished"] for row in training_rows(under_test.root)] == [polished]
+    toggle_round(under_test)
+    assert under_test.typed == [polished]
+
+
+@pytest.mark.parametrize("recorder_mode", ["empty", "no-file"])
+def test_empty_or_missing_recording_is_reported_and_types_nothing(start_daemon, recorder_mode):
+    """The recorder left a WAV header with no audio, or no file at all: say so once, call no service."""
+    under_test = start_daemon(recorder_mode=recorder_mode)
+
+    toggle_round(under_test)
+
+    assert under_test.typed == []
+    assert "Recording is empty" in under_test.only_report()
+    assert under_test.primary.requests == [] and under_test.secondary.requests == []
+    assert under_test.polishing.requests == []
+
+
+def test_unexpected_pipeline_error_is_reported_once_and_the_next_recording_works(start_daemon):
+    """The last guard in Daemon._process (old: BT#6 "all error paths reset to idle", 2026-03-19): an
+    unexpected bug anywhere in the pipeline must not leave the daemon in processing, where every
+    later hotkey press is refused with "Still processing". Reported like every failure (R3):
+    one notification and errors.log."""
+    under_test = start_daemon(pipeline_crashes=1)
+
+    toggle_round(under_test)
+
+    assert under_test.typed == []
+    message = under_test.only_report()
+    assert "Internal error" in message and "unexpected bug in the pipeline" in message
+    toggle_round(under_test)
+    assert under_test.typed == ["打好的字。"]
+
+
+def test_previous_secondary_text_never_reaches_the_next_polish_request(start_daemon):
+    """Regression (d371c79, 2026-03-13): when the secondary ASR service failed, the previous
+    Recording's secondary text was merged into the next one."""
+    secondary_replies = iter([(200, {"text": "first english"}), (500, {"error": "down"})])
+    under_test = start_daemon(secondary_reply=lambda _request: next(secondary_replies))
+
+    toggle_round(under_test)
+    toggle_round(under_test)
+
+    first, second = (request.json()["messages"][1]["content"] for request in under_test.polishing.requests)
+    assert first == f"Chinese ASR: {LONG_PRIMARY}\nEnglish ASR: first english"
+    assert second == f"Chinese ASR: {LONG_PRIMARY}"
+    assert under_test.typed == ["打好的字。"] * 2
+
+
+def test_long_text_is_polished_typed_and_stored_in_full(start_daemon):
+    """Regression (51c32fd, 2026-03-13): a max_text_len of 200 silently skipped Polish for long speech;
+    (a3i, 2026-04-14): logs cut at 120 characters hid the cause. Lengths of the a3i incident: primary
+    2250, secondary 2373, polished about 2000 characters."""
+    primary = numbered_text("这是第{}句很长的主识别文本，", 2250)
+    secondary = numbered_text("This is English sentence number {}. ", 2373)
+    polished = numbered_text("这是润色后的第{}句。", 2000)
+    under_test = start_daemon(primary_reply=asr_reply(primary), secondary_reply=asr_reply(secondary),
+                              polished=polished)
+
+    toggle_round(under_test)
+
+    assert len(under_test.polishing.requests) == 1
+    user = under_test.polishing.requests[0].json()["messages"][1]["content"]
+    assert user == f"Chinese ASR: {primary}\nEnglish ASR: {secondary.strip()}"
+    assert under_test.typed == [polished]
+    row = training_rows(under_test.root)[0]
+    assert (row["primary_asr"], row["secondary_asr"], row["polished"]) == (primary, secondary.strip(), polished)
+    assert under_test.notified == []
+
+
+# --- robustness -------------------------------------------------------------------
+
+@pytest.mark.parametrize("payload", [
+    b"not json\n",
+    b"\xff\xfe garbage\n",
+    b"[1, 2]\n",
+    b'"toggle"\n',
+    b'{"command": null}\n',
+    b"\n",
+    b"x" * 100_000,  # a line far longer than a request may be, never terminated
+], ids=["not-json", "invalid-utf8", "json-list", "json-string", "null-command", "empty-line", "huge-line"])
+def test_malformed_request_is_refused_and_the_daemon_keeps_working(start_daemon, payload):
+    """Old BT#9 (2026-03-19): a garbled request (say, from an older CLI during an upgrade) gets an
+    error reply and never takes the daemon down."""
+    under_test = start_daemon()
+
+    reply = raw_exchange(under_test.root, payload)
+
+    if reply is not None:  # the daemon may hang up on a huge request before reading all of it
+        assert json.loads(reply)["ok"] is False
+    assert under_test.process.poll() is None
+    assert under_test.status() == "idle"
+    toggle_round(under_test)
+    assert under_test.typed == ["打好的字。"]
+
+
+def test_a_client_that_sends_nothing_does_not_block_the_hotkey(start_daemon):
+    under_test = start_daemon()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as silent:
+        silent.connect(daemon.socket_name(under_test.root))
+
+        started = time.monotonic()
+        reply = under_test.send("toggle")
+        took = time.monotonic() - started
+
+    assert reply["ok"] and reply["status"] == "recording"
+    assert took < 1.0, f"toggle took {took:.2f}s behind a silent client"
+
+
+def test_hotkey_and_status_answer_promptly(start_daemon):
+    """Old TestPerformance::test_ping_response_time: the hotkey must feel instant."""
+    under_test = start_daemon()
+
+    timings = {}
+    for name, command in (("status", "status"), ("start", "toggle"), ("stop", "toggle")):
+        started = time.monotonic()
+        assert under_test.send(command)["ok"]
+        timings[name] = time.monotonic() - started
+    under_test.wait_idle()
+
+    assert timings["status"] < 0.2 and timings["start"] < 1.0 and timings["stop"] < 1.0, timings
+
+
+MANY_ROUNDS = 15
+
+
+def test_many_recordings_leak_no_file_descriptors_or_threads(start_daemon):
+    """Old TestPerformance::test_repeated_toggle_no_memory_leak: every Recording starts a recorder
+    process, a pipeline thread, HTTP connections and files; a daemon that runs for weeks gives all
+    of them back."""
+    under_test = start_daemon()
+    pid = under_test.process.pid
+    toggle_round(under_test)  # lazily created state (sqlite, thread pools) exists from here on
+    time.sleep(0.5)
+    fds_before, threads_before = open_fds(pid), threads(pid)
+
+    for _ in range(MANY_ROUNDS):
+        toggle_round(under_test)
+
+    try:
+        wait_for(lambda: open_fds(pid) <= fds_before + 2 and threads(pid) <= threads_before + 2, timeout=5)
+    except AssertionError:
+        pytest.fail(f"after {MANY_ROUNDS} Recordings: fds {fds_before} -> {open_fds(pid)}, "
+                    f"threads {threads_before} -> {threads(pid)}")
+    assert under_test.typed == ["打好的字。"] * (MANY_ROUNDS + 1)
 
 
 def test_recorder_failing_as_it_is_stopped_is_reported_once_and_not_processed(start_daemon):
@@ -554,3 +762,23 @@ def test_cli_toggle_without_daemon_is_clear(tmp_path, capsys):
 
     assert exit_code == 1
     assert "not running" in capsys.readouterr().err
+
+
+def test_hung_daemon_gives_a_clear_answer_instead_of_hanging(tmp_path):
+    """Old test_daemon_not_responsive (2026-03-19): a daemon that accepts connections but never
+    answers. `status` and `toggle` give up after the client timeout and say so."""
+    root = tmp_path / "hung"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hung:
+        hung.bind(daemon.socket_name(root))
+        hung.listen()  # connections queue up; nobody ever accepts or answers them
+        started = time.monotonic()
+        clients = {command: subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), command],
+                                             cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                   for command in ("status", "toggle")}
+        for command, client in clients.items():
+            out, err = client.communicate(timeout=30)
+            took = time.monotonic() - started
+
+            assert client.returncode == 1, command
+            assert took < daemon.CLIENT_TIMEOUT_S + 3, f"{command} took {took:.1f}s"
+            assert "not responding" in out + err, (command, out, err)

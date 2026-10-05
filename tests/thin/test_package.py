@@ -1,5 +1,6 @@
 """The .deb package: built by scripts/build-deb.sh, inspected and run without installing it."""
 
+import ast
 import os
 import stat
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from votype import __version__
+from votype.daemon import Status
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-deb.sh"
@@ -117,6 +119,37 @@ def test_systemd_unit_runs_the_installed_command(extracted):
 
     assert "ExecStart=/usr/bin/votype daemon" in unit
     assert "WantedBy=graphical-session.target" in unit
+
+
+def test_systemd_restarts_the_daemon_after_a_crash(extracted):
+    """A daemon killed by a crash (or kill -9) comes back by itself, so the hotkey keeps working.
+    The pre-release check proves it on the installed system (kill -9 -> new MainPID -> Super+R)."""
+    unit = (extracted / "usr" / "lib" / "systemd" / "user" / "votype.service").read_text()
+
+    assert "Restart=on-failure" in unit
+    assert "RestartSec=" in unit
+
+
+def tray_icons() -> dict[str, str]:
+    """tray.ICONS as {Status member name: icon name}, read from the source (the sandbox has no gi)."""
+    tree = ast.parse((REPO_ROOT / "votype" / "tray.py").read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "ICONS" for t in node.targets):
+            return {key.attr: value.elts[0].value for key, value in zip(node.value.keys, node.value.values)}
+    raise AssertionError("ICONS not found in votype/tray.py")
+
+
+def test_every_status_has_a_tray_icon_in_the_package(deb):
+    """Old TestTrayIconStatus::test_icon_state_transitions: recording, processing and polishing each
+    show their own icon. A new Status without an icon, or an icon file missing from the package,
+    would leave the tray stuck on the previous icon."""
+    icons = tray_icons()
+    shipped = listing(deb)
+
+    assert set(icons) == {status.name for status in Status}
+    assert len(set(icons.values())) == len(Status)
+    for icon in icons.values():
+        assert f"/usr/share/votype/votype/resources/icons/{icon}.svg" in shipped, icon
 
 
 def test_launcher_finds_the_package_next_to_itself(extracted):
