@@ -61,6 +61,10 @@ the clipboard paste; ASR text typed without Polish is joined into one line.
   the user's decision); a Polish output longer than 2048 bytes reaches Kitty as several pastes (bd
   voice_input-8x3, awaiting the user's decision).
 
+- When the recorder stops in the middle of a Recording (for example the microphone is unplugged), what was
+  recorded so far is transcribed and typed as usual, and one notification says the Recording was
+  interrupted (user, 2026-10-05, Q8 a; a change from the Legacy version, which typed nothing).
+
 ## R4. Text reaches every kind of window
 
 Dictation is typed into the focused window: Kitty, other terminals, browsers (Chrome) and other GUI
