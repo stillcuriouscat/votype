@@ -51,6 +51,8 @@ RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,shari
 # The desktop user has a uid of its own (61003, not the host user's): per-uid kernel limits such
 # as inotify instances are counted per uid across all containers and the host, so a busy host
 # desktop would otherwise stop the container's user manager. The host audio sockets accept any uid.
+# The base image's /usr/sbin/policy-rc.d (exit 101) stops packages from starting services; a real
+# desktop has none, and the .deb's maintainer scripts must restart the daemon as they would there.
 RUN systemctl mask getty.target console-getty.service systemd-udevd.service systemd-udev-trigger.service \
         systemd-modules-load.service sys-kernel-debug.mount sys-kernel-tracing.mount \
     && systemctl --global mask pipewire.socket pipewire.service pipewire-pulse.socket pipewire-pulse.service \
@@ -58,7 +60,8 @@ RUN systemctl mask getty.target console-getty.service systemd-udevd.service syst
     && useradd --create-home --uid 61003 --shell /bin/bash tester \
     && echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/gate-tester \
     && chmod 0440 /etc/sudoers.d/gate-tester \
-    && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester
+    && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester \
+    && rm -f /usr/sbin/policy-rc.d
 
 COPY gate/image/ /
 # scripts/pre-release-check writes the Polishing endpoint key to /run/secrets/polish_api_key
