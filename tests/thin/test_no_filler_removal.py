@@ -10,14 +10,14 @@ import csv
 
 import pytest
 
-from tests.thin.conftest import asr_reply, polish_reply
+from tests.thin.conftest import asr_reply, polish_reply, store, store_services
 from votype import cli, settings
-from votype.config import ConfigRoot
 
 POLISHED = "润色后的文本。"
 
 
 def run_cli(recording, config_root, api_key_file, primary, secondary, polishing):
+    store_services(config_root, primary.base_url, secondary.base_url, polishing.base_url, api_key_file)
     return cli.main([
         "--root", str(config_root), "transcribe", str(recording),
         "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
@@ -72,7 +72,7 @@ def test_polish_failure_types_the_primary_text_with_its_fillers(fake_service, re
 
 def test_polish_off_types_the_single_asr_text_with_its_fillers(fake_service, recording, config_root, api_key_file,
                                                                capsys):
-    settings.set_polish(ConfigRoot(config_root), False)
+    store(config_root, settings.Settings(primary_asr="http://127.0.0.1:1/v1"))  # Polish off
 
     exit_code = run_cli(recording, config_root, api_key_file, fake_service(asr_reply("嗯，我們就是說今天開會。")),
                         fake_service(asr_reply("unused")), fake_service(polish_reply(POLISHED)))

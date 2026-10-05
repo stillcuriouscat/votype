@@ -19,9 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, FakeService, asr_reply, polish_reply
+from tests.thin.conftest import LONG_PRIMARY, FakeService, asr_reply, polish_reply, store
 from tests.thin.daemon_harness import TYPING_FAILURE
-from votype import __version__, cli, daemon
+from votype import __version__, cli, daemon, settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STARTUP_TIMEOUT_S = 10.0
@@ -151,7 +151,8 @@ def start_daemon(fake_service, tmp_path):
 
     def start(root=None, *, primary_reply=None, secondary_reply=None, polished="打好的字。", primary_delay_s=0.0,
               polish_delay_s=0.0, typing_delay_s=0.0, recorder_mode="tone", max_recording_bytes=None,
-              typing_failures=0, pipeline_crashes=0, installed_recorder=False, extra_env=None, expect_ready=True):
+              typing_failures=0, pipeline_crashes=0, installed_recorder=False, extra_env=None, expect_ready=True,
+              no_settings=False):
         root = root or tmp_path / f"root-{len(processes)}"
         out_dir = tmp_path / f"out-{len(processes)}"
         out_dir.mkdir()
@@ -163,6 +164,8 @@ def start_daemon(fake_service, tmp_path):
                 "--polishing-endpoint", polishing.base_url, "--out-dir", str(out_dir)]
         argv += ["--recorder-mode", recorder_mode, "--typing-delay-s", str(typing_delay_s),
                  "--typing-failures", str(typing_failures), "--pipeline-crashes", str(pipeline_crashes)]
+        if no_settings:
+            argv.append("--no-settings")
         if max_recording_bytes is not None:
             argv += ["--max-recording-bytes", str(max_recording_bytes)]
         if installed_recorder:
@@ -730,6 +733,20 @@ def test_cli_status_and_toggle(start_daemon, capsys):
     assert under_test.status() == "recording"
 
 
+def test_toggle_before_setup_notifies_once_and_records_nothing(start_daemon):
+    """A fresh install: the daemon runs, Super+R says to run Setup and starts no Recording."""
+    under_test = start_daemon(no_settings=True)
+
+    reply = under_test.send("toggle")
+
+    assert not reply["ok"] and "votype setup" in reply["message"]
+    assert under_test.status() == "idle"
+    assert under_test.notified == [{"message": "Votype is not set up: run `votype setup` first.", "urgent": True}]
+    assert live_recorders(under_test.root) == []
+    assert list(under_test.root.glob("*.wav")) == []
+    assert under_test.send("status")["polishing_model"] == "not set up"
+
+
 def test_cli_status_flags_a_daemon_that_reports_no_version(tmp_path, capsys):
     """A daemon from before version reporting (2.0.0~git20261002152536.f3632e2) replies without "version"."""
     root = tmp_path / "old-daemon"
@@ -757,6 +774,8 @@ def test_cli_status_flags_a_daemon_that_reports_no_version(tmp_path, capsys):
 
 
 def test_cli_status_without_daemon_is_clear(tmp_path, capsys):
+    store(tmp_path / "nobody-home", settings.Settings(primary_asr="http://127.0.0.1:1/v1",
+                                                      polishing_model="gpt-5.6-terra"))
     exit_code = cli.main(["--root", str(tmp_path / "nobody-home"), "status"])
 
     out = capsys.readouterr().out

@@ -13,7 +13,7 @@ import csv
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply
+from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply, store, store_services
 from tests.thin.test_daemon import start_daemon, toggle_round  # noqa: F401 - start_daemon is a fixture
 from votype import cli, settings, training_data
 from votype.config import ConfigRoot
@@ -37,6 +37,7 @@ def assert_took(value: str, at_least_s: float) -> None:
 
 
 def run_cli(recording, config_root, api_key_file, primary, secondary, polishing):
+    store_services(config_root, primary.base_url, secondary.base_url, polishing.base_url, api_key_file)
     return cli.main([
         "--root", str(config_root), "transcribe", str(recording),
         "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
@@ -98,10 +99,8 @@ def test_polish_off_times_only_the_single_asr(fake_service, recording, config_ro
     root = ConfigRoot(config_root)
     primary = fake_service(asr_reply("主识别文本。"), delay_s=0.3)
     secondary = fake_service(asr_reply("副识别文本。"), delay_s=0.3)
-    settings.set_url(root, settings.PRIMARY_ASR, primary.base_url)
-    settings.set_url(root, settings.SECONDARY_ASR, secondary.base_url)
-    settings.set_choice(root, settings.POLISH, "off")
-    settings.set_choice(root, settings.SINGLE_ASR, single_asr)
+    store(root, settings.Settings(primary_asr=primary.base_url, secondary_asr=secondary.base_url,
+                                  secondary_asr_on=True, single_asr=single_asr))  # Polish off
 
     assert cli.main(["--root", str(config_root), "transcribe", str(recording)]) == 0
 

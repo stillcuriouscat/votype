@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.thin.fake_recorder import STOPPED_EXIT_CODE
-from votype import daemon, recordings
+from votype import daemon, recordings, settings
 from votype.config import ConfigRoot, PRODUCTION_CONFIG_ROOT
 from votype.daemon import Status
 from votype.recorder import RecorderError, SubprocessRecorder
@@ -158,7 +158,8 @@ def test_status_sequence_of_one_recording(tmp_path, polish_enabled, expected):
             seen_when_typing.append(list(seen))
 
     components = daemon.Components(recorder=InstantRecorder(), transcriber=transcriber, typer=Typer(),
-                                   notifier=None, polishing_model=lambda: "test-model")
+                                   notifier=None,
+                                   load_settings=lambda: settings.Settings(primary_asr="http://127.0.0.1:1/v1"))
     core = daemon.Daemon(ConfigRoot(tmp_path), components)
     core.add_status_listener(on_status)
 

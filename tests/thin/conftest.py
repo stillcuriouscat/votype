@@ -17,12 +17,15 @@ import sys
 import threading
 import time
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
 import pytest
+
+from votype import settings
+from votype.config import ConfigRoot
 
 SAMPLE_RATE = 16000
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
@@ -228,3 +231,28 @@ def path_with(tmp_path, monkeypatch):
         monkeypatch.setenv("PATH", os.pathsep.join(str(d) for d in (*dirs, python_bin)))
 
     return use
+
+
+def all_on(primary: str, secondary: str, polishing: str, api_key_file, model: str = "test-model",
+           **fields) -> settings.Settings:
+    """Settings with the primary, the secondary and the Polishing endpoint on (Phoneme service off)."""
+    return replace(settings.Settings(
+        primary_asr=primary, secondary_asr=secondary, secondary_asr_on=True,
+        polishing_endpoint=polishing, polish_enabled=True, polishing_model=model,
+        api_key_file=str(api_key_file),
+    ), **fields)
+
+
+def store(root, current: settings.Settings) -> settings.Settings:
+    """Store Settings directly, skipping the service checks (tests set up their fakes this way)."""
+    return settings.save(root if isinstance(root, ConfigRoot) else ConfigRoot(Path(root)), current)
+
+
+def store_services(root, primary: str, secondary: str, polishing: str, api_key_file,
+                   model: str = "test-model") -> settings.Settings:
+    """Store the three services as on (what a test passes as flags), keeping a Polish switch and a single
+    ASR the test stored before."""
+    root = root if isinstance(root, ConfigRoot) else ConfigRoot(Path(root))
+    before = settings.load(root)
+    keep = {} if before is None else {"polish_enabled": before.polish_enabled, "single_asr": before.single_asr}
+    return store(root, all_on(primary, secondary, polishing, api_key_file, model, **keep))

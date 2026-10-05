@@ -1,4 +1,4 @@
-"""Config root, channel and default settings.
+"""Config root and channel. Settings (service addresses and the rest) live in <root>/settings.db.
 
 Every file Votype writes lives under one config root. Only the installed
 package (code under /usr/share/votype) is Production and defaults to the
@@ -17,14 +17,6 @@ PRODUCTION_CONFIG_ROOT = Path("~/.config/voice-input")
 PRODUCT_NAME = "Votype"
 INSTALLED_PACKAGE_DIR = Path("/usr/share/votype")
 PACKAGE_DIR = Path(__file__).resolve().parent
-
-DEFAULT_PRIMARY_ASR_URL = "http://127.0.0.1:8040/v1"
-DEFAULT_PRIMARY_ASR_MODEL = "sensevoice-small"
-DEFAULT_SECONDARY_ASR_URL = "http://127.0.0.1:8050/v1"
-DEFAULT_SECONDARY_ASR_MODEL = "small"
-DEFAULT_POLISHING_ENDPOINT = "http://127.0.0.1:8317/v1"
-DEFAULT_POLISHING_MODEL = "gpt-5.6-terra"
-DEFAULT_API_KEY_FILE = Path("~/.config/cli-proxy-api/client_api_key")
 
 
 class ProductionRootRefused(ValueError):
@@ -95,7 +87,7 @@ class ConfigRoot:
         return PRODUCT_NAME if self.channel == "production" else f"{PRODUCT_NAME} (dev)"
 
 
-def read_api_key(path: Path) -> str:
+def read_api_key(path: Path | str) -> str:
     """The Polishing endpoint API key from its file. Never print it."""
     key = Path(path).expanduser().read_text(encoding="utf-8").strip()
     if not key:

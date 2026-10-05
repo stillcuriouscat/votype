@@ -112,8 +112,8 @@ class Components:
     transcriber: Transcriber
     typer: Typer
     notifier: Notifier
-    polishing_model: Callable[[], str]
-    check_settings: Callable[[], object] = lambda: None  # raises settings.SettingsDamaged: refuse to record
+    load_settings: Callable[[], settings.Settings | None]
+    settings_page_url: str | None = None  # served by votype.settings_page; None when not running
 
 
 def holds_audio(path: Path) -> bool:
@@ -127,28 +127,24 @@ def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, .
                     secrets=secrets)
 
 
-def pipeline_transcriber(root: ConfigRoot, api_key_file: Path, notifier: Notifier) -> Transcriber:
+def pipeline_transcriber(root: ConfigRoot, api_key_file: Path | str | None, notifier: Notifier) -> Transcriber:
     """The real pipeline. Settings and the API key are read per Recording, so changes apply to the next one.
+
+    `api_key_file` (`votype daemon --api-key-file`), when given, replaces the stored key file.
 
     The pipeline reports its own failures and types only when there is a final text.
     """
 
     def transcribe(recording: Path, on_polishing: Callable[[], None], type_text: Callable[[str], None]) -> None:
         current = settings.load(root)
+        if current is None:
+            raise ValueError(settings.SETUP_HINT)
         pipeline_settings = pipeline.settings_from(current, api_key_file)
         reporter = failure_reporter(root, notifier, secrets=(pipeline_settings.polishing.api_key,))
         pipeline.run(recording, pipeline_settings, root, reporter=reporter, on_polishing=on_polishing,
                      type_text=type_text)
 
     return transcribe
-
-
-def stored_polishing_model(root: ConfigRoot) -> Callable[[], str]:
-    return lambda: settings.load(root).polishing_model
-
-
-def stored_settings_check(root: ConfigRoot) -> Callable[[], object]:
-    return lambda: settings.load(root)
 
 
 # --- starting a daemon (the hotkey with no daemon, or a hung one) -------------------
@@ -390,13 +386,15 @@ class Daemon:
             return self.stop()
         if command == "status":
             return self.status()
+        if command == "settings-page":
+            return self.settings_page()
         return {"ok": False, "message": f"unknown command: {command!r}"}
 
     def status(self) -> dict:
         with self._lock:
             status, active = self._status, self._active
         try:
-            model = self._components.polishing_model()
+            model = settings.polishing_model_text(self._components.load_settings())
         except (sqlite3.Error, OSError) as exc:
             model = f"unknown ({exc})"
         return {
@@ -408,6 +406,12 @@ class Daemon:
             "root": str(self.root.path),
             "channel": self.root.channel,
         }
+
+    def settings_page(self) -> dict:
+        url = self._components.settings_page_url
+        if url is None:
+            return {"ok": False, "message": "this daemon does not serve the settings page"}
+        return {"ok": True, "url": url}
 
     def toggle(self) -> dict:
         with self._lock:
@@ -443,6 +447,17 @@ class Daemon:
         self._components.notifier.notify(message, urgent=True)
         return {"ok": False, "status": self._status.value, "message": message}
 
+    def _settings_refusal(self) -> str | None:
+        """Why nothing can be recorded, already told to the user: no Settings yet (before Setup), or a
+        settings database that cannot be read (reported: notification + errors.log). None to record."""
+        try:
+            if self._components.load_settings() is not None:
+                return None
+        except (sqlite3.Error, OSError) as exc:
+            return failure_reporter(self.root, self._components.notifier).report(f"{exc}. Not recording.")
+        self._components.notifier.notify(settings.SETUP_HINT, urgent=True)
+        return settings.SETUP_HINT
+
     def shutdown(self) -> None:
         """Stop a running recorder so it never outlives the daemon."""
         with self._lock:
@@ -464,11 +479,9 @@ class Daemon:
             self._set_status_locked(status)
 
     def _start_locked(self) -> dict:
-        try:
-            self._components.check_settings()
-        except settings.SettingsDamaged as exc:
-            message = failure_reporter(self.root, self._components.notifier).report(f"{exc}. Not recording.")
-            return {"ok": False, "status": self._status.value, "message": message}
+        refusal = self._settings_refusal()
+        if refusal is not None:
+            return {"ok": False, "status": self._status.value, "message": refusal}
         path, unsaved = self._new_recording_file()
         try:
             self._active = self._components.recorder.start(path)

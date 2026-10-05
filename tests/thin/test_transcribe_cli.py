@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply, square, tone, write_wav
+from tests.thin.conftest import LONG_PRIMARY, all_on, asr_reply, polish_reply, square, store, tone, write_wav
 from votype import cli
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +34,7 @@ def services(fake_service):
 
 
 def run_cli(recording, config_root, api_key_file, primary, secondary, polishing, model="test-model"):
+    store(config_root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file, model))
     return cli.main([
         "--root", str(config_root),
         "transcribe", str(recording),
@@ -250,6 +251,8 @@ def test_missing_recording_exits_non_zero(services, tmp_path, config_root, api_k
 
 def test_module_entrypoint_runs_transcribe(services, recording, config_root, api_key_file):
     primary, secondary, polishing = services(polished="终。")
+    store(config_root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file,
+                              "gpt-5.6-terra"))
 
     result = subprocess.run(
         [sys.executable, "-m", "votype", "--root", str(config_root),

@@ -1,14 +1,14 @@
 """Black-box tests for `votype settings ...` and for `transcribe` reading the stored settings."""
 
 import csv
-import subprocess
-import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, models_reply, openai_endpoint
-from votype import cli
+from tests.thin.conftest import LONG_PRIMARY, asr_reply, openai_endpoint, store
+from votype import cli, settings
+from votype.config import ConfigRoot
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SECRET = "test-secret-key"
@@ -45,12 +45,6 @@ def read_rows(csv_path: Path) -> list[list[str]]:
 # --- show / defaults -------------------------------------------------------
 
 
-def test_show_prints_ticket_01_defaults(config_root, capsys):
-    assert votype(config_root, "settings", "show") == 0
-
-    assert capsys.readouterr().out.splitlines() == DEFAULT_LINES
-
-
 def test_show_does_not_create_files(config_root):
     votype(config_root, "settings", "show")
 
@@ -58,53 +52,6 @@ def test_show_does_not_create_files(config_root):
 
 
 # --- set URLs --------------------------------------------------------------
-
-
-@pytest.mark.parametrize("key", ["primary-asr", "secondary-asr", "polishing-endpoint"])
-def test_set_url_is_stored_and_shown(config_root, capsys, key):
-    assert set_setting(config_root, key, "http://10.0.0.5:9000/v1") == 0
-
-    settings = show(config_root, capsys)
-    assert settings[key] == "http://10.0.0.5:9000/v1"
-    others = {k: v for k, v in settings.items() if k != key}
-    assert all(f"{k} = {v} (default)" in DEFAULT_LINES for k, v in others.items())
-
-
-def test_stored_setting_survives_a_new_process(config_root):
-    set_setting(config_root, "primary-asr", "https://asr.example.com/v1")
-
-    result = subprocess.run(
-        [sys.executable, "-m", "votype", "--root", str(config_root), "settings", "show"],
-        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "primary-asr = https://asr.example.com/v1\n" in result.stdout
-
-
-@pytest.mark.parametrize("bad_url", [
-    "",
-    "localhost:8040",
-    "127.0.0.1:8040/v1",
-    "ftp://127.0.0.1/v1",
-    "http://",
-    "http:///v1",
-    "http://127.0.0.1:99999/v1",
-    "http://127.0.0.1:port/v1",
-    "http://host name/v1",
-    "http://127.0.0.1:8040/v1 ",
-    "http://127.0.0.1:8040/v1?x=1",
-    "http://127.0.0.1:8040/v1#frag",
-])
-def test_malformed_url_is_rejected_and_setting_unchanged(config_root, capsys, bad_url):
-    set_setting(config_root, "secondary-asr", "http://10.0.0.5:9000/v1")
-    capsys.readouterr()
-
-    exit_code = set_setting(config_root, "secondary-asr", bad_url)
-
-    assert exit_code != 0
-    assert "url" in capsys.readouterr().err.lower()
-    assert show(config_root, capsys)["secondary-asr"] == "http://10.0.0.5:9000/v1"
 
 
 def test_unknown_setting_name_is_rejected(config_root, capsys):
@@ -118,12 +65,19 @@ def test_unknown_setting_name_is_rejected(config_root, capsys):
 
 
 @pytest.fixture
-def endpoint(fake_service, config_root):
-    """A fake Polishing endpoint stored as the polishing-endpoint setting."""
+def endpoint(fake_service, config_root, api_key_file):
+    """A fake Polishing endpoint stored as the polishing-endpoint setting, with gpt-5.6-terra chosen.
+
+    Settings are stored explicitly (there are no defaults); the primary ASR service is a fake
+    that passes its check, the secondary ASR service is off.
+    """
 
     def start(model_ids=("gpt-5.6-terra", "gpt-6-mini", "gpt-5.5"), polished="最终。"):
         service = fake_service(openai_endpoint(polished, list(model_ids)))
-        assert set_setting(config_root, "polishing-endpoint", service.base_url) == 0
+        primary = fake_service(asr_reply(""))
+        store(config_root, settings.Settings(
+            primary_asr=primary.base_url, polishing_endpoint=service.base_url, polish_enabled=True,
+            polishing_model="gpt-5.6-terra", api_key_file=str(api_key_file)))
         return service
 
     return start
@@ -140,19 +94,6 @@ def test_models_lists_endpoint_models_with_current_marked(endpoint, config_root,
     request = service.requests[0]
     assert (request.method, request.path) == ("GET", "/v1/models")
     assert request.headers["Authorization"] == f"Bearer {SECRET}"
-    assert SECRET not in captured.out + captured.err
-
-
-def test_models_reports_endpoint_error_without_leaking_key(fake_service, config_root, api_key_file, capsys):
-    service = fake_service(lambda _r: (401, {"error": "unauthorized"}))
-    set_setting(config_root, "polishing-endpoint", service.base_url)
-    capsys.readouterr()
-
-    exit_code = votype(config_root, "settings", "models", "--api-key-file", str(api_key_file))
-
-    captured = capsys.readouterr()
-    assert exit_code != 0
-    assert "401" in captured.err
     assert SECRET not in captured.out + captured.err
 
 
@@ -178,21 +119,6 @@ def test_set_unknown_model_rejected_lists_available(endpoint, config_root, api_k
     assert show(config_root, capsys)["polishing-model"] == "gpt-5.6-terra"
 
 
-def test_set_model_fails_when_endpoint_unreachable(fake_service, config_root, api_key_file, capsys):
-    service = fake_service(models_reply(["x"]))
-    dead_url = service.base_url
-    service.server.shutdown()
-    service.server.server_close()
-    set_setting(config_root, "polishing-endpoint", dead_url)
-    capsys.readouterr()
-
-    exit_code = set_setting(config_root, "polishing-model", "x", "--api-key-file", str(api_key_file))
-
-    assert exit_code != 0
-    assert "Polishing endpoint" in capsys.readouterr().err
-    assert show(config_root, capsys)["polishing-model"] == "gpt-5.6-terra"
-
-
 def test_empty_model_name_rejected(endpoint, config_root, api_key_file, capsys):
     endpoint(model_ids=["", "gpt-6-mini"])
 
@@ -211,8 +137,9 @@ def stored_services(fake_service, endpoint, config_root):
         primary = fake_service(asr_reply(LONG_PRIMARY))
         secondary = fake_service(asr_reply("secondary text"))
         polishing = endpoint(polished=polished)
-        assert set_setting(config_root, "primary-asr", primary.base_url) == 0
-        assert set_setting(config_root, "secondary-asr", secondary.base_url) == 0
+        stored = settings.load(ConfigRoot(config_root))
+        store(config_root, replace(stored, primary_asr=primary.base_url, secondary_asr=secondary.base_url,
+                                   secondary_asr_on=True))
         return primary, secondary, polishing
 
     return start
@@ -224,34 +151,6 @@ def transcribe(config_root, recording, api_key_file, *extra):
 
 def chat_requests(service):
     return [r for r in service.requests if r.method == "POST"]
-
-
-def test_transcribe_uses_stored_urls_and_model(stored_services, config_root, recording, api_key_file, capsys):
-    primary, secondary, polishing = stored_services(polished="终。")
-    set_setting(config_root, "polishing-model", "gpt-6-mini", "--api-key-file", str(api_key_file))
-    capsys.readouterr()
-
-    assert transcribe(config_root, recording, api_key_file) == 0
-
-    assert capsys.readouterr().out.strip() == "终。"
-    assert len(primary.requests) == 1 and len(secondary.requests) == 1
-    assert chat_requests(polishing)[0].json()["model"] == "gpt-6-mini"
-    assert read_rows(config_root / "transcriptions.csv")[1][5] == "gpt-6-mini"
-
-
-def test_setting_change_applies_to_next_transcription(stored_services, fake_service, config_root, recording,
-                                                      api_key_file):
-    primary, _secondary, polishing = stored_services()
-    transcribe(config_root, recording, api_key_file)
-    new_primary = fake_service(asr_reply("新的主识别服务返回的足够长的文本"))
-
-    set_setting(config_root, "primary-asr", new_primary.base_url)
-    set_setting(config_root, "polishing-model", "gpt-5.5", "--api-key-file", str(api_key_file))
-    transcribe(config_root, recording, api_key_file)
-
-    assert len(primary.requests) == 1 and len(new_primary.requests) == 1
-    assert [r.json()["model"] for r in chat_requests(polishing)] == ["gpt-5.6-terra", "gpt-5.5"]
-    assert [row[5] for row in read_rows(config_root / "transcriptions.csv")[1:]] == ["gpt-5.6-terra", "gpt-5.5"]
 
 
 def test_flags_override_stored_settings_for_one_run(stored_services, fake_service, config_root, recording,

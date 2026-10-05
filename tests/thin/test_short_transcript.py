@@ -18,9 +18,8 @@ import time
 
 import pytest
 
-from tests.thin.conftest import asr_reply, polish_reply
+from tests.thin.conftest import asr_reply, polish_reply, store, store_services
 from votype import cli, settings
-from votype.config import ConfigRoot
 
 POLISHED = "润色后的文本。"
 HALLUCINATION = "謝謝觀看"  # what Whisper says on silence
@@ -39,6 +38,7 @@ def services(fake_service):
 
 
 def run_cli(recording, config_root, api_key_file, primary, secondary, polishing):
+    store_services(config_root, primary.base_url, secondary.base_url, polishing.base_url, api_key_file)
     return cli.main([
         "--root", str(config_root), "transcribe", str(recording),
         "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
@@ -169,9 +169,7 @@ def test_secondary_failure_on_a_short_primary_types_the_primary(fake_service, re
 @pytest.mark.parametrize("single_asr,typed", [(settings.PRIMARY_ASR, "好的"), (settings.SECONDARY_ASR, "Okay.")])
 def test_polish_off_is_unaffected(services, recording, config_root, api_key_file, capsys, single_asr, typed):
     primary_service, secondary_service, polishing = services("好的", secondary="Okay.")
-    root = ConfigRoot(config_root)
-    settings.set_polish(root, False)
-    settings.set_single_asr(root, single_asr)
+    store(config_root, settings.Settings(primary_asr="http://127.0.0.1:1/v1", single_asr=single_asr))
 
     assert run_cli(recording, config_root, api_key_file, primary_service, secondary_service, polishing) == 0
 

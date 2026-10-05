@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Votype Settings</title>
+<style nonce="{{NONCE}}">
+  :root { --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --bg: #ffffff; --panel: #f6f8fa;
+          --ok: #1a7f37; --err: #cf222e; --accent: #0969da; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #e6edf3; --muted: #8d96a0; --line: #30363d; --bg: #0d1117; --panel: #161b22;
+            --ok: #3fb950; --err: #f85149; --accent: #4493f8; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 0; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .lead { color: var(--muted); margin: 0 0 20px; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+             padding: 12px 16px 16px; margin: 0 0 16px; }
+  legend { font-weight: 600; padding: 0 6px; }
+  .service { display: grid; grid-template-columns: 210px 1fr; gap: 6px 12px; align-items: center;
+             padding: 10px 0; border-top: 1px solid var(--line); }
+  .service:first-of-type { border-top: 0; }
+  .service.off input[type=url], .service.off input[type=text], .service.off select { opacity: .45; }
+  .name { display: flex; gap: 8px; align-items: center; font-weight: 500; }
+  .always { color: var(--muted); font-size: 13px; font-weight: 400; }
+  .sub { grid-column: 2; display: grid; grid-template-columns: 130px 1fr; gap: 6px 8px; align-items: center; }
+  .sub label { color: var(--muted); font-size: 14px; }
+  .row { display: flex; gap: 8px; }
+  input[type=url], input[type=text], select { width: 100%; padding: 6px 8px; font: inherit; color: var(--fg);
+         background: var(--bg); border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
+  input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--bg); color: var(--fg); cursor: pointer; white-space: nowrap; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button:disabled { opacity: .6; cursor: default; }
+  button.primary:disabled { background: var(--line); border-color: var(--line); color: var(--muted); }
+  .hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+  .footer { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--line);
+            padding: 12px 0; margin-top: 8px; }
+  .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  #dirty { color: var(--muted); font-size: 14px; }
+  #message { margin-top: 8px; white-space: pre-wrap; max-height: 30vh; overflow-y: auto; }
+  #message.ok { color: var(--ok); }
+  #message.error { color: var(--err); }
+  @media (max-width: 560px) {
+    .service { grid-template-columns: 1fr; }
+    .sub { grid-column: 1; grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Votype Settings</h1>
+  <p class="lead">These are the settings stored in settings.db. Changes are saved only when you press Save,
+    and only if every service that is on passes its check.</p>
+
+  <fieldset>
+    <legend>Services</legend>
+
+    <div class="service" id="row-primary-asr">
+      <div class="name"><label for="primary-asr">Primary ASR service</label>
+        <span class="always">(always on)</span></div>
+      <input type="url" id="primary-asr" name="primary-asr" placeholder="http://host:port/v1">
+    </div>
+
+    <div class="service" id="row-secondary-asr">
+      <div class="name"><input type="checkbox" id="secondary-asr-state" aria-label="Secondary ASR service on">
+        <label for="secondary-asr">Secondary ASR service</label></div>
+      <input type="url" id="secondary-asr" name="secondary-asr" placeholder="http://host:port/v1">
+    </div>
+
+    <div class="service" id="row-polishing-endpoint">
+      <div class="name"><input type="checkbox" id="polish" aria-label="Polishing endpoint on">
+        <label for="polishing-endpoint">Polishing endpoint</label></div>
+      <input type="url" id="polishing-endpoint" name="polishing-endpoint" placeholder="http://host:port/v1">
+      <div class="sub">
+        <label for="api-key-file">API key file</label>
+        <input type="text" id="api-key-file" name="api-key-file" placeholder="/path/to/key/file">
+        <label for="polishing-model">Polishing model</label>
+        <div class="row">
+          <select id="polishing-model" name="polishing-model"></select>
+          <button type="button" id="reload-models">Load models</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="service" id="row-phoneme-service">
+      <div class="name"><input type="checkbox" id="phoneme-service-state" aria-label="Phoneme service on">
+        <label for="phoneme-service">Phoneme service</label></div>
+      <input type="url" id="phoneme-service" name="phoneme-service" placeholder="http://host:port/v1">
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Polish off</legend>
+    <div class="service">
+      <div class="name"><label for="single-asr">ASR when Polish is off</label></div>
+      <select id="single-asr" name="single-asr"></select>
+    </div>
+    <p class="hint">When the Polishing endpoint is off, each Recording goes only to this ASR service.</p>
+  </fieldset>
+
+  <div class="footer">
+    <div class="actions">
+      <button type="button" class="primary" id="save">Save</button>
+      <span id="dirty" hidden>Unsaved changes</span>
+    </div>
+    <div id="message" role="status" aria-live="polite"></div>
+  </div>
+</main>
+<script nonce="{{NONCE}}">
+"use strict";
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+const TEXT_KEYS = ["primary-asr", "secondary-asr", "polishing-endpoint", "api-key-file", "phoneme-service"];
+const SWITCH_KEYS = ["secondary-asr-state", "polish", "phoneme-service-state"];
+const SERVICE_OF_SWITCH = { "secondary-asr-state": "secondary-asr", "polish": "polishing-endpoint",
+                            "phoneme-service-state": "phoneme-service" };
+const $ = (id) => document.getElementById(id);
+const state = { stored: {}, loaded: false, loadingModels: false, models: [], modelsError: null,
+                asrLoaded: false, saving: false };
+
+async function api(path, body) {
+  const options = { headers: { "X-Votype-Token": TOKEN } };
+  if (body !== undefined) {
+    options.method = "POST";
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const reply = await response.json();
+  if (!response.ok) throw new Error(reply.error || `HTTP ${response.status}`);
+  return reply;
+}
+
+function say(text, kind) {
+  $("message").textContent = kind === "error" ? `Error: ${text}` : text;
+  $("message").className = kind || "";
+}
+
+function formRows() {
+  const rows = {};
+  for (const key of TEXT_KEYS) rows[key] = $(key).value.trim();
+  for (const key of SWITCH_KEYS) rows[key] = $(key).checked ? "on" : "off";
+  rows["polishing-model"] = $("polishing-model").value || state.stored["polishing-model"] || "";
+  rows["single-asr"] = $("single-asr").value || state.stored["single-asr"] || "primary-asr";
+  return rows;
+}
+
+function canSave() {
+  if (!state.loaded || state.loadingModels || state.saving) return false;
+  if ($("polish").checked) return !state.modelsError && state.models.length > 0 && $("polishing-model").value !== "";
+  return state.asrLoaded && $("single-asr").value !== "";
+}
+
+function refreshState() {
+  for (const key of SWITCH_KEYS) {
+    $("row-" + SERVICE_OF_SWITCH[key]).classList.toggle("off", !$(key).checked);
+  }
+  const polishOn = $("polish").checked;
+  $("polishing-model").disabled = !polishOn || state.loadingModels || state.models.length === 0;
+  $("single-asr").disabled = polishOn || !state.asrLoaded;
+  $("save").disabled = !canSave();
+  const rows = formRows();
+  $("dirty").hidden = Object.keys(rows).every((key) => (rows[key] || "") === (state.stored[key] || ""));
+}
+
+function setModels(models, current) {
+  state.models = models;
+  const select = $("polishing-model");
+  select.replaceChildren();
+  if (models.length && !models.includes(current)) {
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = current ? `(choose a model; ${current} is not offered)` : "(choose a model)";
+    select.append(none);
+  }
+  for (const name of models) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    select.append(option);
+  }
+  select.value = models.includes(current) ? current : "";
+}
+
+function setAsrChoices(choices, current) {
+  const select = $("single-asr");
+  select.replaceChildren();
+  for (const choice of choices) {
+    const option = document.createElement("option");
+    option.value = choice.key;
+    option.textContent = choice.text;
+    select.append(option);
+  }
+  select.value = choices.some((choice) => choice.key === current) ? current : "";
+}
+
+async function loadModels() {
+  const current = $("polishing-model").value || state.stored["polishing-model"] || "";
+  const endpoint = $("polishing-endpoint").value.trim();
+  const keyFile = $("api-key-file").value.trim();
+  state.loadingModels = true;
+  state.modelsError = null;
+  refreshState();
+  try {
+    if (!endpoint || !keyFile) {
+      state.modelsError = "the Polishing endpoint needs a URL and an API key file";
+      setModels([], current);
+      return;
+    }
+    const reply = await api("/api/models", { "polishing-endpoint": endpoint, "api-key-file": keyFile });
+    if (reply.ok && reply.models.length === 0) {
+      state.modelsError = `the Polishing endpoint ${endpoint} offers no models`;
+      setModels([], current);
+    } else if (reply.ok) {
+      setModels(reply.models, current);
+    } else {
+      state.modelsError = reply.error;
+      setModels([], current);
+    }
+  } catch (error) {
+    state.modelsError = `could not load the models: ${error.message}`;
+    setModels([], current);
+  } finally {
+    state.loadingModels = false;
+    if (state.loaded) say(state.modelsError || "Models loaded.", state.modelsError ? "error" : "");
+    refreshState();
+  }
+}
+
+async function loadAsrChoices() {
+  const current = $("single-asr").value || state.stored["single-asr"] || "primary-asr";
+  const rows = formRows();
+  try {
+    const reply = await api("/api/asr", rows);
+    setAsrChoices(reply.choices, current);
+    state.asrLoaded = true;
+  } catch (error) {
+    say(`could not list the ASR services: ${error.message}`, "error");
+  } finally {
+    refreshState();
+  }
+}
+
+function show(rows) {
+  state.stored = rows;
+  for (const key of TEXT_KEYS) $(key).value = rows[key] || "";
+  for (const key of SWITCH_KEYS) $(key).checked = rows[key] === "on";
+}
+
+async function save() {
+  state.saving = true;
+  refreshState();
+  say("Checking the services that are on...", "");
+  try {
+    const reply = await api("/api/save", { rows: formRows() });
+    if (reply.ok) {
+      show(reply.rows);
+      say(reply.message, "ok");
+      document.body.dataset.saved = String(Number(document.body.dataset.saved || 0) + 1);
+    } else {
+      say("nothing was saved:\n" + reply.errors.join("\n"), "error");
+    }
+  } catch (error) {
+    say(`nothing was saved: ${error.message}`, "error");
+  } finally {
+    state.saving = false;
+    refreshState();
+  }
+}
+
+async function start() {
+  refreshState();
+  try {
+    const reply = await api("/api/settings");
+    $("title").textContent = `${reply.display_name} Settings`;
+    document.title = `${reply.display_name} Settings`;
+    show(reply.rows);
+    say(reply.loading_message, "");
+    await Promise.all([loadModels(), loadAsrChoices()]);
+    state.loaded = true;
+    if (!reply.configured) {
+      say("No settings yet. Fill in the services and press Save, or run `votype setup`.", "");
+    } else if ($("polish").checked && state.modelsError) {
+      say(state.modelsError, "error");
+    } else {
+      say(reply.current_message, "");
+    }
+  } catch (error) {
+    say(`could not read the settings: ${error.message}`, "error");
+  }
+  refreshState();
+  document.body.dataset.ready = "true";
+}
+
+document.querySelector("main").addEventListener("input", refreshState);
+document.querySelector("main").addEventListener("change", refreshState);
+$("reload-models").addEventListener("click", loadModels);
+$("polishing-endpoint").addEventListener("change", loadModels);
+$("api-key-file").addEventListener("change", loadModels);
+for (const id of ["primary-asr", "secondary-asr", "secondary-asr-state"]) {
+  $(id).addEventListener("change", loadAsrChoices);
+}
+$("save").addEventListener("click", save);
+start();
+</script>
+</body>
+</html>

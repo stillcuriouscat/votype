@@ -4,18 +4,17 @@ Only imported by `votype daemon` without --no-tray, so the daemon core and the
 tests never need gi or a display.
 """
 
+import logging
 import signal
 from importlib import resources
-from pathlib import Path
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3, GLib, Gtk  # noqa: E402 - must follow require_version
+from gi.repository import AyatanaAppIndicator3, Gio, GLib, Gtk  # noqa: E402 - must follow require_version
 
 from votype.daemon import Daemon, Status  # noqa: E402
-from votype.settings_dialog import SettingsDialog, open_settings_dialog  # noqa: E402
 
 ICONS = {
     Status.IDLE: ("mic-idle", "Idle"),
@@ -24,12 +23,12 @@ ICONS = {
     Status.POLISHING: ("mic-polishing", "Polishing"),
 }
 
+log = logging.getLogger(__name__)
+
 
 class Tray:
-    def __init__(self, core: Daemon, api_key_file: Path) -> None:
-        self._root = core.root
-        self._api_key_file = api_key_file
-        self._dialog: SettingsDialog | None = None
+    def __init__(self, core: Daemon, settings_page_url: str) -> None:
+        self._settings_page_url = settings_page_url
         self._name = core.root.display_name
         self._icons_dir = str(resources.files("votype.resources").joinpath("icons"))
         self._indicator = AyatanaAppIndicator3.Indicator.new(
@@ -53,11 +52,11 @@ class Tray:
         core.add_status_listener(self._on_status)
 
     def _open_settings(self) -> None:
-        """One dialog at a time: a second click raises the open one."""
-        if self._dialog is not None and self._dialog.is_open:
-            self._dialog.present()
-            return
-        self._dialog = open_settings_dialog(self._root, self._api_key_file)
+        """Open the daemon's settings page in the default browser."""
+        try:
+            Gio.AppInfo.launch_default_for_uri(self._settings_page_url, None)
+        except GLib.Error as exc:
+            log.error("could not open the settings page in a browser: %s", exc.message)
 
     def _on_status(self, status: Status) -> None:
         GLib.idle_add(self._show, status)  # called from daemon threads; GTK wants the main thread

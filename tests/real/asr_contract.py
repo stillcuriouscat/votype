@@ -25,7 +25,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from votype import config, pipeline
+from tests.real import services
+from votype import pipeline
 from votype.asr import AsrService, transcribe
 from votype.config import ConfigRoot
 from votype.http_client import ServiceError
@@ -83,8 +84,8 @@ def main() -> int:
     parser.add_argument("--secondary-asr", default="http://127.0.0.1:8050/v1")
     args = parser.parse_args()
     manifest = json.loads((args.fixtures / "manifest.json").read_text(encoding="utf-8"))
-    primary = AsrService("primary ASR service", args.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL)
-    secondary = AsrService("secondary ASR service", args.secondary_asr, config.DEFAULT_SECONDARY_ASR_MODEL)
+    primary = AsrService("primary ASR service", args.primary_asr, services.PRIMARY_MODEL)
+    secondary = AsrService("secondary ASR service", args.secondary_asr, services.SECONDARY_MODEL)
     settings = pipeline.PipelineSettings(
         primary=primary, secondary=secondary,
         polishing=PolishingSettings(closed_port_url(), "no-polish-expected", "unused-key"),

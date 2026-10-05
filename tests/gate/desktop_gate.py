@@ -15,7 +15,7 @@ services. In order:
   - hotkey + real microphone: Super+R (xdotool -> gnome-shell -> gsd-media-keys -> votype toggle)
     starts a Recording, the fixture is played through the host speakers (its own paplay stream; the
     speaker is at 100% only meanwhile, then restored exactly), Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
-  - the settings dialog flow (tests/gui/settings-dialog.test.mjs) on the installed launcher;
+  - the settings page flow (tests/gui/settings-page.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
   - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
     first on the service's PATH): a dead microphone (digital zero) -> nothing typed; a recorder that dies
@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -85,6 +86,11 @@ CHROME_PAGE = ("data:text/html;charset=utf-8,<title>empty</title><textarea id=t 
                "'FOCUS:'+(document.hasFocus()&&document.activeElement.id==='t')},100)</script>")
 SESSION_NAMES = ("org.gnome.Shell", "org.kde.StatusNotifierWatcher", "org.gnome.SettingsDaemon.MediaKeys")
 KITTY_TITLE = "gate-target"
+REPO = Path("/gate")
+# What the user answers in `votype setup` (tests/drivers/setup_driver.py): the suggested services
+# 8040 / 8050 / 8317 (forwarded into the container) and gpt-5.6-terra; no Phoneme service.
+SETUP_ANSWERS = ("primary-asr=@enter", "secondary-asr=@enter", "polishing-endpoint=@enter",
+                 "api-key-file=@enter", "polishing-model=gpt-5.6-terra", "phoneme-service=@clear")
 VISION_BUDGET = int(os.environ.get("VOTYPE_GATE_VISION_BUDGET", "40"))
 PLAY_VOLUME = os.environ.get("VOTYPE_GATE_PLAY_VOLUME", "65536")  # paplay stream volume: 65536 = 100%
 PLAY_IDENTITY = "votype-gate-smoke"
@@ -322,6 +328,14 @@ def wav_rms(path: Path) -> int | None:
     return round(math.sqrt(sum(s * s for s in samples) / max(1, len(samples))))
 
 
+def store_primary_asr(url: str) -> str:
+    """Write the primary ASR URL straight into the Production settings.db; returns the old one."""
+    with sqlite3.connect(PROD_ROOT / "settings.db") as db:
+        (old,) = db.execute("SELECT value FROM settings WHERE key = 'primary-asr'").fetchone()
+        db.execute("UPDATE settings SET value = ? WHERE key = 'primary-asr'", (url,))
+    return old
+
+
 def unused_port_url() -> str:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -425,6 +439,20 @@ class Gate:
         self.check("systemd_restart_new_pid_idle", idle and new_pid not in ("", "0", pid),
                    f"MainPID {pid} -> {new_pid}", required=True)
 
+    def setup(self) -> None:
+        """A fresh install has no Settings: run `votype setup` like the user, through a pty."""
+        answers = [arg for answer in SETUP_ANSWERS for arg in ("--answer", answer)]
+        result = subprocess.run(
+            [sys.executable, "-m", "tests.drivers.setup_driver", "--votype", "/usr/bin/votype",
+             "--root", str(PROD_ROOT), *answers],
+            cwd=REPO, capture_output=True, text=True, timeout=300)
+        (RESULTS / "setup.log").write_text(result.stdout + result.stderr)
+        shown = run("votype", "settings", "show", check=False).stdout
+        self.check("setup_driver_fills_settings",
+                   result.returncode == 0 and "polishing-model = gpt-5.6-terra" in shown
+                   and "primary-asr = http://127.0.0.1:8040/v1" in shown, shown.replace("\n", "; ")[:300],
+                   required=True)
+
     def tray(self) -> None:
         def items() -> list[str]:
             out = run("gdbus", "call", "--session", "--dest", "org.kde.StatusNotifierWatcher", "--object-path",
@@ -436,12 +464,8 @@ class Gate:
         time.sleep(2)
         self.screenshot("desktop")
         self.check("tray_one_item_registered_with_gnome_shell", len(items()) == 1, items())
-        ok, output = self.midscene("tray", "desktop-session.mjs", "tray")
-        pids = re.search(r"^dialog pids: ([\d ]*)$", output, re.M)
-        pids = pids.group(1).split() if pids else []
-        main_pid = unit_prop("MainPID")
-        self.check("tray_menu_settings_opens_dialog_of_daemon", ok and main_pid in pids,
-                   f"dialog pids {pids}, MainPID {main_pid}")
+        ok, output = self.midscene("tray-page", "desktop-session.mjs", "tray-page")
+        self.check("tray_menu_settings_opens_settings_page", ok, "Midscene: Settings... opens the page in a browser")
 
     def kitty(self) -> None:
         # The Candidate types into the focused Kitty through /tmp/kitty-socket-<pid>: the container's own /tmp.
@@ -509,11 +533,12 @@ class Gate:
         self.check("no_failure_reported", not r["errors"], r["errors"][:160])
 
     def error_notification(self) -> None:
-        run("votype", "settings", "set", "primary-asr", unused_port_url())
+        # Stored directly: `votype settings set` refuses a primary ASR service that fails its check.
+        good = store_primary_asr(unused_port_url())
         try:
             r = self.hotkey_recording("<<GATE-FAIL>>", play=False)
         finally:
-            run("votype", "settings", "set", "primary-asr", "http://127.0.0.1:8040/v1")
+            store_primary_asr(good)
         self.check("primary_down_logged_nothing_typed",
                    r["idle"] and "primary ASR service failed" in r["errors"] and not r["typed"], r["errors"][:160])
         ok, _ = self.midscene("notification", "desktop-session.mjs", "notification")
@@ -637,13 +662,13 @@ class Gate:
                    r["recording"] and r["idle"] and not r["errors"] and bool(typed) and got == typed,
                    f"chrome={got[:80]!r} typed={typed[:80]!r} errors={r['errors'][:160]!r}")
 
-    def settings_dialog(self) -> None:
+    def settings_page(self) -> None:
         work = Path("/tmp/gui-work")
         work.mkdir(exist_ok=True)
-        ok, output = self.midscene("settings-dialog", "settings-dialog.test.mjs",
+        ok, output = self.midscene("settings-page", "settings-page.test.mjs",
                                    VOTYPE_GUI_WORK=str(work), VOTYPE_GUI_VOTYPE="/usr/bin/votype")
         steps = len(re.findall(r"^PASS ", output, re.M))
-        self.check("settings_dialog_flow", ok and "RESULT: PASS" in output, f"{steps} steps passed")
+        self.check("settings_page_flow", ok and "RESULT: PASS" in output, f"{steps} steps passed")
 
     def systemd_stop(self) -> None:
         stopped = run("systemctl", "--user", "stop", "votype", check=False)
@@ -755,10 +780,11 @@ class Gate:
             self.upgrade()
             self.lintian()
             self.systemd_start_restart()
+            self.setup()
             self.kitty()
             self.tray()
             self.real_mic_smoke()
-            self.settings_dialog()
+            self.settings_page()
             self.error_notification()  # last visual step: a critical notification stays on screen
             self.dead_microphone()
             self.recorder_died()

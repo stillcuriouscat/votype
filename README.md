@@ -14,38 +14,40 @@ When a service fails, Votype reports the error (desktop notification and `errors
 ## Requirements
 
 - Linux with an X11 session (Wayland is not supported: typing uses `xdotool`)
-- Python 3.12 with PyGObject, GTK 3 and Ayatana AppIndicator for the tray and settings dialog
+- Python 3.12 with PyGObject, GTK 3 and Ayatana AppIndicator for the tray; a web browser for the settings page
 - `pw-record` (PipeWire) or `arecord` (ALSA), `xdotool`, `xclip`, `notify-send`
 
 All of them are Ubuntu packages named in the Package's `Depends:` (`packaging/control.in`); `sudo dpkg -i` (see [Install and upgrade](#install-and-upgrade)) is the only install step, and it names any that is missing. The code uses only the Python standard library plus `gi`, so there is no `pip install` step and no install script.
 
 ## External services
 
-Votype expects three HTTP services. Running them is their own job (for example as systemd user services); Votype only calls them.
+Votype calls up to four HTTP services. Running them is their own job (for example as systemd user services); Votype only calls them. Votype holds no address of its own: `votype setup` asks for each one (the suggestions below are pre-filled) and stores it in `settings.db`.
 
-| Service | Default base URL | Request Votype sends |
+| Service | Suggested base URL | Request Votype sends |
 |---|---|---|
-| Primary ASR (SenseVoice) | `http://127.0.0.1:8040/v1` | `POST /audio/transcriptions`, model `sensevoice-small` |
-| Secondary ASR (Whisper) | `http://127.0.0.1:8050/v1` | `POST /audio/transcriptions`, model `small` |
-| Polishing endpoint | `http://127.0.0.1:8317/v1` | `POST /chat/completions`, `GET /models` |
+| Primary ASR (SenseVoice), always on | `http://127.0.0.1:8040/v1` | `POST /audio/transcriptions`, model `sensevoice-small` |
+| Secondary ASR (Whisper), optional | `http://127.0.0.1:8050/v1` | `POST /audio/transcriptions`, model `small` |
+| Polishing endpoint, optional | `http://127.0.0.1:8317/v1` | `POST /chat/completions`, `GET /models` |
+| Phoneme service (ZIPA), optional | `http://127.0.0.1:8060/v1` | `POST /audio/transcriptions` |
 
 **ASR contract** (OpenAI-compatible): `multipart/form-data` with `file` (16 kHz, 16-bit mono WAV), `model` and `response_format=json`; the reply is JSON with a `text` field. Any server that implements this works, such as FunASR's server for SenseVoice and whisper.cpp's server for Whisper.
 
-**Polishing contract** (OpenAI-compatible chat completions): a system prompt (merge instructions plus the Term list) and one user message holding `Chinese ASR: ...` and, when available, `English ASR: ...`. The API key is read from a file (default `~/.config/cli-proxy-api/client_api_key`, override with `--api-key-file`) and sent as a Bearer token. An empty reply, or one more than twice as long as the primary text (length guard), is a Polish failure. Line breaks in the reply are kept: Kitty receives the text as a bracketed paste when the program in it enabled bracketed paste (shells, Claude Code), and other windows receive it through the clipboard, so a line break is never pressed as Enter there.
+**Polishing contract** (OpenAI-compatible chat completions): a system prompt (merge instructions plus the Term list) and one user message holding `Chinese ASR: ...` and, when available, `English ASR: ...`. The API key is read from a file (its path is a setting, `api-key-file`; the key itself is never stored; `--api-key-file` overrides the path for one command) and sent as a Bearer token. An empty reply, or one more than twice as long as the primary text (length guard), is a Polish failure. Line breaks in the reply are kept: Kitty receives the text as a bracketed paste when the program in it enabled bracketed paste (shells, Claude Code), and other windows receive it through the clipboard, so a line break is never pressed as Enter there.
 
-The URLs and the Polishing model are user settings (see below).
+**Checks**: every change to the settings (Setup, `votype settings set`, the settings page) first checks each service that is on, with one real request: an ASR or Phoneme service gets a bundled 1 s silent 16 kHz WAV and must answer JSON with `text`; for the Polishing endpoint the key file must be readable and `GET /models` must list the chosen model (no generation request). If any check fails, nothing is saved and the error names the service.
 
 **Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
 
 **Filler words** (嗯, 啊, 那个 ...) are removed only by Polish. No code removes them, so text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure) is the ASR text as returned, and the 15 characters are counted on it.
 
-**Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or the dialog, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
+**Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or on the settings page, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
 
 ## Usage
 
 Run from the source checkout with `python -m votype`:
 
 ```bash
+python -m votype setup             # first run: asks for each service, checks it, saves at the end
 python -m votype daemon            # tray icon + daemon (one per config root); --no-tray for headless
 python -m votype toggle            # start a Recording, or stop it and type the text
 python -m votype start             # start a Recording (refused while one runs)
@@ -55,16 +57,21 @@ python -m votype status            # config root, channel, daemon state, Polishi
 
 python -m votype transcribe recording.wav    # run the pipeline on a WAV file and print the text
 python -m votype settings show
-python -m votype settings set polishing-model <model>   # checked against the endpoint's /models
+python -m votype settings set polishing-model <model>   # every service that is on is checked first
 python -m votype settings set primary-asr http://127.0.0.1:8040/v1
+python -m votype settings set secondary-asr-state off  # turn an optional service off (the URL is kept)
 python -m votype settings models   # list the models the Polishing endpoint offers
-python -m votype settings dialog   # the tray's "Settings..." dialog
+python -m votype settings page     # address of the daemon's settings page (the tray's "Settings...")
 python -m votype settings set polish off              # Polish off: one ASR service, no Polishing endpoint
 python -m votype settings set single-asr secondary-asr
 python -m votype settings asr      # list the ASR services by the model they report (* = Single ASR)
 ```
 
-The installed daemon binds Super+R to `toggle` itself (see [Install and upgrade](#install-and-upgrade)); a daemon run from the source checkout binds no key. Setting keys are `primary-asr`, `secondary-asr`, `polishing-endpoint`, `polishing-model`, `polish` (`on`/`off`) and `single-asr`; changes apply to the next Recording without restarting the daemon.
+The installed daemon binds Super+R to `toggle` itself (see [Install and upgrade](#install-and-upgrade)); a daemon run from the source checkout binds no key. Until Setup has stored the primary ASR service, the daemon still runs but the hotkey only shows the notification "Votype is not set up: run `votype setup` first." and records nothing.
+
+Setting keys are `primary-asr`, `secondary-asr`, `secondary-asr-state`, `polishing-endpoint`, `polish` (the Polishing endpoint's `on`/`off`), `polishing-model`, `api-key-file`, `phoneme-service`, `phoneme-service-state` and `single-asr`; changes apply to the next Recording without restarting the daemon.
+
+**Settings page**: the daemon serves a page on `127.0.0.1` at a random port; the tray's "Settings..." opens it in the default browser. It shows and edits exactly what `settings.db` holds; Save runs the checks above, and only Save saves. Every request needs the random token in the page address (and the API also needs it in a header), and the Host header must name the page, so other websites cannot read or change the settings.
 
 ### Config root
 
@@ -129,7 +136,8 @@ Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gat
 - the packaged unit, status (`channel=production`) and restart;
 - the tray icon and its Settings... item;
 - Super+R pressed on the virtual display, which records one real Recording (the fixture is played through the speakers and heard by the microphone) and types its text into Kitty, where it must match the fixture's reference text (character error rate at most 0.5; `VOTYPE_GATE_FIXTURE`, `VOTYPE_GATE_REPLAY`);
-- the settings dialog flow (`tests/gui/settings-dialog.test.mjs`);
+- `votype setup` driven through a pty (`tests/drivers/setup_driver.py`) before the hotkey checks;
+- the settings page flow (`tests/gui/settings-page.test.mjs`);
 - a GNOME notification when the primary ASR URL points to an unused port; a dead microphone and a recorder that dies;
 - paste into a GTK window and into Google Chrome.
 
@@ -147,9 +155,11 @@ Everything else is the container's own: `/tmp`, `/run`, home, D-Bus, dconf, at-s
 
 ```
 votype/              the package (CLI, daemon, tray, pipeline, service clients)
-votype/resources/    Polish system prompt, Term list, tray icons
+votype/resources/    Polish system prompt, Term list, tray icons, settings page, the checks' silent WAV
 tests/thin/          test suite (fake HTTP services, fake recorder)
-tests/gui/           Midscene GUI checks (settings dialog, tray, notification)
+tests/features/      Chinese Gherkin scenarios (pytest-bdd): Setup, settings page (headless Chromium), CLI, daemon
+tests/drivers/       setup_driver.py: drives the real `votype setup` through a pty (pexpect)
+tests/gui/           Midscene GUI checks (settings page, tray, notification)
 tests/gate/          pre-release check container (Dockerfile, session units, in-container install test)
 docker-sandbox/      isolated test runner
 packaging/           .deb control template, maintainer scripts, launcher, man page, systemd user unit

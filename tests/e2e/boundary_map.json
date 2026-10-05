@@ -4,7 +4,7 @@
     {"command": "votype --root <candidate config> daemon --no-tray", "type": "cli/daemon"},
     {"command": "votype --root <candidate config> toggle", "type": "cli (same command the hotkey runs)"},
     {"command": "votype --root <candidate config> settings set ...", "type": "cli"},
-    {"command": "votype --root <candidate config> settings dialog", "type": "gtk dialog"}
+    {"command": "votype --root <candidate config> settings page", "type": "web page in a browser"}
   ],
   "driving_ports": [
     {"name": "microphone", "type": "audio_input", "real": "default PipeWire source (DJI Wireless Mic Rx) via pw-record", "driven_by": "paplay of the user's past recordings through the real speakers"},

@@ -31,6 +31,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tests.real import services
 from votype import config, polish
 
 # Entry 129 of the old tests/fixtures/asr_polish_testset.json (git show 0325bf6^): the two ASR texts of a
@@ -123,9 +124,9 @@ def run_question(checks: Checks, endpoint: str, model: str, api_key: str) -> Non
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--polishing-endpoint", default=config.DEFAULT_POLISHING_ENDPOINT)
-    parser.add_argument("--polishing-model", default=config.DEFAULT_POLISHING_MODEL)
-    parser.add_argument("--api-key-file", type=Path, default=config.DEFAULT_API_KEY_FILE)
+    parser.add_argument("--polishing-endpoint", default=services.POLISHING_ENDPOINT)
+    parser.add_argument("--polishing-model", default=services.POLISHING_MODEL)
+    parser.add_argument("--api-key-file", type=Path, default=services.API_KEY_FILE)
     args = parser.parse_args(argv)
     checks = Checks()
     run_question(checks, args.polishing_endpoint, args.polishing_model, config.read_api_key(args.api_key_file))

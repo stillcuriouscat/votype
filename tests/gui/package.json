@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "./run.sh settings-dialog.test.mjs",
+    "test": "./run.sh settings-page.test.mjs",
     "probe": "./run.sh probe.mjs"
   },
   "dependencies": {

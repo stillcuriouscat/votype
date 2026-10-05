@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import SAMPLE_RATE
+from tests.thin.conftest import SAMPLE_RATE, store_services
 from votype import asr, chinese, cli, pipeline, polish, settings
 from votype.config import ConfigRoot
 
@@ -249,6 +249,7 @@ def services(fake_service):
 
 
 def run_cli(recording, config_root, api_key_file, primary, secondary, polishing) -> int:
+    store_services(config_root, primary[1].base_url, secondary[1].base_url, polishing[1].base_url, api_key_file)
     return cli.main([
         "--root", str(config_root), "transcribe", str(recording),
         "--primary-asr", primary[1].base_url, "--secondary-asr", secondary[1].base_url,
@@ -657,10 +658,8 @@ def polish_off(config_root, monkeypatch):
     monkeypatch.setattr(chinese, "to_simplified", lambda text: text)  # the sandbox has no libopencc
 
     def store(single_url, other_url):
-        root = ConfigRoot(config_root)
-        settings.set_url(root, settings.PRIMARY_ASR, single_url)
-        settings.set_url(root, settings.SECONDARY_ASR, other_url)
-        settings.set_polish(root, False)
+        settings.save(ConfigRoot(config_root), settings.Settings(
+            primary_asr=single_url, secondary_asr=other_url, secondary_asr_on=True))  # Polish off
 
     return store
 

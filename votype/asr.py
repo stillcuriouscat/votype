@@ -10,6 +10,10 @@ ASR_TIMEOUT_S = 30.0  # the timeout for audio up to ASR_TIMEOUT_S / ASR_TIMEOUT_
 # Longer audio gets this much per second: SenseVoice took 15.7 s for a 286 s piece on an idle host and
 # about 4x longer while other SenseVoice instances shared the CPU (measured 2026-10-05).
 ASR_TIMEOUT_S_PER_AUDIO_S = 0.3
+# Sent as the request's model field; the services serve one model each.
+PRIMARY_MODEL = "sensevoice-small"
+SECONDARY_MODEL = "small"
+PHONEME_MODEL = "zipa-small-crctc-ns-700k"
 
 
 @dataclass(frozen=True)

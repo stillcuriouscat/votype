@@ -39,13 +39,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from votype import chinese, config, training_data
-from votype.asr import AsrService, transcribe
+from votype.asr import PRIMARY_MODEL, SECONDARY_MODEL, AsrService, transcribe
 from votype.audio import Piece, cut, is_digital_silence, trim_leading_clipping
 from votype.config import ConfigRoot
 from votype.http_client import ServiceError
 from votype.polish import PolishingSettings, Transcript, default_system_prompt, long_polish_timeout_s, polish
 from votype.reporting import Reporter
-from votype.settings import PRIMARY_ASR, Settings
+from votype.settings import PRIMARY_ASR, SECONDARY_ASR, SERVICE_NAMES, Settings
 
 STEP_PRIMARY_ASR = "primary_asr"
 STEP_SECONDARY_ASR = "secondary_asr"
@@ -86,7 +86,7 @@ NO_SIGNAL_MESSAGE = ("Microphone delivered no signal: every sample of the Record
 @dataclass(frozen=True)
 class PipelineSettings:
     primary: AsrService
-    secondary: AsrService
+    secondary: AsrService | None  # None when the secondary ASR service is off
     polishing: PolishingSettings
     system_prompt: str
     polish_enabled: bool = True
@@ -97,18 +97,22 @@ class PipelineSettings:
         return self.primary if self.single_asr == PRIMARY_ASR else self.secondary
 
 
-def settings_from(user_settings: Settings, api_key_file: Path) -> PipelineSettings:
+def settings_from(user_settings: Settings, api_key_file: Path | str | None = None) -> PipelineSettings:
     """Pipeline settings for one Recording from the user settings (load them fresh per Recording).
 
-    The API key is read only when Polish is on. A key file that cannot be used makes every Polish attempt
+    The API key comes from `api_key_file` when given (`--api-key-file`), else from the stored key file,
+    and is read only when Polish is on. A key file that cannot be used makes every Polish attempt
     fail with the reason (the primary text is typed).
     """
-    api_key, api_key_error = (config.read_api_key_for_polish(api_key_file) if user_settings.polish_enabled
+    key_file = api_key_file or user_settings.api_key_file
+    api_key, api_key_error = (config.read_api_key_for_polish(key_file) if user_settings.polish_enabled
                               else ("", ""))
+    secondary = None
+    if user_settings.secondary_asr_on:
+        secondary = AsrService(SERVICE_NAMES[SECONDARY_ASR], user_settings.secondary_asr, SECONDARY_MODEL)
     return PipelineSettings(
-        primary=AsrService("primary ASR service", user_settings.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL),
-        secondary=AsrService("secondary ASR service", user_settings.secondary_asr,
-                             config.DEFAULT_SECONDARY_ASR_MODEL),
+        primary=AsrService(SERVICE_NAMES[PRIMARY_ASR], user_settings.primary_asr, PRIMARY_MODEL),
+        secondary=secondary,
         polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key,
                                     api_key_error),
         system_prompt=default_system_prompt(),
@@ -197,9 +201,16 @@ def _timed_transcribe_all(service: AsrService, pieces: list[Piece]) -> tuple[lis
     return _without_silent_pieces(outcomes, outcomes), seconds
 
 
-def _timed_transcribe_both(primary: AsrService, secondary: AsrService,
+def _timed_transcribe_both(primary: AsrService, secondary: AsrService | None,
                            pieces: list[Piece]) -> tuple[tuple[list[Outcome], float], tuple[list[Outcome], float]]:
-    """Both services at once. In a long Recording a piece whose primary text is silence adds no text to either."""
+    """Both services at once. In a long Recording a piece whose primary text is silence adds no text to either.
+
+    A secondary that is off (None) yields (None, None) per piece in no time: Polish uses the primary text.
+    """
+    if secondary is None:
+        primary_outcomes, primary_s = _timed_transcribe(primary, pieces)
+        return ((_without_silent_pieces(primary_outcomes, primary_outcomes), primary_s),
+                ([(None, None)] * len(pieces), 0.0))
     with ThreadPoolExecutor(max_workers=2) as pool:
         primary_run = pool.submit(_timed_transcribe, primary, pieces)
         secondary_run = pool.submit(_timed_transcribe, secondary, pieces)
@@ -208,7 +219,7 @@ def _timed_transcribe_both(primary: AsrService, secondary: AsrService,
             (_without_silent_pieces(secondary_outcomes, primary_outcomes), secondary_s))
 
 
-def transcribe_both(primary: AsrService, secondary: AsrService,
+def transcribe_both(primary: AsrService, secondary: AsrService | None,
                     pieces: list[Piece]) -> tuple[list[Outcome], list[Outcome]]:
     """Send every piece to both ASR services at once; return (text, error) per piece for each service.
 
@@ -402,7 +413,8 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
                                                                             pieces)
     nothing = _nothing_to_type(primary)
     primary_text = None if nothing else join_texts(_texts(primary))
-    secondary_text = None if all(error is not None for _text, error in secondary) else join_texts(_texts(secondary))
+    secondary_failed = all(error is not None for _text, error in secondary)
+    secondary_text = None if settings.secondary is None or secondary_failed else join_texts(_texts(secondary))
 
     short = primary_text is not None and _is_short_transcript(primary_text)
     silence = primary_text is not None and _is_silence(primary_text)

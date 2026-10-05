@@ -2,9 +2,11 @@
 
     python -m tests.thin.daemon_harness --root R --primary-asr URL ... --out-dir D
 
-The pipeline is the real one: the service URLs are stored as settings under R
-(like `votype settings set`), pointing at fake HTTP services. Typed text and
-notifications are appended as JSON lines to D/typed.jsonl and D/notified.jsonl.
+The pipeline is the real one: the service URLs are stored as Settings under R
+(skipping the checks), pointing at fake HTTP services; with --no-settings nothing is
+stored, like a fresh install before `votype setup`. Typed text and notifications are
+appended as JSON lines to D/typed.jsonl and D/notified.jsonl. The daemon serves the
+settings page; its URL is written to D/settings_page_url.
 """
 
 import argparse
@@ -18,6 +20,7 @@ from votype import daemon, settings
 from votype.config import ConfigRoot
 from votype.desktop import TypingError
 from votype.recorder import SubprocessRecorder
+from votype.settings_page import SettingsPage
 
 TYPING_FAILURE = "xdotool getactivewindow failed: XGetWindowProperty[_NET_ACTIVE_WINDOW] failed"
 
@@ -69,9 +72,10 @@ class FakeNotifier(FileSink):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--primary-asr", required=True)
-    parser.add_argument("--secondary-asr", required=True)
-    parser.add_argument("--polishing-endpoint", required=True)
+    parser.add_argument("--primary-asr")
+    parser.add_argument("--secondary-asr")
+    parser.add_argument("--polishing-endpoint")
+    parser.add_argument("--no-settings", action="store_true", help="store nothing (before Setup)")
     parser.add_argument("--polishing-model", default="test-model")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--recorder-mode", choices=RECORDER_MODES, default="tone")
@@ -89,21 +93,25 @@ def main() -> int:
     except daemon.DaemonAlreadyRunning as exc:
         print(f"votype: {exc}", file=sys.stderr)
         return 1
-    settings.set_url(root, settings.PRIMARY_ASR, args.primary_asr)
-    settings.set_url(root, settings.SECONDARY_ASR, args.secondary_asr)
-    settings.set_url(root, settings.POLISHING_ENDPOINT, args.polishing_endpoint)
-    settings.set_polishing_model(root, args.polishing_model, [args.polishing_model])
     api_key_file = args.out_dir / "client_api_key"
     api_key_file.write_text("test-key\n")
+    if not args.no_settings:
+        settings.save(root, settings.Settings(
+            primary_asr=args.primary_asr, secondary_asr=args.secondary_asr, secondary_asr_on=True,
+            polishing_endpoint=args.polishing_endpoint, polish_enabled=True,
+            polishing_model=args.polishing_model, api_key_file=str(api_key_file),
+        ))
+    page = SettingsPage(root).start()
+    (args.out_dir / "settings_page_url").write_text(page.url)
     recorder_argv = [sys.executable, "-m", "tests.thin.fake_recorder", "--mode", args.recorder_mode]
     notifier = FakeNotifier(args.out_dir / "notified.jsonl")
     components = daemon.Components(
         recorder=SubprocessRecorder(None if args.installed_recorder else recorder_argv),
-        transcriber=crashing_first(daemon.pipeline_transcriber(root, api_key_file, notifier), args.pipeline_crashes),
+        transcriber=crashing_first(daemon.pipeline_transcriber(root, None, notifier), args.pipeline_crashes),
         typer=FakeTyper(args.out_dir / "typed.jsonl", args.typing_delay_s, args.typing_failures),
         notifier=notifier,
-        polishing_model=daemon.stored_polishing_model(root),
-        check_settings=daemon.stored_settings_check(root),
+        load_settings=lambda: settings.load(root),
+        settings_page_url=page.url,
     )
     core = daemon.Daemon(root, components, max_recording_bytes=args.max_recording_bytes)
     print("ready", flush=True)

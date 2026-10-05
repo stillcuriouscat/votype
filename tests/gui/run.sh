@@ -2,14 +2,14 @@
 # Run a Midscene GUI script on a private Xvfb display with a private D-Bus session bus,
 # so nothing reaches the user's desktop, their accessibility bus or their notifications.
 #
-#   ./run.sh                       # settings-dialog.test.mjs
+#   ./run.sh                       # settings-page.test.mjs
 #   ./run.sh probe.mjs             # one model call, to check the endpoint first
 #
 # Env: VOTYPE_GUI_DISPLAY (default 94), VOTYPE_GUI_MODEL_BUDGET (model calls allowed in this run).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SCRIPT="${1:-settings-dialog.test.mjs}"
+SCRIPT="${1:-settings-page.test.mjs}"
 DISPLAY_NUM="${VOTYPE_GUI_DISPLAY:-94}"
 RESOLUTION="1024x768x24"
 
