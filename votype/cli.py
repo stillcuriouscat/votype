@@ -8,10 +8,11 @@ import wave
 from dataclasses import replace
 from pathlib import Path
 
-from votype import __version__, config, daemon, pipeline, settings
+from votype import __version__, checks, config, daemon, pipeline, settings, setup
 from votype.desktop import NotifySendNotifier, XdotoolTyper
 from votype.http_client import ServiceError
 from votype.recorder import SubprocessRecorder
+from votype.settings_page import SettingsPage
 
 
 def _add_transcribe(subparsers: argparse._SubParsersAction) -> None:
@@ -25,22 +26,27 @@ def _add_transcribe(subparsers: argparse._SubParsersAction) -> None:
     parser.set_defaults(handler=_run_transcribe)
 
 
-def _add_api_key_file(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--api-key-file", type=Path, default=config.DEFAULT_API_KEY_FILE,
-                        help="file holding the Polishing endpoint API key")
+def _stored(config_root: config.ConfigRoot) -> settings.Settings:
+    current = settings.load(config_root)
+    if current is None:
+        raise ValueError(settings.SETUP_HINT)
+    return current
 
 
 def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    stored = _stored(config_root)
     overrides = {
         "primary_asr": args.primary_asr, "secondary_asr": args.secondary_asr,
         "polishing_endpoint": args.polishing_endpoint, "polishing_model": args.polishing_model,
+        "api_key_file": args.api_key_file,
     }
     for name in ("primary_asr", "secondary_asr", "polishing_endpoint"):
         if overrides[name] is not None:
             settings.validate_url(overrides[name])
-    user_settings = replace(settings.load(config_root),
-                            **{name: value for name, value in overrides.items() if value is not None})
-    api_key = config.read_api_key(args.api_key_file) if user_settings.polish_enabled else ""
+    user_settings = replace(stored, **{name: value for name, value in overrides.items() if value is not None})
+    if args.secondary_asr is not None:
+        user_settings = replace(user_settings, secondary_asr_on=True)
+    api_key = config.read_api_key(user_settings.api_key_file) if user_settings.polish_enabled else ""
     pipeline_settings = pipeline.settings_from(user_settings, api_key)
     result = pipeline.run(args.recording, pipeline_settings, config_root)
     for failure in result.failures:
@@ -52,58 +58,59 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
 
 
 def _add_settings(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("settings", help="show or change the service URLs, the Polishing model, "
-                                                    "Polish on/off and the single ASR")
+    parser = subparsers.add_parser("settings", help="show or change the Settings stored in settings.db")
     actions = parser.add_subparsers(dest="settings_command", required=True)
-    actions.add_parser("show", help="print the current settings").set_defaults(handler=_run_settings_show)
+    actions.add_parser("show", help="print the stored Settings").set_defaults(handler=_run_settings_show)
     set_parser = actions.add_parser(
-        "set", help="change one setting (polishing-model is checked against the endpoint; "
-                    "polish takes on|off; single-asr takes primary-asr|secondary-asr)")
+        "set", help="change one setting; every service that is on is checked first and nothing is saved "
+                    "unless all pass (URLs: http(s)://host[:port][/path]; *-state and polish: on|off; "
+                    "single-asr: primary-asr|secondary-asr)")
     set_parser.add_argument("key", choices=settings.KEYS)
     set_parser.add_argument("value")
     _add_api_key_file(set_parser)
     set_parser.set_defaults(handler=_run_settings_set)
-    models_parser = actions.add_parser("models", help="list the models the Polishing endpoint offers")
+    models_parser = actions.add_parser("models", help="list the models the stored Polishing endpoint offers")
     _add_api_key_file(models_parser)
     models_parser.set_defaults(handler=_run_settings_models)
-    actions.add_parser("asr", help="list the ASR services for Polish off (* = the single ASR)").set_defaults(
-        handler=_run_settings_asr)
-    dialog_parser = actions.add_parser("dialog", help="open the settings dialog (the tray's Settings... item)")
-    _add_api_key_file(dialog_parser)
-    dialog_parser.set_defaults(handler=_run_settings_dialog)
+    actions.add_parser("asr", help="list the ASR services that are on (* = the single ASR for Polish off)"
+                       ).set_defaults(handler=_run_settings_asr)
+    actions.add_parser("page", help="print the address of the running daemon's settings page "
+                                    "(the tray's Settings... item opens it)").set_defaults(
+        handler=_run_settings_page)
+
+
+def _add_api_key_file(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--api-key-file", help="file holding the Polishing endpoint API key "
+                                               "(this command only; default: stored)")
+
+
+def _add_setup(subparsers: argparse._SubParsersAction) -> None:
+    subparsers.add_parser("setup", help="fill the Settings interactively (first run), checking each service"
+                          ).set_defaults(handler=lambda _args, config_root: setup.run(config_root))
 
 
 def _run_settings_show(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    current = settings.load(config_root)
-    for key in settings.KEYS:
-        value = current.get(key)
-        suffix = " (default)" if value == settings.DEFAULTS.get(key) else ""
-        print(f"{key} = {value}{suffix}")
+    for key, value in _stored(config_root).as_rows().items():
+        print(f"{key} = {value or '(not set)'}")
     return 0
 
 
 def _run_settings_set(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    if args.key == settings.POLISHING_MODEL:
-        endpoint = settings.load(config_root).polishing_endpoint
-        available = settings.list_polishing_models(endpoint, config.read_api_key(args.api_key_file))
-        updated = settings.set_polishing_model(config_root, args.value, available)
-    elif args.key in settings.URL_KEYS:
-        updated = settings.set_url(config_root, args.key, args.value)
-    else:
-        updated = settings.set_choice(config_root, args.key, args.value)
+    new = settings.with_value(settings.load(config_root), args.key, args.value)
+    updated = checks.save_checked(config_root, new, api_key_file=args.api_key_file)
     print(f"{args.key} = {updated.get(args.key)}")
     return 0
 
 
 def _run_settings_models(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    current = settings.load(config_root)
-    for model in settings.list_polishing_models(current.polishing_endpoint, config.read_api_key(args.api_key_file)):
+    current = _stored(config_root)
+    for model in checks.polishing_models(current.polishing_endpoint, args.api_key_file or current.api_key_file):
         print(f"{'*' if model == current.polishing_model else ' '} {model}")
     return 0
 
 
 def _run_settings_asr(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    current = settings.load(config_root)
+    current = _stored(config_root)
     width = max(len(key) for key in settings.ASR_KEYS)
     for choice in settings.list_asr_choices(current):
         line = f"{'*' if choice.key == current.single_asr else ' '} {choice.key:<{width}}  {choice.label}"
@@ -115,10 +122,13 @@ def _run_settings_asr(_args: argparse.Namespace, config_root: config.ConfigRoot)
     return 0
 
 
-def _run_settings_dialog(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    # Imported here on purpose: gi and a display are only needed for the dialog (see _run_daemon).
-    from votype.settings_dialog import run_standalone
-    return run_standalone(config_root, args.api_key_file)
+def _run_settings_page(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
+    reply = daemon.send_command(config_root.path, "settings-page")
+    if not reply.get("ok"):
+        print(f"votype: {reply.get('message')}", file=sys.stderr)
+        return 1
+    print(reply["url"])
+    return 0
 
 
 def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
@@ -139,22 +149,28 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
     except daemon.DaemonAlreadyRunning as exc:
         print(f"votype: {exc}", file=sys.stderr)
         return 1
-    config.read_api_key(args.api_key_file)  # fail fast; it is re-read for every Recording
+    if settings.load(config_root) is None:  # the daemon still starts; Super+R tells the user to run Setup
+        logging.warning(settings.SETUP_HINT)
+    page = SettingsPage(config_root).start()
     notifier = NotifySendNotifier(config_root.display_name)
     components = daemon.Components(
         recorder=SubprocessRecorder(),
         transcriber=daemon.pipeline_transcriber(config_root, args.api_key_file, notifier),
         typer=XdotoolTyper(),
         notifier=notifier,
-        polishing_model=daemon.stored_polishing_model(config_root),
+        load_settings=lambda: settings.load(config_root),
+        settings_page_url=page.url,
     )
     core = daemon.Daemon(config_root, components)
-    if args.no_tray:
-        return daemon.serve(listener, core, daemon.wait_for_termination_signal)
-    # Imported here on purpose: gi and a display are only needed with the tray,
-    # so `--no-tray` and the test sandbox work without them.
-    from votype.tray import Tray
-    return daemon.serve(listener, core, Tray(core, args.api_key_file).run)
+    try:
+        if args.no_tray:
+            return daemon.serve(listener, core, daemon.wait_for_termination_signal)
+        # Imported here on purpose: gi and a display are only needed with the tray,
+        # so `--no-tray` and the test sandbox work without them.
+        from votype.tray import Tray
+        return daemon.serve(listener, core, Tray(core, page.url).run)
+    finally:
+        page.stop()
 
 
 def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
@@ -170,7 +186,7 @@ def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> in
         reply = daemon.send_command(config_root.path, "status")
     except daemon.DaemonNotRunning:
         print("Daemon: not running (start it with `votype daemon`)")
-        print(f"Polishing model: {settings.load(config_root).polishing_model}")
+        print(f"Polishing model: {settings.polishing_model_text(settings.load(config_root))}")
         return 1
     print(f"Daemon: {reply['status']}")
     print(f"Polishing model: {reply['polishing_model']}")
@@ -186,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
                              f"a run that is not installed refuses the Production root)")
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_transcribe(subparsers)
+    _add_setup(subparsers)
     _add_settings(subparsers)
     _add_daemon(subparsers)
     return parser

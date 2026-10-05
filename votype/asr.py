@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from votype.http_client import ServiceError, encode_multipart, post
 
 ASR_TIMEOUT_S = 30.0
+# Sent as the request's model field; the services serve one model each.
+PRIMARY_MODEL = "sensevoice-small"
+SECONDARY_MODEL = "small"
+PHONEME_MODEL = "zipa-small-crctc-ns-700k"
 
 
 @dataclass(frozen=True)

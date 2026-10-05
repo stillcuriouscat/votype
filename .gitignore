@@ -16,6 +16,8 @@ __pycache__/
 
 # Training data must never be committed
 *.wav
+# ...except the 1 s silent WAV the service checks send (votype/checks.py)
+!votype/resources/silence-1s.wav
 
 # Tool configs
 .claude/

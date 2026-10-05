@@ -90,7 +90,8 @@ class Components:
     transcriber: Transcriber
     typer: Typer
     notifier: Notifier
-    polishing_model: Callable[[], str]
+    load_settings: Callable[[], settings.Settings | None]
+    settings_page_url: str | None = None  # served by votype.settings_page; None when not running
 
 
 def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, ...] = ()) -> Reporter:
@@ -99,25 +100,25 @@ def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, .
                     secrets=secrets)
 
 
-def pipeline_transcriber(root: ConfigRoot, api_key_file: Path, notifier: Notifier) -> Transcriber:
+def pipeline_transcriber(root: ConfigRoot, api_key_file: Path | str | None, notifier: Notifier) -> Transcriber:
     """The real pipeline. Settings and the API key are read per Recording, so changes apply to the next one.
+
+    `api_key_file` (`votype daemon --api-key-file`), when given, replaces the stored key file.
 
     The pipeline reports its own failures; the returned text is empty when there is nothing to type.
     """
 
     def transcribe(recording: Path, on_polishing: Callable[[], None]) -> str:
         current = settings.load(root)
-        api_key = config.read_api_key(api_key_file) if current.polish_enabled else ""
+        if current is None:
+            raise ValueError(settings.SETUP_HINT)
+        api_key = config.read_api_key(api_key_file or current.api_key_file) if current.polish_enabled else ""
         pipeline_settings = pipeline.settings_from(current, api_key)
         reporter = failure_reporter(root, notifier, secrets=(api_key,) if api_key else ())
         return pipeline.run(recording, pipeline_settings, root, reporter=reporter,
                             on_polishing=on_polishing).final_text
 
     return transcribe
-
-
-def stored_polishing_model(root: ConfigRoot) -> Callable[[], str]:
-    return lambda: settings.load(root).polishing_model
 
 
 # --- socket ---------------------------------------------------------------------
@@ -208,13 +209,15 @@ class Daemon:
             return self.toggle()
         if command == "status":
             return self.status()
+        if command == "settings-page":
+            return self.settings_page()
         return {"ok": False, "message": f"unknown command: {command!r}"}
 
     def status(self) -> dict:
         with self._lock:
             status, active = self._status, self._active
         try:
-            model = self._components.polishing_model()
+            model = settings.polishing_model_text(self._components.load_settings())
         except (sqlite3.Error, OSError) as exc:
             model = f"unknown ({exc})"
         return {
@@ -226,6 +229,12 @@ class Daemon:
             "channel": self.root.channel,
         }
 
+    def settings_page(self) -> dict:
+        url = self._components.settings_page_url
+        if url is None:
+            return {"ok": False, "message": "this daemon does not serve the settings page"}
+        return {"ok": True, "url": url}
+
     def toggle(self) -> dict:
         with self._lock:
             if self._status in BUSY_STATUSES:
@@ -234,7 +243,18 @@ class Daemon:
                 return {"ok": False, "status": self._status.value, "message": message}
             if self._status == Status.RECORDING:
                 return self._stop_locked()
+            problem = self._settings_problem()
+            if problem is not None:
+                self._components.notifier.notify(problem, urgent=True)
+                return {"ok": False, "status": self._status.value, "message": problem}
             return self._start_locked()
+
+    def _settings_problem(self) -> str | None:
+        """Why nothing can be recorded: no Settings yet (before Setup) or unreadable Settings."""
+        try:
+            return settings.SETUP_HINT if self._components.load_settings() is None else None
+        except (sqlite3.Error, OSError) as exc:
+            return f"Could not read the settings: {exc}. Nothing was recorded."
 
     def shutdown(self) -> None:
         """Stop a running recorder so it never outlives the daemon."""

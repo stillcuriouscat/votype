@@ -20,14 +20,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from votype import chinese, config, training_data
-from votype.asr import AsrService, transcribe
+from votype import chinese, training_data
+from votype.asr import PRIMARY_MODEL, SECONDARY_MODEL, AsrService, transcribe
 from votype.audio import is_digital_silence, trim_leading_clipping
 from votype.config import ConfigRoot
 from votype.http_client import ServiceError
 from votype.polish import PolishingSettings, Transcript, default_system_prompt, polish
 from votype.reporting import Reporter
-from votype.settings import PRIMARY_ASR, Settings
+from votype.settings import PRIMARY_ASR, SECONDARY_ASR, SERVICE_NAMES, Settings
 
 STEP_PRIMARY_ASR = "primary_asr"
 STEP_SECONDARY_ASR = "secondary_asr"
@@ -52,7 +52,7 @@ NO_SIGNAL_MESSAGE = ("Microphone delivered no signal: every sample of the Record
 @dataclass(frozen=True)
 class PipelineSettings:
     primary: AsrService
-    secondary: AsrService
+    secondary: AsrService | None  # None when the secondary ASR service is off
     polishing: PolishingSettings
     system_prompt: str
     polish_enabled: bool = True
@@ -68,10 +68,12 @@ def settings_from(user_settings: Settings, api_key: str) -> PipelineSettings:
 
     `api_key` may be empty when Polish is off: no Polish request is made then.
     """
+    secondary = None
+    if user_settings.secondary_asr_on:
+        secondary = AsrService(SERVICE_NAMES[SECONDARY_ASR], user_settings.secondary_asr, SECONDARY_MODEL)
     return PipelineSettings(
-        primary=AsrService("primary ASR service", user_settings.primary_asr, config.DEFAULT_PRIMARY_ASR_MODEL),
-        secondary=AsrService("secondary ASR service", user_settings.secondary_asr,
-                             config.DEFAULT_SECONDARY_ASR_MODEL),
+        primary=AsrService(SERVICE_NAMES[PRIMARY_ASR], user_settings.primary_asr, PRIMARY_MODEL),
+        secondary=secondary,
         polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key),
         system_prompt=default_system_prompt(),
         polish_enabled=user_settings.polish_enabled,
@@ -107,11 +109,16 @@ def _outcome(future: Future) -> tuple[str | None, ServiceError | None]:
         return None, exc
 
 
-def transcribe_both(primary: AsrService, secondary: AsrService,
+def transcribe_both(primary: AsrService, secondary: AsrService | None,
                     wav_bytes: bytes) -> tuple[tuple[str | None, ServiceError | None], ...]:
-    """Send the Recording to both ASR services at once; return (text, error) for each."""
+    """Send the Recording to both ASR services at once; return (text, error) for each.
+
+    A secondary that is off (None) yields (None, None): Polish uses the primary text alone.
+    """
     with ThreadPoolExecutor(max_workers=2) as pool:
         primary_future = pool.submit(transcribe, primary, wav_bytes)
+        if secondary is None:
+            return _outcome(primary_future), (None, None)
         secondary_future = pool.submit(transcribe, secondary, wav_bytes)
         return _outcome(primary_future), _outcome(secondary_future)
 
