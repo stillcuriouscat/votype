@@ -10,6 +10,7 @@ notifications are appended as JSON lines to D/typed.jsonl and D/notified.jsonl.
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from tests.thin.fake_recorder import MODES as RECORDER_MODES
@@ -28,7 +29,12 @@ class FileSink:
 
 
 class FakeTyper(FileSink):
+    def __init__(self, path: Path, delay_s: float) -> None:
+        super().__init__(path)
+        self.delay_s = delay_s
+
     def type_text(self, text: str) -> None:
+        time.sleep(self.delay_s)  # typing a long text into a window takes time too
         self.append({"text": text})
 
 
@@ -47,6 +53,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--recorder-mode", choices=RECORDER_MODES, default="tone")
     parser.add_argument("--max-recording-bytes", type=int, default=daemon.MAX_RECORDING_BYTES)
+    parser.add_argument("--typing-delay-s", type=float, default=0.0)
     args = parser.parse_args()
 
     root = ConfigRoot(args.root)
@@ -66,7 +73,7 @@ def main() -> int:
     components = daemon.Components(
         recorder=SubprocessRecorder(recorder_argv),
         transcriber=daemon.pipeline_transcriber(root, api_key_file, notifier),
-        typer=FakeTyper(args.out_dir / "typed.jsonl"),
+        typer=FakeTyper(args.out_dir / "typed.jsonl", args.typing_delay_s),
         notifier=notifier,
         polishing_model=daemon.stored_polishing_model(root),
     )

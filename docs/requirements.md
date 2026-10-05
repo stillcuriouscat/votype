@@ -1,0 +1,82 @@
+# Votype requirements
+
+What the user relies on. Each requirement names who decided it and when, and the test that proves it.
+A requirement changes only by the user's decision; a test that proves one is never deleted or weakened
+without the user's approval (see CLAUDE.md). Terms are defined in CONTEXT.md.
+
+Status: **met** (a test proves it), **open** (not yet met or not yet proven).
+
+## R1. Recordings up to one hour are typed in full
+
+A Recording of any length up to 60 minutes is transcribed completely and its whole text is typed. A
+service's own length limit is never a reason to drop or reject a Recording; Votype cuts long Recordings into
+pieces at pauses, sends the pieces to the ASR services, and joins the texts in order.
+
+- To confirm with the user: what is typed when one piece fails (proposal: the other pieces' text, plus one
+  notification naming the failed piece's time range).
+
+- Decided by: the user, 2026-10-05 ("我们的需求是最长支持一小时的录音").
+- History: 2026-03-14 a 37 s Recording came out as three characters and a 187 s one as one sentence; the
+  fix cut audio into <= 30 s pieces at pauses (commit 8634d5d), with a regression test on real Recordings.
+  The 2026-10-02 rewrite deleted that test, and the SenseVoice service kept its default 300 s limit, so
+  Recordings over 5 minutes were rejected.
+- Proven by: a pre-release test against the real ASR services with real Recordings of about 5, 30 and 60
+  minutes (assembled from real speech), asserting complete text in order. Status: **open**.
+
+## R2. A Short Transcript is typed at once, without Polish
+
+With Polish on, a Recording whose primary text has fewer than 15 characters is typed as the primary text,
+without Polish; a primary text with no letter or digit is silence and types nothing. Both ASR services still
+run; the secondary text is only logged.
+
+- Decided by: the user, 2026-10-04 (data on 547 real Recordings).
+- Proven by: `tests/thin/test_short_transcript.py`. Status: **met**.
+
+## R3. Nothing goes wrong silently
+
+Every failure (a service down, Polish empty or cut off, a dead microphone, a recorder crash, typing failure)
+is reported once by a notification and in errors.log, and the user gets the best text still available. A
+multi-line result is typed as one line, so it never presses Enter.
+
+- Decided by: the user, 2026-10-01 (ADR 0001) and 2026-10-02/05 (dead microphone, recorder crash, empty or
+  cut-off Polish, newlines).
+- Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard and cut-off output),
+  `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash). Status: **open** —
+  not yet proven: empty Polish output (fix on fix/silent-polish, not merged), typing failure, empty Recording,
+  internal error, the hotkey pressed while the daemon is not running.
+
+## R4. Text reaches every kind of window
+
+Dictation is typed into the focused window: Kitty, other terminals, browsers (Chrome) and other GUI
+applications (Obsidian).
+
+- Decided by: the user, 2026-10-02/03 (paste into Chrome and Obsidian failed).
+- Proven by: `tests/thin/test_paste_typing.py` (GTK window, non-Kitty terminal); a real Chrome test is
+  **open** (feat/deb-upgrade).
+
+## R5. Install and upgrade with one command
+
+`sudo dpkg -i votype.deb` installs or upgrades everything: it replaces the files, stops the old daemon and
+starts the new one for logged-in users. The user's Settings and Training data survive every upgrade.
+
+- Decided by: the user, 2026-10-03.
+- Proven by: the pre-release check installing the current Production version, upgrading it with
+  `sudo dpkg -i` while it runs, then running every desktop test. Status: **open** (feat/deb-upgrade).
+
+## R6. Settings are explicit and checked
+
+No service address is built into the code. Settings live in the settings database; `votype setup` fills
+them on first use; the primary ASR service must pass its check, the other services may be left off. A
+change is saved only when every service that is on passes its check. Settings are edited from a local web
+page opened from the tray.
+
+- Decided by: the user, 2026-10-05.
+- Proven by: Chinese BDD scenarios for Setup and the settings page. Status: **open** (feat/settings-setup).
+
+## R7. Pronunciation helps Polish (optional)
+
+When the Phoneme service is on, its IPA phonemes go into the Polish request. It is off unless the user
+sets it up; when it is off or fails, Polish runs without it.
+
+- Decided by: the user, 2026-10-04/05 (A/B on 95 real Recordings: English-term recall 75% -> 79%).
+- Proven by: open (feat/zipa-service, then Votype integration).

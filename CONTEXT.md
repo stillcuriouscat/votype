@@ -46,6 +46,18 @@ _Avoid_: post-processor, preset, LLM
 The OpenAI-compatible base URL that serves Polishing models. An external dependency, not part of this project.
 _Avoid_: proxy, tunnel, backend
 
+**Phoneme service**:
+An optional external service, reached by base URL, that turns a Recording into IPA phonemes (no tones, no word boundaries). When it is on, its phonemes go into the Polish request as evidence of pronunciation; when it is off or fails, Polish runs without them.
+_Avoid_: ZIPA (the model it runs), phone recognizer, G2P
+
+**Settings**:
+Everything the user configures: the base URL and on/off state of each ASR service, the Polishing endpoint and the Phoneme service, the Polishing model and the API key file. Stored only in the settings database under the config root; the code holds no service addresses. A change is saved only after every service that is on passes its check; otherwise nothing is saved.
+_Avoid_: config, preferences, defaults
+
+**Setup**:
+The first-run dialogue (`votype setup`) that fills empty Settings. The primary ASR service must pass its check or Setup fails; any other service may be left empty or, after a failed check, turned off at the user's choice.
+_Avoid_: install wizard, onboarding
+
 **Term list**:
 Hand-maintained spellings of names and jargon given to every Polish request.
 _Avoid_: vocab, glossary, hotwords

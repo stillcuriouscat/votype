@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import asr_reply, models_reply, openai_endpoint
+from tests.thin.conftest import LONG_PRIMARY, asr_reply, models_reply, openai_endpoint
 from votype import cli
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -208,7 +208,7 @@ def stored_services(fake_service, endpoint, config_root):
     """Fake primary, secondary and Polishing endpoint, all stored as settings."""
 
     def start(polished="最终。"):
-        primary = fake_service(asr_reply("主文本"))
+        primary = fake_service(asr_reply(LONG_PRIMARY))
         secondary = fake_service(asr_reply("secondary text"))
         polishing = endpoint(polished=polished)
         assert set_setting(config_root, "primary-asr", primary.base_url) == 0
@@ -243,7 +243,7 @@ def test_setting_change_applies_to_next_transcription(stored_services, fake_serv
                                                       api_key_file):
     primary, _secondary, polishing = stored_services()
     transcribe(config_root, recording, api_key_file)
-    new_primary = fake_service(asr_reply("新主文本"))
+    new_primary = fake_service(asr_reply("新的主识别服务返回的足够长的文本"))
 
     set_setting(config_root, "primary-asr", new_primary.base_url)
     set_setting(config_root, "polishing-model", "gpt-5.5", "--api-key-file", str(api_key_file))
@@ -257,7 +257,7 @@ def test_setting_change_applies_to_next_transcription(stored_services, fake_serv
 def test_flags_override_stored_settings_for_one_run(stored_services, fake_service, config_root, recording,
                                                     api_key_file, capsys):
     primary, _secondary, polishing = stored_services()
-    other_primary = fake_service(asr_reply("别的"))
+    other_primary = fake_service(asr_reply("另一个主识别服务返回的足够长文本"))
 
     transcribe(config_root, recording, api_key_file,
                "--primary-asr", other_primary.base_url, "--polishing-model", "gpt-override")
