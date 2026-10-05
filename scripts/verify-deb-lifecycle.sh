@@ -50,9 +50,9 @@ check_installed() {
     esac
     [ "$(as_tester "cd /src && votype --version")" = "votype $version" ] \
         || fail "$step: a source checkout in the cwd shadowed the installed code"
-    [ ! -e /etc/systemd/user/graphical-session.target.wants/votype.service ] || fail "$step: unit auto-enabled"
+    [ -L /etc/systemd/user/graphical-session.target.wants/votype.service ] || fail "$step: unit not enabled by postinst"
     [ "$(sha256sum < "$CSV")" = "$CSV_SUM" ] || fail "$step: transcriptions.csv changed"
-    pass "$step: version $version, files listed by dpkg -L, status=production, unit not enabled, CSV unchanged"
+    pass "$step: version $version, files listed by dpkg -L, status=production, unit enabled, CSV unchanged"
 }
 
 check_absent() {
@@ -105,5 +105,7 @@ pass "guard: Candidate and source refuse VOTYPE_ROOT=Production (and a subdir); 
 apt-get remove -y -qq votype >/dev/null 2>&1 || fail "remove"
 check_absent "remove"
 apt-get install -y -qq "$A" >/dev/null 2>&1 && apt-get purge -y -qq votype >/dev/null 2>&1 || fail "purge"
+[ ! -e /etc/systemd/user/graphical-session.target.wants/votype.service ] \
+    && [ ! -L /etc/systemd/user/graphical-session.target.wants/votype.service ] || fail "purge: enable link left"
 check_absent "purge"
 '

@@ -52,7 +52,7 @@ write_changelog() {
 stage_package() {
     local pkg="$1" version="$2" init
     install -d "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/votype" \
-        "$pkg/usr/lib/systemd/user" "$pkg/usr/share/doc/votype"
+        "$pkg/usr/lib/systemd/user" "$pkg/usr/share/doc/votype" "$pkg/usr/share/man/man1"
     cp -r "$REPO_ROOT/votype" "$pkg/usr/share/votype/"
     find "$pkg/usr/share/votype" \( -name __pycache__ -o -name '*.pyc' \) -prune -exec rm -rf {} +
     init="$pkg/usr/share/votype/votype/__init__.py"
@@ -62,6 +62,9 @@ stage_package() {
     install -m 0644 "$REPO_ROOT/packaging/votype.service" "$pkg/usr/lib/systemd/user/votype.service"
     install -m 0644 "$REPO_ROOT/packaging/copyright" "$pkg/usr/share/doc/votype/copyright"
     write_changelog "$version" | gzip -9n > "$pkg/usr/share/doc/votype/changelog.gz"
+    gzip -9n < "$REPO_ROOT/packaging/votype.1" > "$pkg/usr/share/man/man1/votype.1.gz"
+    install -m 0755 "$REPO_ROOT/packaging/postinst" "$REPO_ROOT/packaging/prerm" "$REPO_ROOT/packaging/postrm" \
+        "$pkg/DEBIAN/"
     find "$pkg" -type d -exec chmod 0755 {} +
     find "$pkg/usr" -type f -exec chmod 0644 {} +
     chmod 0755 "$pkg/usr/bin/votype"

@@ -316,6 +316,21 @@ def no_key_file(world):
     key_file(world).unlink(missing_ok=True)
 
 
+DAMAGED_BYTES = b"this is not an SQLite database, it was damaged" * 100
+
+
+@given("设置库文件坏了，不是一个能读的数据库")
+def damaged_settings(world):
+    world.root.path.mkdir(parents=True, exist_ok=True)
+    world.root.settings_db.write_bytes(DAMAGED_BYTES)
+
+
+@then("坏掉的设置库文件原样留在旁边")
+def damaged_file_kept(world):
+    kept = list(world.root.path.glob("settings.db.damaged-*"))
+    assert len(kept) == 1 and kept[0].read_bytes() == DAMAGED_BYTES
+
+
 @given("已经保存过这样的设置:")
 def stored_settings(world, datatable):
     rows = {SETTINGS[name]: VALUES.get(value, expand(world, value)) for name, value in table_rows(datatable)}

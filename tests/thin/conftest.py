@@ -25,6 +25,7 @@ from votype import settings
 from votype.config import ConfigRoot
 
 SAMPLE_RATE = 16000
+LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
 
 
 @dataclass
@@ -112,8 +113,9 @@ def asr_reply(text):
     return lambda _request: (200, {"text": text})
 
 
-def polish_reply(text):
-    return lambda _request: (200, {"choices": [{"message": {"role": "assistant", "content": text}}]})
+def polish_reply(text, finish_reason="stop"):
+    choice = {"message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}
+    return lambda _request: (200, {"choices": [choice]})
 
 
 def models_reply(model_ids):
@@ -192,3 +194,13 @@ def all_on(primary: str, secondary: str, polishing: str, api_key_file, model: st
 def store(root, current: settings.Settings) -> settings.Settings:
     """Store Settings directly, skipping the service checks (tests set up their fakes this way)."""
     return settings.save(root if isinstance(root, ConfigRoot) else ConfigRoot(Path(root)), current)
+
+
+def store_services(root, primary: str, secondary: str, polishing: str, api_key_file,
+                   model: str = "test-model") -> settings.Settings:
+    """Store the three services as on (what a test passes as flags), keeping a Polish switch and a single
+    ASR the test stored before."""
+    root = root if isinstance(root, ConfigRoot) else ConfigRoot(Path(root))
+    before = settings.load(root)
+    keep = {} if before is None else {"polish_enabled": before.polish_enabled, "single_asr": before.single_asr}
+    return store(root, all_on(primary, secondary, polishing, api_key_file, model, **keep))

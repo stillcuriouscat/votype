@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from tests.thin.conftest import all_on, asr_reply, models_reply, openai_endpoint, store
+from tests.thin.conftest import LONG_PRIMARY, all_on, asr_reply, models_reply, openai_endpoint, store
 from votype import chinese, cli, daemon, settings, training_data
 from votype.config import ConfigRoot
 
@@ -58,7 +58,7 @@ def change(root, **fields):
 @pytest.fixture
 def services(fake_service, root, api_key_file):
     """Primary (reports sensevoice-small), secondary (404 on /models) and Polishing endpoint, all stored."""
-    primary = fake_service(asr_service("主文本", ["sensevoice-small"]))
+    primary = fake_service(asr_service(LONG_PRIMARY, ["sensevoice-small"]))
     secondary = fake_service(asr_service("這個軟體"))
     polishing = fake_service(openai_endpoint("润色。", ["gpt-x"]))
     store(root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file, "gpt-x"))
@@ -164,7 +164,7 @@ def test_polish_off_sends_only_to_the_chosen_asr_and_never_polishes(root, servic
 
     assert transcribe(root, recording, api_key_file) == 0
 
-    assert capsys.readouterr().out.strip() == "主文本"
+    assert capsys.readouterr().out.strip() == LONG_PRIMARY
     assert len(posts(primary)) == 1
     assert secondary.requests == [] and polishing.requests == []
 
@@ -188,7 +188,7 @@ def test_polish_off_needs_no_api_key(root, services, recording, tmp_path, capsys
 
     assert transcribe(root, recording, tmp_path / "no-such-key") == 0
 
-    assert capsys.readouterr().out.strip() == "主文本"
+    assert capsys.readouterr().out.strip() == LONG_PRIMARY
 
 
 def test_chosen_asr_failure_reports_and_types_nothing(root, services, recording, api_key_file,
@@ -258,7 +258,7 @@ def test_daemon_transcriber_reads_polish_off_per_recording(root, services, recor
     transcriber = daemon.pipeline_transcriber(root, api_key_file, notifier=_SilentNotifier())
 
     change(root, polish_enabled=False)
-    assert transcriber(recording, lambda: polishing_started.append(1)) == "主文本"
+    assert transcriber(recording, lambda: polishing_started.append(1)) == LONG_PRIMARY
     change(root, polish_enabled=True)
     assert transcriber(recording, lambda: polishing_started.append(1)) == "润色。"
 
@@ -303,6 +303,15 @@ def test_real_converter_turns_traditional_into_simplified(monkeypatch):
     if not chinese.available():
         pytest.skip("libopencc is not installed here (the sandbox); verified on the host")
     assert chinese.to_simplified("這個軟體們說") == "这个软体们说"
+
+
+def test_real_converter_keeps_english_letter_case(monkeypatch):
+    """Old test_firered_punc.py TestCasePreservation (2026-03): English terms keep their case (Git,
+    GitHub, API, gpt-5.6) through every step that rewrites text; with Polish off that is the converter.
+    Never skipped: the sandbox image installs libopencc, as the .deb depends on it."""
+    monkeypatch.undo()
+    assert (chinese.to_simplified("我們用 GitHub Actions 跑 API 測試，模型是 gpt-5.6-terra，iPhone 和 macOS 也行。")
+            == "我们用 GitHub Actions 跑 API 测试，模型是 gpt-5.6-terra，iPhone 和 macOS 也行。")
 
 
 def test_real_converter_without_the_library_raises_conversion_unavailable(monkeypatch):

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import asr_reply, openai_endpoint, store
+from tests.thin.conftest import LONG_PRIMARY, asr_reply, openai_endpoint, store
 from votype import cli, settings
 from votype.config import ConfigRoot
 
@@ -134,7 +134,7 @@ def stored_services(fake_service, endpoint, config_root):
     """Fake primary, secondary and Polishing endpoint, all stored as settings."""
 
     def start(polished="最终。"):
-        primary = fake_service(asr_reply("主文本"))
+        primary = fake_service(asr_reply(LONG_PRIMARY))
         secondary = fake_service(asr_reply("secondary text"))
         polishing = endpoint(polished=polished)
         stored = settings.load(ConfigRoot(config_root))
@@ -156,7 +156,7 @@ def chat_requests(service):
 def test_flags_override_stored_settings_for_one_run(stored_services, fake_service, config_root, recording,
                                                     api_key_file, capsys):
     primary, _secondary, polishing = stored_services()
-    other_primary = fake_service(asr_reply("别的"))
+    other_primary = fake_service(asr_reply("另一个主识别服务返回的足够长文本"))
 
     transcribe(config_root, recording, api_key_file,
                "--primary-asr", other_primary.base_url, "--polishing-model", "gpt-override")
@@ -176,3 +176,19 @@ def test_transcribe_rejects_malformed_override_url(stored_services, config_root,
 
     assert exit_code != 0
     assert primary.requests == [] and chat_requests(polishing) == []
+
+
+@pytest.mark.parametrize("command", [["settings", "show"], ["settings", "set", "primary-asr", "http://h:1/v1"],
+                                     ["status"]])
+def test_damaged_settings_database_names_the_file_and_votype_setup(config_root, capsys, command):
+    """Decision 6a: refuse to work on a damaged settings.db; say which file and how to repair it."""
+    config_root.mkdir()
+    damaged = config_root / "settings.db"
+    damaged.write_bytes(b"not an SQLite database" * 200)
+
+    exit_code = votype(config_root, *command)
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert str(damaged) in captured.err and "votype setup" in captured.err
+    assert damaged.read_bytes() == b"not an SQLite database" * 200  # never overwritten

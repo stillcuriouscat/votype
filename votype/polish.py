@@ -6,7 +6,7 @@ from importlib import resources
 
 from votype.http_client import ServiceError, post
 
-POLISH_TIMEOUT_S = 30.0
+POLISH_TIMEOUT_S = 60.0  # measured 2026-10-05: ~300 chars (a 60 s piece) took 7-15 s alone, up to 32 s with 4 in flight
 LENGTH_GUARD_RATIO = 2
 SERVICE_NAME = "Polishing endpoint"
 
@@ -16,6 +16,7 @@ class PolishingSettings:
     endpoint: str
     model: str
     api_key: str = field(repr=False)
+    api_key_error: str = ""  # why the key file could not be used; Polish then fails without a request
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,9 @@ def user_message(transcript: Transcript) -> str:
 
 
 def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcript) -> str:
-    """Return the final text; raise PolishError on any failure, including the length guard."""
+    """Return the final text; raise PolishError on any failure, including empty output and the length guard."""
+    if settings.api_key_error:
+        raise PolishError(settings.api_key_error)
     payload = {
         "model": settings.model,
         "messages": [
@@ -62,9 +65,14 @@ def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcri
     except ServiceError as exc:
         raise PolishError(exc.reason) from exc
     try:
-        output = reply["choices"][0]["message"]["content"].strip()
+        choice = reply["choices"][0]
+        output = choice["message"]["content"].strip()
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise PolishError(f"unexpected response: {reply!r}") from exc
+    if choice.get("finish_reason") == "length":
+        raise PolishError(f"output cut off at the model's output limit after {len(output)} chars")
+    if not output:
+        raise PolishError("empty output")
     if len(output) > LENGTH_GUARD_RATIO * len(transcript.primary):
         raise PolishError(
             f"length guard: output {len(output)} chars > {LENGTH_GUARD_RATIO}x "

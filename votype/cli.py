@@ -8,7 +8,7 @@ import wave
 from dataclasses import replace
 from pathlib import Path
 
-from votype import __version__, checks, config, daemon, pipeline, settings, setup
+from votype import __version__, checks, config, daemon, hotkey, pipeline, settings, setup
 from votype.desktop import NotifySendNotifier, XdotoolTyper
 from votype.http_client import ServiceError
 from votype.recorder import SubprocessRecorder
@@ -46,8 +46,7 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
     user_settings = replace(stored, **{name: value for name, value in overrides.items() if value is not None})
     if args.secondary_asr is not None:
         user_settings = replace(user_settings, secondary_asr_on=True)
-    api_key = config.read_api_key(user_settings.api_key_file) if user_settings.polish_enabled else ""
-    pipeline_settings = pipeline.settings_from(user_settings, api_key)
+    pipeline_settings = pipeline.settings_from(user_settings)
     result = pipeline.run(args.recording, pipeline_settings, config_root)
     for failure in result.failures:
         print(f"votype: {failure.message}", file=sys.stderr)
@@ -149,8 +148,13 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
     except daemon.DaemonAlreadyRunning as exc:
         print(f"votype: {exc}", file=sys.stderr)
         return 1
-    if settings.load(config_root) is None:  # the daemon still starts; Super+R tells the user to run Setup
-        logging.warning(settings.SETUP_HINT)
+    if config_root.installed:  # the hotkey runs /usr/bin/votype, so only the installed daemon may add it
+        logging.info(hotkey.ensure_toggle_hotkey())
+    try:  # the daemon starts anyway: Super+R then says what is wrong
+        if settings.load(config_root) is None:
+            logging.warning(settings.SETUP_HINT)
+    except sqlite3.Error as exc:
+        logging.error("%s", exc)
     page = SettingsPage(config_root).start()
     notifier = NotifySendNotifier(config_root.display_name)
     components = daemon.Components(
@@ -174,9 +178,34 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
 
 
 def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    reply = daemon.send_command(config_root.path, "toggle")
+    """The hotkey. With no daemon running, start one and say so (the old version's toggle_recording)."""
+    try:
+        reply = daemon.send_command(config_root.path, "toggle")
+    except daemon.DaemonNotRunning as exc:
+        print(f"votype: {exc}; starting it", file=sys.stderr)
+        return _start_daemon_for_hotkey(config_root)
+    except daemon.DaemonNotResponding as exc:
+        # It still holds the socket, so no other daemon can start; the old version also only waited.
+        message = daemon.failure_reporter(config_root, NotifySendNotifier(config_root.display_name)).report(
+            f"Service is not responding: {exc}\nRecording unavailable; if this lasts, restart it")
+        print(f"votype: {message}", file=sys.stderr)
+        return 1
     print(reply.get("message", reply.get("status")))
     return 0 if reply.get("ok") else 1
+
+
+def _start_daemon_for_hotkey(config_root: config.ConfigRoot) -> int:
+    notifier = NotifySendNotifier(config_root.display_name)
+    notifier.notify("Starting service, please wait...\nRecording unavailable until startup completes")
+    try:
+        daemon.start_in_background(config_root)
+    except daemon.DaemonStartFailed as exc:
+        daemon.failure_reporter(config_root, notifier).report(f"Service failed to start\n{exc}")
+        print(f"votype: the daemon failed to start: {exc}", file=sys.stderr)
+        return 1
+    notifier.notify("Service started!\nPress the hotkey again to start recording")
+    print("daemon started; press the hotkey again to start recording")
+    return 0
 
 
 def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
@@ -188,9 +217,22 @@ def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> in
         print("Daemon: not running (start it with `votype daemon`)")
         print(f"Polishing model: {settings.polishing_model_text(settings.load(config_root))}")
         return 1
+    except daemon.DaemonNotResponding:
+        print(f"Daemon: not responding (no reply within {daemon.CLIENT_TIMEOUT_S:g} s)")
+        return 1
     print(f"Daemon: {reply['status']}")
+    print(f"Daemon version: {_daemon_version(reply.get('version'))}")
     print(f"Polishing model: {reply['polishing_model']}")
     return 0
+
+
+def _daemon_version(version: str | None) -> str:
+    """The code the running daemon loaded; after an upgrade a daemon that was not restarted still runs the old one."""
+    if version is None:  # daemons built before 2026-10-05 do not report it
+        return f"unknown (older than this votype {__version__}; restart the daemon)"
+    if version != __version__:
+        return f"{version} (this votype is {__version__}; restart the daemon)"
+    return version
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -213,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config_root = config.select_config_root(args.root)
         return args.handler(args, config_root)
-    except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error, daemon.DaemonNotRunning) as exc:
+    except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error, daemon.DaemonNotRunning,
+            daemon.DaemonNotResponding) as exc:
         print(f"votype: {exc}", file=sys.stderr)
     return 1

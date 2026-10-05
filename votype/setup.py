@@ -226,7 +226,12 @@ def run(root: ConfigRoot) -> int:
     if not sys.stdin.isatty():
         print("votype: `votype setup` asks questions: run it in a terminal.", file=sys.stderr)
         return 1
-    stored = settings.load(root)
+    damaged = False
+    try:
+        stored = settings.load(root)
+    except settings.SettingsDamaged as exc:
+        print(f"{exc}.\nSetup starts from the suggestions; the damaged file is kept next to the new one.")
+        stored, damaged = None, True
     print(INTRO.format(root=root.path))
     try:
         new = ask_all(stored)
@@ -240,6 +245,8 @@ def run(root: ConfigRoot) -> int:
     if found:
         print("\n".join([FAILED, *found]))
         return 1
+    if damaged:
+        print(f"The damaged settings database is kept as {settings.set_aside_damaged(root)}.")
     settings.save(root, new)
     print(f"\n{summary(new)}\nSaved to {root.settings_db}.")
     return 0

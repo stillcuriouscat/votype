@@ -171,6 +171,9 @@ def test_training_csv_lives_under_root(tmp_path):
     assert ConfigRoot(tmp_path).training_csv == tmp_path / "transcriptions.csv"
 
 
+SUITE_TIMEOUT_S = 300
+
+
 def _snapshot(directory: Path) -> dict:
     if not directory.exists():
         return {}
@@ -180,6 +183,7 @@ def _snapshot(directory: Path) -> dict:
     }
 
 
+@pytest.mark.timeout(SUITE_TIMEOUT_S + 30)  # it runs the whole suite, so it outgrows the per-test limit
 def test_suite_leaves_production_config_untouched(tmp_path):
     """Run the whole votype suite under a fake HOME holding a Production config dir.
 
@@ -197,7 +201,7 @@ def test_suite_leaves_production_config_untouched(tmp_path):
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "tests/thin", "-q",
          "-p", "no:cacheprovider", "-k", "not test_suite_leaves_production_config_untouched"],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=300,
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=SUITE_TIMEOUT_S,
     )
 
     assert result.returncode == 0, result.stdout + result.stderr

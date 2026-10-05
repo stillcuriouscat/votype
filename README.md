@@ -39,9 +39,11 @@ Votype calls up to four HTTP services. Running them is their own job (for exampl
 
 **ASR contract** (OpenAI-compatible): `multipart/form-data` with `file` (16 kHz, 16-bit mono WAV), `model` and `response_format=json`; the reply is JSON with a `text` field. Any server that implements this works, such as FunASR's server for SenseVoice and whisper.cpp's server for Whisper.
 
-**Polishing contract** (OpenAI-compatible chat completions): a system prompt (merge instructions plus the Term list) and one user message holding `Chinese ASR: ...` and, when available, `English ASR: ...`. The API key is read from a file (its path is a setting, `api-key-file`; the key itself is never stored; `--api-key-file` overrides the path for one command) and sent as a Bearer token. A reply more than twice as long as the primary text is rejected (length guard).
+**Polishing contract** (OpenAI-compatible chat completions): a system prompt (merge instructions plus the Term list) and one user message holding `Chinese ASR: ...` and, when available, `English ASR: ...`. The API key is read from a file (its path is a setting, `api-key-file`; the key itself is never stored; `--api-key-file` overrides the path for one command) and sent as a Bearer token. An empty reply, or one more than twice as long as the primary text (length guard), is a Polish failure. Line breaks in the reply are kept: Kitty receives the text as a bracketed paste when the program in it enabled bracketed paste (shells, Claude Code), and other windows receive it through the clipboard, so a line break is never pressed as Enter there.
 
 **Checks**: every change to the settings (Setup, `votype settings set`, the settings page) first checks each service that is on, with one real request: an ASR or Phoneme service gets a bundled 1 s silent 16 kHz WAV and must answer JSON with `text`; for the Polishing endpoint the key file must be readable and `GET /models` must list the chosen model (no generation request). If any check fails, nothing is saved and the error names the service.
+
+**Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed as is, without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
 
 **Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or on the settings page, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
 
@@ -88,7 +90,7 @@ A development run refuses to start when its root is the Production root (or insi
 
 ## Packaging
 
-Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, and a systemd user unit `votype.service` that is not enabled automatically. Installing, upgrading or removing it never touches `~/.config/voice-input`.
+Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, a man page, and a systemd user unit `votype.service`. Installing, upgrading or removing it never touches `~/.config/voice-input`.
 
 ```bash
 scripts/build-deb.sh                          # -> dist/votype_<version>_all.deb (needs a clean checkout)
@@ -98,37 +100,58 @@ scripts/verify-deb-lifecycle.sh               # install/upgrade/downgrade/remove
 
 The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`.
 
-### Pre-deploy gate and Deploy
+### Install and upgrade
 
-Deploy (installing a Candidate as Production) goes only through `scripts/deploy`, and only for a .deb that passed the gate:
+The only install and upgrade command is:
 
 ```bash
-scripts/deploy --gate-only dist/votype_<version>_all.deb   # run the gate; writes a pass stamp keyed by the .deb's sha256
-scripts/deploy dist/votype_<version>_all.deb               # Deploy: needs the stamp, a terminal and typing "deploy"
+sudo dpkg -i votype_<version>_all.deb
 ```
 
-The gate refuses a checkout with uncommitted changes in `votype/ packaging/ scripts/ tests/` or a .deb built from other packaged sources. It then runs the sandbox tests, the desktop test below and `scripts/verify-deb-lifecycle.sh`. If all of them pass, it writes `~/.local/share/votype-releases/gate/<sha256>.ok`. Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gate/logs/`.
+The package's maintainer scripts are debhelper's own code for systemd user units (`packaging/postinst`, `prerm`, `postrm`, copied from `dh_installsystemduser`):
 
-**Desktop test** (`tests/gate/`). The whole test runs in a container: Ubuntu 24.04 with systemd as PID 1, Xvfb + `gnome-shell --x11` + the ubuntu-appindicators extension + `gsd-media-keys`, Kitty, and Midscene. It installs the Candidate with a real `apt install` and drives it through its packaged `votype.service` user unit (started by a real user manager). It checks:
+- install: enables `votype.service` for every user and starts it in every running user session;
+- upgrade: reloads every running user manager and restarts the running daemons, so they run the new code;
+- `dpkg -r`: stops the daemons; `dpkg -P`: also removes the enable links.
 
-- start, status (`channel=production`), restart and stop of the unit;
+A user manager that cannot be reached never fails the package. On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
+
+### Pre-release check
+
+Before a .deb is installed, `scripts/pre-release-check` runs exactly that install on a whole desktop machine in a container:
+
+```bash
+scripts/pre-release-check dist/votype_<version>_all.deb   # last line: the sudo dpkg -i command to run
+```
+
+It refuses a checkout with uncommitted changes in `votype/ packaging/ scripts/ tests/` or a .deb built from other packaged sources. Then:
+
+1. the sandbox tests;
+2. the install test (`tests/gate/desktop_gate.py`) in the gate container: the current Production .deb (`VOTYPE_PRODUCTION_DEB`, default: the release of the version installed on this host) is installed with `sudo dpkg -i`, enabled and running, with the user's Super+R binding; `sudo dpkg -i` of the Candidate must replace the running daemon with one that reports the Candidate's version and keep the hotkey; lintian must report no errors or warnings; then the whole desktop series runs on the installed system, followed by `dpkg -r`, `dpkg -P` and a fresh install that must enable and start the daemon and bind Super+R;
+3. the .deb lifecycle in a clean container (`scripts/verify-deb-lifecycle.sh`);
+4. on success a pass stamp `~/.local/share/votype-releases/gate/<sha256>.ok`, the .deb copied to `~/.local/share/votype-releases/`, and the install command printed.
+
+Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gate/logs/`.
+
+**Gate container** (`tests/gate/`): Ubuntu 24.04 with systemd as PID 1, Xvfb + `gnome-shell --x11` + the ubuntu-appindicators extension + `gsd-media-keys`, Kitty, Google Chrome and Midscene. The desktop series checks:
+
+- the packaged unit, status (`channel=production`) and restart;
 - the tray icon and its Settings... item;
 - Super+R pressed on the virtual display, which records one real Recording (the fixture is played through the speakers and heard by the microphone) and types its text into Kitty, where it must match the fixture's reference text (character error rate at most 0.5; `VOTYPE_GATE_FIXTURE`, `VOTYPE_GATE_REPLAY`);
-- a GNOME notification when the primary ASR URL points to an unused port;
 - `votype setup` driven through a pty (`tests/drivers/setup_driver.py`) before the hotkey checks;
-- the settings page flow (`tests/gui/settings-page.test.mjs`) and, until the user approves its removal, the old settings dialog flow (`tests/gui/settings-dialog.test.mjs`).
+- the settings page flow (`tests/gui/settings-page.test.mjs`) and, until the user approves its removal, the old settings dialog flow (`tests/gui/settings-dialog.test.mjs`);
+- a GNOME notification when the primary ASR URL points to an unused port; a dead microphone and a recorder that dies;
+- paste into a GTK window and into Google Chrome.
 
 Each run makes 1 Polish call and at most 40 Midscene vision calls, and stops at the first 429 or `usage_limit_reached`.
 
-The container shares only what `scripts/deploy` lists in one comment:
+The container shares only what `scripts/pre-release-check` lists in one comment:
 
 - the host's PulseAudio-protocol and PipeWire sockets. The fixture plays as its own `paplay` stream, named `votype-gate-smoke`. The default speaker is set to 100% and unmuted only while the fixture plays, then its exact volume and mute are restored (also on failure); this is the only host volume change. No audio server runs in the container, so the microphone is open only during a Recording.
 - `127.0.0.1:8040/8050/8317`, through a socat sidecar. The gate container itself has `--network none`, because `--network host` would also share the host's abstract Unix sockets (X11, D-Bus).
-- read-only: the .deb, `tests/`, the fixture and the API key file.
+- read-only: the Candidate and Production .debs, `tests/` and the fixture. The API key file is copied through stdin into a 0600 file of the container's desktop user, who has a uid of its own (61003), so the host user's per-uid kernel limits (inotify instances) do not apply to it.
 
 Everything else is the container's own: `/tmp`, `/run`, home, D-Bus, dconf, at-spi, the display and systemd. The container is limited to 2 CPUs, 4 GB of memory and 512 tasks. systemd needs a writable cgroup, so the container gets a private cgroup namespace and `SYS_ADMIN` (with AppArmor unconfined) to remount it read-write.
-
-Deploy backs up `~/.config/voice-input`, stops the legacy daemon (after checking its `/proc/<pid>/cmdline`), runs `sudo apt install` on the stamped .deb, runs `systemctl --user enable --now votype`, sets the custom0 hotkey to `/usr/bin/votype toggle`, checks `votype status`, and prints the rollback commands.
 
 ## Development
 
@@ -139,10 +162,10 @@ tests/thin/          test suite (fake HTTP services, fake recorder)
 tests/features/      Chinese Gherkin scenarios (pytest-bdd): Setup, settings page (headless Chromium), CLI, daemon
 tests/drivers/       setup_driver.py: drives the real `votype setup` through a pty (pexpect)
 tests/gui/           Midscene GUI checks (settings page, tray, notification)
-tests/gate/          pre-deploy gate container (Dockerfile, session units, in-container desktop test)
+tests/gate/          pre-release check container (Dockerfile, session units, in-container install test)
 docker-sandbox/      isolated test runner
-packaging/           .deb control template, launcher, systemd user unit
-scripts/             .deb build, Candidate runner, pre-deploy gate + Deploy, git hook installer
+packaging/           .deb control template, maintainer scripts, launcher, man page, systemd user unit
+scripts/             .deb build, Candidate runner, pre-release check, git hook installer
 ```
 
 Run the tests in the Docker sandbox (non-root, read-only source mount, no network, no host home):

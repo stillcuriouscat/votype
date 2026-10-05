@@ -93,3 +93,13 @@ def read_api_key(path: Path | str) -> str:
     if not key:
         raise ValueError(f"API key file is empty: {path}")
     return key
+
+
+def read_api_key_for_polish(path: Path) -> tuple[str, str]:
+    """(key, "") or ("", why the key cannot be used): a missing or empty key file fails Polish, not the Recording."""
+    try:
+        return read_api_key(path), ""
+    except OSError as exc:
+        return "", f"cannot read the API key file {path}: {exc.strerror or exc}"
+    except ValueError as exc:
+        return "", str(exc)

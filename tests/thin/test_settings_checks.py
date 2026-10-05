@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import all_on, asr_reply, openai_endpoint, store
+from tests.thin.conftest import LONG_PRIMARY, all_on, asr_reply, openai_endpoint, store
 from votype import cli, settings
 from votype.config import ConfigRoot
 
@@ -50,7 +50,7 @@ def services(fake_service, config_root, api_key_file):
     """Fake primary, secondary and Polishing endpoint, all on and stored (without checks)."""
 
     def start(polished="最终。", model_ids=MODELS):
-        primary = fake_service(asr_reply("主文本"))
+        primary = fake_service(asr_reply(LONG_PRIMARY))
         secondary = fake_service(asr_reply("secondary text"))
         polishing = fake_service(openai_endpoint(polished, list(model_ids)))
         store(config_root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file,
@@ -317,7 +317,7 @@ def test_transcribe_uses_stored_urls_model_and_key_file(services, config_root, r
 def test_setting_change_applies_to_next_transcription(services, fake_service, config_root, recording):
     primary, _secondary, polishing = services()
     transcribe(config_root, recording)
-    new_primary = fake_service(asr_reply("新主文本"))
+    new_primary = fake_service(asr_reply("新的主识别服务返回的足够长的文本"))
 
     assert set_setting(config_root, "primary-asr", new_primary.base_url) == 0
     assert set_setting(config_root, "polishing-model", "gpt-5.5") == 0
@@ -349,4 +349,4 @@ def test_secondary_off_sends_only_to_the_primary(services, config_root, recordin
     assert transcribe(config_root, recording) == 0
 
     assert secondary.requests == []
-    assert posts(polishing)[0].json()["messages"][1]["content"] == "Chinese ASR: 主文本"
+    assert posts(polishing)[0].json()["messages"][1]["content"] == f"Chinese ASR: {LONG_PRIMARY}"

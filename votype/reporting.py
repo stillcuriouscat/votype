@@ -55,11 +55,21 @@ class Reporter:
             f.write(f"{timestamp} {message}\n")
 
     def report(self, message: str) -> str:
-        """Log and notify one failure; return the redacted text that was reported."""
+        """Log and notify one failure; return the redacted text that was reported.
+
+        A log that cannot be written (full disk, permissions) never hides the failure: the notification
+        says so instead.
+        """
         text = self._redact(message)
-        self._append_log(text)
+        try:
+            self._append_log(text)
+        except OSError as exc:
+            text = f"{text} (not written to {self.log_path}: {exc.strerror or exc})"
         try:
             self.notify(NOTIFICATION_SUMMARY, text)
         except Exception as exc:  # noqa: BLE001 - a broken notifier must not break the pipeline
-            self._append_log(self._redact(f"desktop notification failed: {exc!r}"))
+            try:
+                self._append_log(self._redact(f"desktop notification failed: {exc!r}"))
+            except OSError:
+                pass  # neither channel works; nothing is left to tell
         return text

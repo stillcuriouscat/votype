@@ -3,13 +3,16 @@
 import os
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from votype import daemon, recordings
+from tests.thin.fake_recorder import STOPPED_EXIT_CODE
+from votype import daemon, recordings, settings
 from votype.config import ConfigRoot, PRODUCTION_CONFIG_ROOT
+from votype.daemon import Status
 from votype.recorder import RecorderError, SubprocessRecorder
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -115,6 +118,58 @@ def test_default_cap_is_ten_gib():
     assert daemon.MAX_RECORDING_BYTES == 10 * 1024 ** 3
 
 
+# --- status sequence (the tray icon) -----------------------------------------------
+
+class InstantRecording:
+    pid = 1
+
+    def stop(self) -> None:
+        pass
+
+
+class InstantRecorder:
+    def start(self, output: Path) -> InstantRecording:
+        output.write_bytes(b"\0" * 1000)
+        return InstantRecording()
+
+
+@pytest.mark.parametrize("polish_enabled, expected", [
+    (True, [Status.IDLE, Status.RECORDING, Status.PROCESSING, Status.POLISHING, Status.IDLE]),
+    (False, [Status.IDLE, Status.RECORDING, Status.PROCESSING, Status.IDLE]),
+])
+def test_status_sequence_of_one_recording(tmp_path, polish_enabled, expected):
+    """Regression (bd 183, 2026-04-04): the tray icon flickered polishing -> processing -> idle and
+    switched to processing repeatedly. Each status appears once, in order, and idle comes after typing."""
+    seen, seen_when_typing = [], []
+    done = threading.Event()
+
+    def on_status(status: Status) -> None:
+        seen.append(status)
+        if len(seen) > 1 and status == Status.IDLE:
+            done.set()
+
+    def transcriber(_recording: Path, on_polishing) -> str:
+        if polish_enabled:
+            on_polishing()
+        return "终。"
+
+    class Typer:
+        def type_text(self, text: str) -> None:
+            seen_when_typing.append(list(seen))
+
+    components = daemon.Components(recorder=InstantRecorder(), transcriber=transcriber, typer=Typer(),
+                                   notifier=None,
+                                   load_settings=lambda: settings.Settings(primary_asr="http://127.0.0.1:1/v1"))
+    core = daemon.Daemon(ConfigRoot(tmp_path), components)
+    core.add_status_listener(on_status)
+
+    assert core.toggle()["ok"] and core.toggle()["ok"]
+    assert done.wait(timeout=5)
+
+    assert seen == expected
+    assert seen_when_typing == [expected[:-1]]
+
+
 # --- recorder -----------------------------------------------------------------------
 
 FAKE_RECORDER = [sys.executable, "-m", "tests.thin.fake_recorder"]
@@ -152,7 +207,18 @@ def test_recorder_that_exited_while_recording_raises_on_stop(in_repo, tmp_path):
 def test_recorder_stopped_normally_does_not_raise(in_repo, tmp_path):
     active = SubprocessRecorder(FAKE_RECORDER).start(tmp_path / "out.wav")
 
-    active.stop()  # SIGTERM from us is not a failure, whatever the exit code
+    active.stop()  # exits with pw-record's code for SIGTERM: a normal stop
+
+    assert active.process.returncode == STOPPED_EXIT_CODE
+
+
+def test_recorder_failing_as_it_is_stopped_raises(in_repo, tmp_path):
+    """Regression (2026-10-05, bd voice_input-yoh): the recorder exited with an error just as it was
+    stopped; stop() sent SIGTERM, never looked at the exit code, and the Recording was processed."""
+    active = SubprocessRecorder(FAKE_RECORDER + ["--mode", "dies-on-stop"]).start(tmp_path / "out.wav")
+
+    with pytest.raises(RecorderError, match="stopped while recording.*code 3.*device disappeared"):
+        active.stop()
 
 
 def test_recorder_stderr_cannot_block_the_recorder(in_repo, tmp_path):
@@ -179,7 +245,8 @@ def test_recorder_ignoring_sigterm_is_killed(tmp_path):
                 "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
 
     active = SubprocessRecorder(stubborn, stop_timeout_s=0.5).start(tmp_path / "out.wav")
-    active.stop()
+    with pytest.raises(RecorderError, match="killed"):  # its WAV was never finished: not a normal stop
+        active.stop()
 
     with pytest.raises(ProcessLookupError):
         os.kill(active.pid, 0)

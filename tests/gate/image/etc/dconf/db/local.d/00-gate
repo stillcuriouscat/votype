@@ -8,12 +8,3 @@ lock-enabled=false
 
 [org/gnome/desktop/session]
 idle-delay=uint32 0
-
-[org/gnome/settings-daemon/plugins/media-keys]
-custom-keybindings=['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']
-
-# The hotkey exactly as scripts/deploy sets it on the host.
-[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0]
-name='Votype'
-command='/usr/bin/votype toggle'
-binding='<Super>r'

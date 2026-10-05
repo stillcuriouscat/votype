@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: all
 Maintainer: stillcuriouscat <stillcuriouscat@gmail.com>
 Installed-Size: @INSTALLED_SIZE@
-Depends: python3 (>= 3.12), python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, pipewire-bin, xdotool, x11-utils, xclip, libnotify-bin, libopencc1.1, libopencc-data
+Depends: python3 (>= 3.12), python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, pipewire-bin, xdotool, x11-utils, xclip, libnotify-bin, libglib2.0-bin, init-system-helpers (>= 1.66~), libopencc1.1, libopencc-data
 Section: utils
 Priority: optional
 Homepage: https://github.com/stillcuriouscat/votype

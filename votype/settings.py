@@ -14,8 +14,8 @@ key/value table; unknown rows, columns and tables are ignored, never dropped or 
 """
 
 import sqlite3
-from collections.abc import Iterable
-from contextlib import closing
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -93,6 +93,10 @@ class Settings:
 
 _FIELDS = dict(zip(KEYS, (f.name for f in fields(Settings)), strict=True))
 _CHOICES = {key: (ON, OFF) for key in SWITCH_KEYS} | {SINGLE_ASR: ASR_KEYS}
+
+
+class SettingsDamaged(sqlite3.DatabaseError):
+    """The settings database is not a readable SQLite database; Votype refuses to work until it is repaired."""
 
 
 class InvalidSettingError(ValueError):
@@ -220,7 +224,7 @@ def load(root: ConfigRoot) -> Settings | None:
     """
     if not root.settings_db.exists():
         return None
-    with closing(_connect(root)) as db:
+    with _database(root) as db:
         db.execute(_SCHEMA)  # the file may exist before its first writer created the table
         rows = dict(db.execute("SELECT key, value FROM settings").fetchall())
     if not rows.get(PRIMARY_ASR):
@@ -235,6 +239,13 @@ def load(root: ConfigRoot) -> Settings | None:
     return Settings(**stored)
 
 
+def set_aside_damaged(root: ConfigRoot) -> Path:
+    """Rename a damaged settings database out of the way (never deleted); returns its new path."""
+    aside = root.settings_db.with_name(f"{root.settings_db.name}.damaged-{datetime.now():%Y%m%d-%H%M%S}")
+    root.settings_db.rename(aside)
+    return aside
+
+
 def save(root: ConfigRoot, new: Settings) -> Settings:
     """Store all of `new` in one transaction, unchecked. Change paths use checks.save_checked instead.
 
@@ -243,7 +254,7 @@ def save(root: ConfigRoot, new: Settings) -> Settings:
     root.path.mkdir(parents=True, exist_ok=True)
     now = datetime.now().isoformat(timespec="seconds")
     rows = new.as_rows()
-    with closing(_connect(root)) as db:
+    with _database(root) as db:
         db.execute(_SCHEMA)
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -316,3 +327,20 @@ def _connect(root: ConfigRoot) -> sqlite3.Connection:
     db = sqlite3.connect(root.settings_db, timeout=BUSY_TIMEOUT_S, isolation_level=None)
     db.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_S * 1000)}")
     return db
+
+
+@contextmanager
+def _database(root: ConfigRoot) -> Iterator[sqlite3.Connection]:
+    """An open settings database; a damaged file raises SettingsDamaged naming it and the repair.
+
+    OperationalError (locked, unable to open) is not damage and passes through unchanged.
+    """
+    try:
+        with closing(_connect(root)) as db:
+            yield db
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError as exc:
+        raise SettingsDamaged(f"the settings database {root.settings_db} is damaged ({exc}); "
+                              f"run `votype setup` to repair it") from exc
+
