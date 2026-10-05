@@ -12,7 +12,7 @@ An ablation study on 120 real recordings showed which parts matter: the secondar
 
 - Both ASR models run as separate third-party servers (in `~/code/asr-services`, not in this repo): SenseVoice on CPU through FunASR's native C++ server, Whisper small q8_0 on GPU through whisper.cpp with flash attention disabled. Votype calls them over an OpenAI-compatible HTTP API.
 - Votype sends each Recording to both at once, sends the Transcript to the Polishing endpoint in one request, and types the result.
-- No retries, no fallback to other services, no keeping services alive. Failures are reported. Two exceptions keep text flowing: if the secondary ASR fails, the primary text is polished alone; if Polish fails, the primary text is typed.
+- No retries, no fallback to other services, no keeping services alive. Failures are reported. Two exceptions keep text flowing: if the secondary ASR fails, the primary text is polished alone; if Polish fails, the primary text is typed. (Amended 2026-10-05, user decision for R1: an ASR request for a piece of a long Recording is retried three times before its failure is reported, and the other pieces' text is still typed; a Recording that needs no cutting is still sent once.)
 
 ## Consequences
 

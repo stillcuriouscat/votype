@@ -27,12 +27,17 @@ pieces at pauses, sends the pieces to the ASR services, and joins the texts in o
   was still polished in one request (commit 8634d5d), with a regression test on real Recordings.
   The 2026-10-02 rewrite deleted that test, and the SenseVoice service kept its default 300 s limit, so
   Recordings over 5 minutes were rejected.
-- How (to be reworked on fix/long-rework, 2026-10-05): the merged version cuts 60 s pieces and polishes
-  each piece separately, which the user rejected.
+- How (measured 2026-10-05, fix/long-rework): pieces of at most 290 s, each cut at the quietest 300 ms in
+  its last 30 s; one piece in flight per ASR service, both services at once; an ASR request's timeout grows
+  with its audio (30 s, or 0.3 s per second of audio when that is more: over 100 s); a failed piece
+  request is retried 3 times (1, 2, 4 s apart); a silent piece adds no text; one Polish request for the
+  whole Transcript with a timeout of 60 s + 30 ms per primary character (a Recording of one piece keeps
+  the normal 30 s).
 - Proven by: `tests/thin/test_long_recordings.py` (sandbox, fake services that reject audio over 300 s
   like the real one) and `python3 -m tests.real.long_recordings` (real ASR services with the restored
   37 s / 187 s Recordings and about 5, 30 and 60 minutes of real Recordings, asserting complete text in
-  order; part of the pre-release check). Status: **open** until fix/long-rework is merged.
+  order, and with `--polish 60` one real Polish request for the whole 60 minute Transcript; part of the
+  pre-release check). Status: **met** once fix/long-rework is merged.
 
 ## R2. A Short Transcript is typed at once, without Polish
 

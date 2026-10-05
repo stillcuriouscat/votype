@@ -6,7 +6,9 @@ from importlib import resources
 
 from votype.http_client import ServiceError, post
 
-POLISH_TIMEOUT_S = 60.0  # measured 2026-10-05: ~300 chars (a 60 s piece) took 7-15 s alone, up to 32 s with 4 in flight
+POLISH_TIMEOUT_S = 30.0  # a Recording that needed no cutting
+LONG_POLISH_BASE_S = 60.0  # a long Recording's Polish: this + LONG_POLISH_S_PER_CHAR per primary character
+LONG_POLISH_S_PER_CHAR = 0.03
 LENGTH_GUARD_RATIO = 2
 SERVICE_NAME = "Polishing endpoint"
 
@@ -47,8 +49,23 @@ def user_message(transcript: Transcript) -> str:
     return message
 
 
-def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcript) -> str:
-    """Return the final text; raise PolishError on any failure, including empty output and the length guard."""
+def long_polish_timeout_s(transcript: Transcript) -> float:
+    """The Polish timeout for a long Recording's whole Transcript: it grows with the text.
+
+    Measured 2026-10-05, one request for the whole text (gpt-5.6-terra, finish_reason "stop", no
+    max_tokens needed): 1382 primary characters in 38.7 s, 8792 in 126.9 s, 17399 (60 minutes)
+    in 214.2 s, i.e. about 24 s + 11 ms per character. The timeout is about 2.6x that at every
+    length (101 s, 324 s, 582 s), as the same request can take twice as long when the endpoint is busy.
+    """
+    return LONG_POLISH_BASE_S + LONG_POLISH_S_PER_CHAR * len(transcript.primary)
+
+
+def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcript,
+           timeout_s: float | None = None) -> str:
+    """Return the final text; raise PolishError on any failure, including empty output and the length guard.
+
+    `timeout_s` defaults to POLISH_TIMEOUT_S.
+    """
     if settings.api_key_error:
         raise PolishError(settings.api_key_error)
     payload = {
@@ -61,7 +78,8 @@ def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcri
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {settings.api_key}"}
     url = f"{settings.endpoint.rstrip('/')}/chat/completions"
     try:
-        reply = post(SERVICE_NAME, url, json.dumps(payload).encode(), headers, POLISH_TIMEOUT_S)
+        reply = post(SERVICE_NAME, url, json.dumps(payload).encode(), headers,
+                     POLISH_TIMEOUT_S if timeout_s is None else timeout_s)
     except ServiceError as exc:
         raise PolishError(exc.reason) from exc
     try:
