@@ -83,7 +83,7 @@ A development run refuses to start when its root is the Production root (or insi
 
 ## Packaging
 
-Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, and a systemd user unit `votype.service`. Installing, upgrading or removing it never touches `~/.config/voice-input`.
+Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, a man page, and a systemd user unit `votype.service`. Installing, upgrading or removing it never touches `~/.config/voice-input`.
 
 ```bash
 scripts/build-deb.sh                          # -> dist/votype_<version>_all.deb (needs a clean checkout)
@@ -101,9 +101,13 @@ The only install and upgrade command is:
 sudo dpkg -i votype_<version>_all.deb
 ```
 
-The package has no maintainer scripts yet (the change that adds debhelper's user-unit scripts waits for the user's approval, because it replaces the test that requires none). Until then `dpkg -i` replaces the files but leaves a running daemon on the old code: `votype status` then flags it, and `systemctl --user restart votype` starts the new one. The pre-release check fails on exactly this.
+The package's maintainer scripts are debhelper's own code for systemd user units (`packaging/postinst`, `prerm`, `postrm`, copied from `dh_installsystemduser`):
 
-On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
+- install: enables `votype.service` for every user and starts it in every running user session;
+- upgrade: reloads every running user manager and restarts the running daemons, so they run the new code;
+- `dpkg -r`: stops the daemons; `dpkg -P`: also removes the enable links.
+
+A user manager that cannot be reached never fails the package. On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
 
 ### Pre-release check
 

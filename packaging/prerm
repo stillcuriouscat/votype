@@ -1,0 +1,11 @@
+#!/bin/sh
+# votype prerm: debhelper's code for systemd user units (dh_installsystemduser 13.14.1:
+# /usr/share/debhelper/autoscripts/prerm-systemd-user-stop), copied verbatim with
+# #UNITFILES# = votype.service. On remove (not on upgrade) it stops the running daemons of all users.
+set -e
+
+if [ -z "${DPKG_ROOT:-}" ] && [ "$1" = remove ] && [ -d /run/systemd/system ] ; then
+	deb-systemd-invoke --user stop votype.service >/dev/null || true
+fi
+
+exit 0

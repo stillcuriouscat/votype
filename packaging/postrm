@@ -1,0 +1,21 @@
+#!/bin/sh
+# votype postrm: debhelper's code for systemd user units (dh_installsystemduser 13.14.1:
+# /usr/share/debhelper/autoscripts/postrm-systemd-user and postrm-systemd-user-reload-only),
+# copied verbatim with #UNITFILES# = votype.service. Purge removes the enable links the postinst
+# made; remove reloads the user managers. The user's data in ~/.config/voice-input is never touched.
+set -e
+
+if [ "$1" = "purge" ]; then
+	if [ -z "${DPKG_ROOT:-}" ] && [ -x "/usr/bin/deb-systemd-helper" ] ; then
+		deb-systemd-helper --user purge votype.service >/dev/null || true
+	fi
+fi
+
+if [ -z "${DPKG_ROOT:-}" ] && [ "$1" = remove ] && [ -d /run/systemd/system ] ; then
+	# We reload user instances asynchronously here, as it's after a removal so
+	# it doesn't need to block until it completes, and we cannot rely on D-Bus
+	# being available as dbus-user-session is not a mandatory dependency
+	deb-systemd-invoke --user --no-dbus daemon-reload >/dev/null || true
+fi
+
+exit 0
