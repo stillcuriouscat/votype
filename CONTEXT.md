@@ -10,6 +10,10 @@ Global voice typing for Linux: the user presses a hotkey, speaks, and the polish
 One audio capture, from the first hotkey press to the second.
 _Avoid_: clip, session
 
+**Piece**:
+A part of a long Recording, cut at a pause, at most 60 seconds long. Each piece goes to the ASR services and to Polish on its own; the texts are joined in order. A Recording of 60 seconds or less is one piece. Pieces exist only in memory.
+_Avoid_: chunk, segment, slice
+
 **Transcript**:
 The pair of texts the two ASR services return for one Recording: the primary (Chinese-strong) and the secondary (English-strong).
 _Avoid_: ASR output, raw text
@@ -23,7 +27,7 @@ The weights an ASR service runs. Owned and downloaded by the ASR service, never 
 _Avoid_: model (on its own), speech model, weights
 
 **Polish**:
-Turning a Transcript into the final text with a single request to the Polishing endpoint.
+Turning a Transcript into the final text with a single request to the Polishing endpoint; a long Recording is polished with one request per Piece.
 _Avoid_: post-processing, PP, merge, fix
 
 **Short Transcript**:
@@ -80,6 +84,10 @@ _Avoid_: dev environment, workspace
 A built package that is not yet installed, run in isolation for the final end-to-end test.
 _Avoid_: staging, test daemon, release
 
+**Pre-release check**:
+`scripts/pre-release-check` on a Candidate: the sandbox tests, then the Candidate installed with `sudo dpkg -i` over a running Production in the gate container and every desktop test run on that installed system.
+_Avoid_: gate (for the whole check), deploy gate, CI
+
 **Deploy**:
-Installing a Candidate that passed its end-to-end test as the new Production. Only the user triggers it.
+The user installing a Candidate that passed its Pre-release check as the new Production, with `sudo dpkg -i`. Only the user triggers it; no script does it for them.
 _Avoid_: promote, release, cut over

@@ -21,7 +21,7 @@ import pytest
 
 from tests.thin.conftest import LONG_PRIMARY, FakeService, asr_reply, polish_reply
 from tests.thin.daemon_harness import TYPING_FAILURE
-from votype import cli, daemon
+from votype import __version__, cli, daemon
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STARTUP_TIMEOUT_S = 10.0
@@ -695,10 +695,37 @@ def test_cli_status_and_toggle(start_daemon, capsys):
     toggle_out = capsys.readouterr().out
 
     assert "Daemon: idle" in status_out
+    assert f"Daemon version: {__version__}\n" in status_out
     assert "Polishing model: test-model" in status_out
     assert "channel=development" in status_out
     assert "recording" in toggle_out.lower()
     assert under_test.status() == "recording"
+
+
+def test_cli_status_flags_a_daemon_that_reports_no_version(tmp_path, capsys):
+    """A daemon from before version reporting (2.0.0~git20261002152536.f3632e2) replies without "version"."""
+    root = tmp_path / "old-daemon"
+    listener = daemon.bind_socket(root)
+
+    def answer_once():
+        connection, _ = listener.accept()
+        with connection:
+            connection.recv(4096)
+            connection.sendall(json.dumps({"ok": True, "status": "idle", "recorder_pid": None,
+                                           "polishing_model": "m", "root": str(root),
+                                           "channel": "development"}).encode() + b"\n")
+
+    server = threading.Thread(target=answer_once)
+    server.start()
+    try:
+        exit_code = cli.main(["--root", str(root), "status"])
+    finally:
+        server.join(timeout=5)
+        listener.close()
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert f"Daemon version: unknown (older than this votype {__version__}; restart the daemon)" in out
 
 
 def test_cli_status_without_daemon_is_clear(tmp_path, capsys):

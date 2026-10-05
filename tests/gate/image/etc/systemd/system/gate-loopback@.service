@@ -3,7 +3,7 @@ Description=Gate loopback port %i -> host service (through the sidecar's Unix so
 
 [Service]
 # The container has no network. 127.0.0.1:%i inside it reaches the host's 127.0.0.1:%i only through
-# /gate-services/%i.sock, which the sidecar container (scripts/deploy) forwards to the host port.
+# /gate-services/%i.sock, which the sidecar container (scripts/pre-release-check) forwards to the host port.
 ExecStart=/usr/bin/socat TCP-LISTEN:%i,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/gate-services/%i.sock
 User=nobody
 

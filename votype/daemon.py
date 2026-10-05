@@ -26,7 +26,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
-from votype import config, pipeline, recordings, settings
+from votype import __version__, config, pipeline, recordings, settings
 from votype.config import ConfigRoot
 from votype.recorder import RecorderError
 from votype.reporting import Reporter
@@ -229,6 +229,7 @@ class Daemon:
         return {
             "ok": True,
             "status": status.value,
+            "version": __version__,
             "recorder_pid": active.pid if active else None,
             "polishing_model": model,
             "root": str(self.root.path),

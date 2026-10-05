@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
-# Pre-deploy gate and Deploy: the only way to install a Candidate .deb as Production.
+# Pre-release check of a Candidate .deb. Installing it is up to the user, and only with
+#   sudo dpkg -i votype_<version>_all.deb
+# so this check runs exactly that command on a whole desktop machine in a container first.
 #
-# Usage:
-#   scripts/deploy --gate-only DEB   run the gate; on success write a pass stamp for DEB's sha256
-#   scripts/deploy DEB               Deploy DEB: needs its pass stamp and an interactive confirm
+# Usage: scripts/pre-release-check DEB
 #
-# The gate (any failure stops it; nothing on the host is changed):
+# Steps (any failure stops the check; nothing on the host is installed or restarted):
 #   1. the checkout is clean and its packaged sources are the ones DEB was built from
 #   2. sandbox tests (docker-sandbox/run-tests.sh)
-#   3. desktop + real-microphone test in the gate container (tests/gate/): real `apt install` of
-#      DEB, its systemd user unit, the tray, Super+R, a GNOME notification, the settings dialog,
-#      and one real Recording played through the speakers and typed into a terminal
+#   3. install test in the gate container (tests/gate/desktop_gate.py): the current Production .deb
+#      is installed with `sudo dpkg -i` and its daemon runs as on the user's desktop; then
+#      `sudo dpkg -i DEB` upgrades it (new daemon process, new version, hotkey kept); lintian; the
+#      whole desktop series on the installed system (tray, Super+R with one real Recording played
+#      through the speakers, settings dialog, notifications, recorder failures, paste into a GTK
+#      window and into Google Chrome); `dpkg -r`, `dpkg -P`, and a fresh install
 #   4. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
-#   5. pass stamp: ~/.local/share/votype-releases/gate/<sha256>.ok
+#   5. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
+#      earlier releases; the last line printed is the install command
 #
-# Env: VOTYPE_GATE_FIXTURE (the WAV played in step 3), VOTYPE_GATE_REPLAY (JSON list of
-# {"wav", "ref"}; the typed text must match the fixture's ref), VOTYPE_GATE_PLAY_VOLUME (its paplay stream
-# volume, default 65536 = 100%), VOTYPE_RELEASES_DIR. The only host volume change: the default
-# speaker is at 100% and unmuted while the fixture plays, then its exact volume and mute are
-# restored (voice_input-846.19 notes, "USER DECISION" 2026-10-02).
+# Env: VOTYPE_PRODUCTION_DEB (the .deb installed before the upgrade; default: the releases
+# directory's .deb of the version dpkg reports installed on this host), VOTYPE_GATE_FIXTURE (the
+# WAV played in step 3), VOTYPE_GATE_REPLAY (JSON list of {"wav", "ref"}; the typed text must match
+# the fixture's ref), VOTYPE_GATE_PLAY_VOLUME (its paplay stream volume, default 65536 = 100%),
+# VOTYPE_RELEASES_DIR. The only host volume change: the default speaker is at 100% and unmuted
+# while the fixture plays, then its exact volume and mute are restored (voice_input-846.19 notes,
+# "USER DECISION" 2026-10-02).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,14 +38,11 @@ SERVICE_PORTS=(8040 8050 8317)
 GATED_PATHS=(votype packaging scripts tests)
 PACKAGED_SOURCES=(votype packaging scripts/build-deb.sh)
 GATE_IMAGE_NAME="votype-gate"
-PROD_CONFIG="$HOME/.config/voice-input"
-LEGACY_PID_FILE="$PROD_CONFIG/daemon.pid"
-INSTALLED_VOTYPE=/usr/bin/votype
-CUSTOM0="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
+GATE_UID=61003  # the container's desktop user (tests/gate/Dockerfile)
 LOG=/dev/null
 
 die() {
-    echo "deploy: $*" >&2
+    echo "pre-release-check: $*" >&2
     exit 1
 }
 
@@ -51,7 +54,7 @@ sha256_of() {
     sha256sum "$1" | cut -d' ' -f1
 }
 
-# --- checks shared by both modes ------------------------------------------------------------------
+# --- the checkout ---------------------------------------------------------------------------------
 
 check_checkout() {
     local deb="$1" dirty version commit
@@ -74,10 +77,10 @@ gate_image() {
     local hash image
     hash="$(cd "$REPO_ROOT/tests" && find gate/Dockerfile gate/image gui/package.json gui/bun.lock -type f -print0 \
         | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
-    image="$GATE_IMAGE_NAME:$hash-uid$(id -u)"
+    image="$GATE_IMAGE_NAME:$hash"
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         echo "building $image" >&2
-        docker build --quiet --build-arg GATE_UID="$(id -u)" --tag "$image" \
+        docker build --quiet --tag "$image" \
             --file "$REPO_ROOT/tests/gate/Dockerfile" "$REPO_ROOT/tests" >&2 || die "gate image build failed"
     fi
     echo "$image"
@@ -126,13 +129,14 @@ remove_containers() {
 #     has no network (--network none; --network host would also share the host's abstract Unix
 #     sockets such as X11's and D-Bus'); a sidecar on the host network forwards exactly these
 #     three ports through Unix sockets in a private volume.
-#   - read-only: the .deb, tests/, the fixture WAV and the API key file (a file mount, never argv).
+#   - read-only: the Candidate and Production .debs, tests/ and the fixture WAV; the API key file is
+#     copied in through stdin (never argv) to the desktop user's own tmpfs file.
 # Its own: /tmp, /run, home, D-Bus, dconf, at-spi, X display, systemd, process table; limited to
 # 2 CPUs, 4 GB and 512 tasks. systemd (PID 1) needs a writable cgroup: the container gets its
 # own cgroup namespace and SYS_ADMIN to remount it read-write (AppArmor's docker-default profile
 # forbids that mount); no device, host path or namespace beyond the list above is added.
 start_gate_container() {
-    local image="$1" deb="$2" port
+    local image="$1" deb="$2" production="$3" port
     SERVICES_VOLUME="votype-gate-services-$$-$RANDOM"
     docker volume create "$SERVICES_VOLUME" >/dev/null
     SIDECAR_ID="$(docker run -d --network host --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -146,14 +150,17 @@ start_gate_container() {
         --volume "$HOST_RUNTIME/pulse/native":/run/host-audio/pulse-native \
         --volume "$HOST_RUNTIME/pipewire-0":/run/host-audio/pipewire-0 \
         --volume "$deb":/gate/candidate.deb:ro \
+        --volume "$production":/gate/production.deb:ro \
         --volume "$REPO_ROOT/tests":/gate/tests:ro \
         --volume "$FIXTURE":/gate/fixture.wav:ro \
-        --volume "$API_KEY_FILE":/run/secrets/polish_api_key:ro \
         "$image" sh -c 'mount -o remount,rw /sys/fs/cgroup && exec /sbin/init')"
     for _ in $(seq 50); do  # systemd's bus appears a moment after the container starts
         docker exec "$GATE_ID" test -S /run/systemd/private && break
         sleep 0.2
     done
+    docker exec -i "$GATE_ID" sh -c 'install -d -m 0755 /run/secrets && umask 077 && cat > /run/secrets/polish_api_key \
+        && chown tester:tester /run/secrets/polish_api_key' < "$API_KEY_FILE" \
+        || die "could not copy the API key into the gate container"
     [ "$(docker exec "$GATE_ID" systemctl is-system-running --wait)" = running ] \
         || die "the gate container did not boot cleanly: $(docker exec "$GATE_ID" systemctl --failed --no-legend)"
     for port in "${SERVICE_PORTS[@]}"; do
@@ -170,35 +177,41 @@ print(next((i["ref"] for i in items if os.path.basename(i["wav"]) == os.path.bas
         "$REPLAY" "$FIXTURE"
 }
 
-desktop_test() {
-    local deb="$1" out="$2" image version uid out_apt ref rc=0
+# The .deb of the version installed on this host: what `sudo dpkg -i` upgrades in real life.
+production_deb() {
+    local version
+    version="$(dpkg-query -W -f='${Version}' votype 2>/dev/null)" \
+        || die "votype is not installed on this host; set VOTYPE_PRODUCTION_DEB to the .deb to upgrade from"
+    echo "$RELEASES/votype_${version}_all.deb"
+}
+
+install_test() {
+    local deb="$1" out="$2" production image ref rc=0
+    production="${VOTYPE_PRODUCTION_DEB:-$(production_deb)}"
+    [ -f "$production" ] || die "no Production .deb $production (set VOTYPE_PRODUCTION_DEB)"
     [ -f "$FIXTURE" ] || die "no fixture WAV $FIXTURE (set VOTYPE_GATE_FIXTURE)"
     [ -f "$REPLAY" ] && ref="$(fixture_ref)" && [ -n "$ref" ] \
         || die "no reference text for $(basename "$FIXTURE") in $REPLAY (set VOTYPE_GATE_REPLAY)"
     [ -S "$HOST_RUNTIME/pulse/native" ] && [ -S "$HOST_RUNTIME/pipewire-0" ] || die "no host audio sockets in $HOST_RUNTIME"
     image="$(gate_image)"
-    version="$(dpkg-deb -f "$deb" Version)"
-    uid="$(id -u)"
     SPEAKER="$(speaker_state)"
     trap remove_containers EXIT
-    start_gate_container "$image" "$deb"
+    start_gate_container "$image" "$deb" "$production"
     echo "gate container ${GATE_ID:0:12} (image $image), sidecar ${SIDECAR_ID:0:12}"
-    out_apt="$(docker exec "$GATE_ID" apt-get install -y -q /gate/candidate.deb 2>&1)" \
-        || die "apt install of the Candidate failed in the gate container:
-$out_apt"
-    tail -n 1 <<<"$out_apt"
+    echo "upgrade: $(basename "$production") -> $(basename "$deb")"
     for _ in $(seq 100); do
-        docker exec "$GATE_ID" test -S "/run/user/$uid/bus" && break
+        docker exec "$GATE_ID" test -S "/run/user/$GATE_UID/bus" && break
         sleep 0.2
     done
-    docker exec -u tester -e XDG_RUNTIME_DIR="/run/user/$uid" -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    docker exec -u tester -e XDG_RUNTIME_DIR="/run/user/$GATE_UID" -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$GATE_UID/bus" \
         -e DISPLAY=:0 -e VOTYPE_GATE_FIXTURE_REF="$ref" -e VOTYPE_GATE_PLAY_VOLUME="${VOTYPE_GATE_PLAY_VOLUME:-65536}" \
-        "$GATE_ID" python3 /gate/tests/gate/desktop_gate.py "$version" || rc=$?
+        "$GATE_ID" python3 /gate/tests/gate/desktop_gate.py "$(dpkg-deb -f "$deb" Version)" \
+        "$(dpkg-deb -f "$production" Version)" || rc=$?
     mkdir -p "$out"
     docker exec "$GATE_ID" tar -C /tmp/gate-results -cf - . | tar -C "$out" -xf - || true
     remove_containers
     trap - EXIT
-    echo "desktop results: $out"
+    echo "install test results: $out"
     return "$rc"
 }
 
@@ -216,20 +229,20 @@ run_step() {
     rc=${PIPESTATUS[0]}
     set -e
     RESULTS+=("$name=$([ "$rc" -eq 0 ] && echo PASS || echo FAIL) ($(( $(date +%s) - started ))s)")
-    [ "$rc" -eq 0 ] || die "gate step failed: $name (log: $LOG)"
+    [ "$rc" -eq 0 ] || die "step failed: $name (log: $LOG)"
 }
 
 run_gate() {
-    local deb="$1" sha run_dir stamp tmp
+    local deb="$1" sha run_dir stamp tmp release
     sha="$(sha256_of "$deb")"
     run_dir="$GATE_DIR/logs/${sha:0:12}-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$run_dir"
     LOG="$run_dir/gate.log"
-    say "gate for $(basename "$deb") (sha256 $sha), log: $LOG"
+    say "pre-release check of $(basename "$deb") (sha256 $sha), log: $LOG"
     run_step sandbox "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
-    run_step desktop desktop_test "$deb" "$run_dir/desktop"
+    run_step install install_test "$deb" "$run_dir/install"
     run_step lifecycle "$REPO_ROOT/scripts/verify-deb-lifecycle.sh"
-    [ "$(sha256_of "$deb")" = "$sha" ] || die "$deb changed while the gate ran; no stamp written"
+    [ "$(sha256_of "$deb")" = "$sha" ] || die "$deb changed while the check ran; no stamp written"
     stamp="$GATE_DIR/$sha.ok"
     tmp="$(mktemp "$GATE_DIR/.stamp.XXXXXX")"
     {
@@ -242,106 +255,26 @@ run_gate() {
         printf '%s\n' "${RESULTS[@]}"
     } > "$tmp"
     mv -f "$tmp" "$stamp"
-    say "gate passed; stamp: $stamp"
+    say "check passed; stamp: $stamp"
     cat "$stamp"
-}
-
-# --- Deploy (host changes; only after the stamp check and a typed confirmation) -------------------
-
-verify_stamp() {
-    local deb="$1" sha
-    sha="$(sha256_of "$deb")"
-    [ -f "$GATE_DIR/$sha.ok" ] && grep -qx "sha256=$sha" "$GATE_DIR/$sha.ok" \
-        || die "no gate pass stamp for $(basename "$deb") (sha256 $sha); run: scripts/deploy --gate-only $deb"
-}
-
-confirm() {
-    local deb="$1" answer
-    cat <<EOF
-
-Deploy $(basename "$deb"):
-  1. back up $PROD_CONFIG to $RELEASES/backups/
-  2. stop the legacy daemon (PID from $LEGACY_PID_FILE, only if its cmdline is voice_input.py)
-  3. sudo apt install the .deb (copied to $RELEASES/, its sha256 checked against the stamp again)
-  4. systemctl --user enable votype, then restart it (a running daemon keeps its old code otherwise)
-  5. hotkey custom0 -> '$INSTALLED_VOTYPE toggle'
-  6. check: votype status shows channel=production and an idle daemon
-EOF
-    read -r -p "Type 'deploy' to continue: " answer
-    [ "$answer" = "deploy" ] || die "not confirmed; nothing was changed"
-}
-
-stop_legacy_daemon() {
-    local pid cmd
-    pid="$(tr -cd '0-9' < "$LEGACY_PID_FILE" 2>/dev/null || true)"
-    if [ -z "$pid" ] || [ ! -r "/proc/$pid/cmdline" ]; then
-        echo "no running legacy daemon (${pid:-no PID file})"
-        return 0
-    fi
-    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-    [[ "$cmd" == *voice_input.py* ]] || die "PID $pid is not the legacy daemon ($cmd); refusing to stop it"
-    kill -TERM "$pid"
-    for _ in $(seq 50); do
-        [ -e "/proc/$pid" ] || { echo "legacy daemon $pid stopped"; return 0; }
-        sleep 0.2
-    done
-    die "legacy daemon $pid did not exit after SIGTERM"
-}
-
-deploy() {
-    local deb="$1" copy backup old_command out
-    verify_stamp "$deb"
-    [ -t 0 ] || die "Deploy needs an interactive terminal (stdin is not a TTY)"
-    confirm "$deb"
-    mkdir -p "$RELEASES/backups"
-    copy="$RELEASES/$(basename "$deb")"
-    [ "$deb" -ef "$copy" ] || install -m 0644 "$deb" "$copy"  # the .deb may already be in $RELEASES
-    verify_stamp "$copy"  # the bytes that get installed are the bytes that passed the gate
-    backup="$RELEASES/backups/voice-input-$(date +%Y%m%d-%H%M%S).tar"
-    tar -C "$(dirname "$PROD_CONFIG")" -cf "$backup" "$(basename "$PROD_CONFIG")"
-    echo "backup: $backup"
-    old_command="$(gsettings get "$CUSTOM0" command)"
-    stop_legacy_daemon
-    sudo apt install -y "$copy"
-    systemctl --user daemon-reload
-    systemctl --user enable votype
-    # `enable --now` leaves an already running daemon alone, which would keep running the old code.
-    systemctl --user restart votype
-    gsettings set "$CUSTOM0" command "'$INSTALLED_VOTYPE toggle'"
-    for _ in $(seq 50); do
-        out="$("$INSTALLED_VOTYPE" status 2>&1 || true)"
-        grep -q "channel=production" <<<"$out" && grep -q "^Daemon: idle" <<<"$out" && break
-        sleep 0.2
-    done
-    echo "$out"
-    grep -q "channel=production" <<<"$out" && grep -q "^Daemon: idle" <<<"$out" \
-        || die "Production daemon is not idle on channel=production"
-    cat <<EOF
-
-Deployed $(basename "$copy"). Roll back with:
-  systemctl --user disable --now votype
-  sudo apt remove votype
-  gsettings set $CUSTOM0 command "$old_command"
-  ~/.local/bin/voice-input daemon &
-  tar -C $(dirname "$PROD_CONFIG") -xf $backup   # only if $PROD_CONFIG must be restored
-EOF
+    release="$RELEASES/$(basename "$deb")"
+    [ "$deb" -ef "$release" ] || install -m 0644 "$deb" "$release"
+    [ "$(sha256_of "$release")" = "$sha" ] || die "$release differs from the checked .deb"
+    say "install or upgrade with:"
+    echo "sudo dpkg -i $release"
 }
 
 main() {
-    local gate_only=0 deb
+    local deb
     case "${1:-}" in
-        --gate-only) gate_only=1; shift ;;
-        -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}"; exit 0 ;;
     esac
-    [ "$#" -eq 1 ] || die "usage: scripts/deploy [--gate-only] DEB"
+    [ "$#" -eq 1 ] || die "usage: scripts/pre-release-check DEB"
     deb="$(realpath "$1")"
     [ -f "$deb" ] || die "no such file: $1"
     check_checkout "$deb"
-    if [ "$gate_only" -eq 1 ]; then
-        run_gate "$deb"
-    else
-        deploy "$deb"
-    fi
+    mkdir -p "$RELEASES"
+    run_gate "$deb"
 }
 
 main "$@"
