@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verify the .deb lifecycle in a clean ubuntu:24.04 container:
-# install A -> upgrade to B -> downgrade to A -> remove -> purge, plus the
-# Production-root guard for source and Candidate runs. Nothing touches the host.
+# install A -> upgrade to B -> downgrade to A -> remove -> purge, then an install
+# on a machine with ALSA but no PipeWire, plus the Production-root guard for
+# source and Candidate runs. Nothing touches the host.
 #
 # Usage: scripts/verify-deb-lifecycle.sh
 #   Builds two versions of this checkout (2.0.0~verify1 and 2.0.0~verify2) into a
@@ -105,4 +106,13 @@ apt-get install -y -qq "$A" >/dev/null 2>&1 && apt-get purge -y -qq votype >/dev
 [ ! -e /etc/systemd/user/graphical-session.target.wants/votype.service ] \
     && [ ! -L /etc/systemd/user/graphical-session.target.wants/votype.service ] || fail "purge: enable link left"
 check_absent "purge"
+
+# Depends: pipewire-bin | alsa-utils. Without PipeWire the recorder falls back to arecord.
+apt-get purge -y -qq pipewire-bin >/dev/null 2>&1 || fail "alsa-only: purge pipewire-bin"
+apt-get install -y -qq --no-install-recommends alsa-utils >/dev/null 2>&1 || fail "alsa-only: install alsa-utils"
+apt-get install -y -qq "$A" >/dev/null 2>&1 || fail "alsa-only: install A (Depends must accept alsa-utils)"
+check_installed "$VERSION_A" "alsa-only install"
+! command -v pw-record >/dev/null || fail "alsa-only: the install pulled in pw-record"
+command -v arecord >/dev/null || fail "alsa-only: arecord missing"
+pass "alsa-only: installs with arecord and without pw-record"
 '
