@@ -59,3 +59,25 @@ def test_gate_starts_the_way_the_pre_release_check_runs_it():
 
     assert result.returncode == 1
     assert "usage: desktop_gate.py CANDIDATE_VERSION PRODUCTION_VERSION" in result.stderr
+
+
+SECOND = 16000 * 2  # bytes of one second of the 16 kHz 16-bit mono capture
+
+
+def test_a_capture_that_delivered_nothing_is_not_silence():
+    """Regression (2026-10-05 23:52): parecord of the speaker's monitor returned 0 bytes within its
+    1 s window, the gate took that for a silent speaker, and a video in the user's browser played
+    over the fixture."""
+    assert not desktop_gate.is_silent(b"")
+
+
+def test_a_short_capture_is_not_silence():
+    assert not desktop_gate.is_silent(b"\0" * (SECOND // 10))
+
+
+def test_a_second_of_digital_zero_is_silence():
+    assert desktop_gate.is_silent(b"\0" * SECOND)
+
+
+def test_a_second_of_sound_is_not_silence():
+    assert not desktop_gate.is_silent((1000).to_bytes(2, "little", signed=True) * (SECOND // 2))

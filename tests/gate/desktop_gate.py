@@ -13,8 +13,9 @@ services. In order:
   - systemd: the packaged unit, status (channel=production), restart (new MainPID);
   - tray: one item registered with GNOME Shell; (Midscene) its menu's Settings... opens the settings
     page in the user's default browser (Google Chrome);
-  - hotkey + real microphone: once the host speaker plays nothing else (the microphone hears the
-    room), Super+R (xdotool -> gnome-shell -> gsd-media-keys -> votype toggle) starts a Recording,
+  - hotkey + real microphone: once the host speaker plays nothing (the microphone hears the room;
+    it is measured again right before and after the fixture, RMS only), Super+R
+    (xdotool -> gnome-shell -> gsd-media-keys -> votype toggle) starts a Recording,
     the fixture is played through the host speakers (its own paplay stream; the speaker is at 100%
     only meanwhile, then restored exactly), Super+R stops it, and the text appears in the focused
     Kitty window: 1 Polish call;
@@ -107,6 +108,13 @@ RESTORE_TIMEOUT_S = 2  # PipeWire applies a volume change a moment after pactl r
 # (2026-10-05 22:52: a video playing in the user's browser was typed instead, CER 0.98). The smoke
 # waits for the speaker to fall silent; its monitor reads 0 when nothing plays.
 QUIET_RMS = 30
+PIPEWIRE_REMOTE = "/run/host-audio/pipewire-0"
+CAPTURE_RATE = 16000
+CAPTURE_FORMAT = ("--format=s16", f"--rate={CAPTURE_RATE}", "--channels=1")
+CAPTURE_BYTES_PER_S = CAPTURE_RATE * 2  # s16 mono
+# parecord of the speaker's monitor often delivered nothing within a second (2026-10-05), which
+# read as silence; pw-record delivers at once, and a shorter capture is not a measurement.
+MIN_CAPTURE_S = 1
 QUIET_TIMEOUT_S = int(os.environ.get("VOTYPE_GATE_QUIET_TIMEOUT", "600"))
 QUIET_POLL_S = 5
 # Character error rate of the typed text against FIXTURE_REF. A clearly heard fixture types at
@@ -336,15 +344,25 @@ def pcm_rms(pcm: bytes) -> int:
     return round(math.sqrt(sum(s * s for s in samples) / max(1, len(samples))))
 
 
-def other_playback() -> tuple[int, list[str]]:
-    """What the host speaker plays now, before the fixture: (RMS of one second of its monitor,
-    the applications with a playback stream). Only the RMS is kept, never the sound."""
-    sink = pactl("get-default-sink")
-    sound = subprocess.run(["timeout", "1", "parecord", "--raw", f"--device={sink}.monitor", "--format=s16le",
-                            "--rate=16000", "--channels=1"], capture_output=True, timeout=10,
-                           env={**os.environ, "PULSE_SERVER": PULSE_SERVER}).stdout
+def is_silent(pcm: bytes) -> bool:
+    """At least MIN_CAPTURE_S of (nearly) digital zero. A capture that delivered less proves nothing."""
+    return len(pcm) >= MIN_CAPTURE_S * CAPTURE_BYTES_PER_S and pcm_rms(pcm) <= QUIET_RMS
+
+
+def other_streams() -> list[str]:
+    """The applications with a playback stream on the host, other than the gate's own."""
     apps = re.findall(r'application\.name = "([^"]*)"', pactl("list", "sink-inputs"))
-    return pcm_rms(sound), sorted(set(apps) - {PLAY_IDENTITY})
+    return sorted(set(apps) - {PLAY_IDENTITY})
+
+
+def speaker_sound() -> bytes:
+    """A bit more than MIN_CAPTURE_S of what the host's default speaker plays (the mix of all its
+    streams). The sound stays in this process; only its length and RMS are reported."""
+    sink = pactl("get-default-sink")
+    return subprocess.run(["timeout", str(MIN_CAPTURE_S + 0.5), "pw-record", "--target", sink,
+                           "-P", "stream.capture.sink=true", *CAPTURE_FORMAT, "-"],
+                          capture_output=True, timeout=30,
+                          env={**os.environ, "PIPEWIRE_REMOTE": PIPEWIRE_REMOTE}).stdout
 
 
 def cer(ref: str, out: str) -> float:
@@ -393,6 +411,7 @@ class Gate:
         self.vision_calls = 0
         self.kitty_socket = ""
         self.speaker: dict = {}
+        self.other_sound: dict[str, bytes] = {}  # what the speaker played around the fixture
 
     def check(self, name: str, ok: bool, detail: str = "", required: bool = False) -> None:
         self.results[name] = (bool(ok), str(detail)[:300])
@@ -546,10 +565,14 @@ class Gate:
         if play:
             with speaker_at_full_volume() as speaker:
                 self.speaker = speaker
+                # The microphone hears whatever else the speaker plays, and the user may start a video
+                # at any time: the speaker is measured again right before and right after the fixture.
+                self.other_sound = {"before the fixture": speaker_sound()}
                 # Its own stream identity: the host's WirePlumber remembers stream volumes per
                 # application, so this stream can never change how the user's own paplay sounds.
                 run("paplay", f"--volume={PLAY_VOLUME}", f"--property=application.name={PLAY_IDENTITY}",
                     f"--property=media.name={PLAY_IDENTITY}", str(FIXTURE), timeout=120, PULSE_SERVER=PULSE_SERVER)
+                self.other_sound["after the fixture"] = speaker_sound()
         time.sleep(1.0)
         run("xdotool", "key", "super+r")
         idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
@@ -562,17 +585,18 @@ class Gate:
                 "orphans": recorders()}
 
     def wait_for_quiet_speaker(self) -> bool:
-        """Wait until the host speaker plays nothing else; False after QUIET_TIMEOUT_S."""
+        """Wait until the host speaker plays nothing; False after QUIET_TIMEOUT_S."""
         deadline = time.time() + QUIET_TIMEOUT_S
-        rms, apps = other_playback()
-        while rms > QUIET_RMS and time.time() < deadline:
-            print(f"waiting for the host speaker to fall silent before the smoke: RMS {rms}, playing: "
-                  f"{', '.join(apps) or 'unknown'}", flush=True)
+        sound = speaker_sound()
+        while not is_silent(sound) and time.time() < deadline:
+            print(f"waiting for the host speaker to fall silent before the smoke: {len(sound)} bytes, "
+                  f"RMS {pcm_rms(sound)}; playback streams: {', '.join(other_streams()) or 'none'}", flush=True)
             time.sleep(QUIET_POLL_S)
-            rms, apps = other_playback()
-        quiet = rms <= QUIET_RMS
+            sound = speaker_sound()
+        quiet = is_silent(sound)
         self.check("host_speaker_silent_before_smoke", quiet,
-                   f"monitor RMS {rms} (max {QUIET_RMS}) after up to {QUIET_TIMEOUT_S} s; playback streams: {apps}")
+                   f"{len(sound)} bytes, RMS {pcm_rms(sound)} (max {QUIET_RMS}) after up to {QUIET_TIMEOUT_S} s; "
+                   f"playback streams: {other_streams()}")
         return quiet
 
     def real_mic_smoke(self) -> None:
@@ -582,6 +606,10 @@ class Gate:
         self.check("hotkey_super_r_starts_recording", r["recording"] and len(r["recorder"]) == 1, r["recorder"])
         self.check("hotkey_super_r_stops_back_to_idle_no_orphan", r["idle"] and not r["orphans"], r["orphans"])
         row = r["rows"][-1] if r["rows"] else {}
+        self.check("speaker_silent_around_the_fixture",
+                   len(self.other_sound) == 2 and all(is_silent(pcm) for pcm in self.other_sound.values()),
+                   ", ".join(f"{when}: {len(pcm)} bytes, RMS {pcm_rms(pcm)}" for when, pcm in self.other_sound.items())
+                   + f" (max {QUIET_RMS}); playback streams: {other_streams()}")
         before, restored, now = self.speaker.get("before"), self.speaker.get("restored"), sink_state()
         self.check("speaker_restored_after_smoke", before is not None and before == restored == now,
                    f"before {before}; read back after the restore {restored}; at the end of the smoke {now}")
