@@ -44,10 +44,11 @@ the clipboard paste; ASR text typed without Polish is joined into one line.
   cut-off Polish, newlines: keep Polish line breaks, bracketed paste in Kitty).
 - Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard, cut-off and empty
   output), `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, empty
-  Polish output), `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window
-  with its line breaks). Status: **open** — not yet proven: typing failure, empty Recording, internal error,
-  the hotkey pressed while the daemon is not running; a Polish output longer than 2048 bytes reaches Kitty as
-  several pastes (bd voice_input-8x3, awaiting the user's decision).
+  Polish output, typing failure with the full text, empty or missing Recording, internal error, hung daemon),
+  `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window with its line
+  breaks). Status: **open** — not yet proven: the hotkey pressed while the daemon is not running (awaiting
+  the user's decision); a Polish output longer than 2048 bytes reaches Kitty as several pastes (bd
+  voice_input-8x3, awaiting the user's decision).
 
 ## R4. Text reaches every kind of window
 
@@ -55,8 +56,9 @@ Dictation is typed into the focused window: Kitty, other terminals, browsers (Ch
 applications (Obsidian).
 
 - Decided by: the user, 2026-10-02/03 (paste into Chrome and Obsidian failed).
-- Proven by: `tests/thin/test_paste_typing.py` (GTK window, non-Kitty terminal, Kitty); a real Chrome test is
-  **open** (feat/deb-upgrade).
+- Proven by: `tests/thin/test_paste_typing.py` (GTK window, non-Kitty terminal, Kitty; special characters
+  arrive as is), `test_desktop.py` (paste key chosen from the real WM_CLASS of GNOME Terminal, Konsole,
+  Chrome, Firefox, Obsidian, VS Code); a real Chrome test is **open** (feat/deb-upgrade).
 
 ## R5. Install and upgrade with one command
 
