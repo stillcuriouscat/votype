@@ -4,8 +4,9 @@ CONTEXT.md "Install script" (the user's requirement, 2026-10-03/05): `sudo dpkg 
 install and upgrade step; any other file the user would run for it (`.sh`, `.py`, ...) must not exist.
 The Deploy script it replaced (scripts/deploy, removed in dd1983d) ran `sudo apt install` on the host.
 
-Checked on the project's git-tracked files (untracked and ignored files, such as docs/plans/ or bd's
-dolt-server files in the main checkout, are not part of the project):
+Checked on the files in git's index, read from git, not from the working tree (untracked and ignored files,
+such as docs/plans/ or bd's dolt-server files in the main checkout, are not part of the project, and the
+working tree's permissions do not matter):
   - every runnable file outside the Package's sources (votype/, packaging/) and the tests is a known
     developer or test tool (TOOLS), and none of them runs sudo: they never touch the host system;
   - the docs (README.md, CONTEXT.md, docs/) show `sudo dpkg -i <...>.deb` as the only privileged command
@@ -16,7 +17,8 @@ dolt-server files in the main checkout, are not part of the project):
 import os
 import re
 import subprocess
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_AND_TESTS = ("votype", "packaging", "tests")  # packaging/ holds the Package's own maintainer scripts
@@ -35,39 +37,61 @@ TOOLS = {
 INSTALL_STEP = re.compile(r"^sudo dpkg -i \S+\.deb$")
 PACKAGE_MANAGER_INSTALL = re.compile(r"\b(apt|apt-get|pip3?|pipx|snap)\s+install\b")
 SCRIPT_MENTION = re.compile(r"\b((?:scripts|docker-sandbox)/[\w.-]+)")
+BATCH_FORMAT = "%(objectname) %(objecttype) %(objectsize) %(rest)"  # rest = "<mode> <path>", as requested
 
 
-def tracked_files() -> list[Path]:
-    """The git-tracked files that exist in the checkout, outside dot-directories such as .beads/
+@dataclass(frozen=True)
+class TrackedFile:
+    executable: bool  # index mode 100755
+    content: bytes
 
-    docker-sandbox/run-tests.sh passes the host's `git ls-files -z` in $VOTYPE_TRACKED_FILES (the sandbox has
-    no git); elsewhere git is asked directly."""
-    listing = os.environ.get("VOTYPE_TRACKED_FILES")
-    if listing:
-        names = Path(listing).read_bytes()
-    else:
-        names = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
-                               capture_output=True, check=True).stdout
-    paths = [REPO_ROOT / name for name in names.decode().split("\0") if name]
-    assert paths, "no tracked files listed"
-    return sorted(path for path in paths
-                  if path.is_file() and not any(part.startswith(".") for part in path.relative_to(REPO_ROOT).parts[:-1]))
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8")
 
 
-def is_runnable(path: Path) -> bool:
-    if path.suffix in RUNNABLE_SUFFIXES or path.name in RUNNABLE_NAMES or path.stat().st_mode & 0o111:
-        return True
-    with open(path, "rb") as f:
-        return f.read(2) == b"#!"
+def git_export() -> bytes:
+    """`git cat-file --batch` of every index entry, each header naming the entry's mode and path.
+
+    docker-sandbox/run-tests.sh writes it on the host and passes it in $VOTYPE_GIT_FILES (the sandbox has
+    no git, and a worktree's .git points outside the mount); elsewhere git is asked directly."""
+    exported = os.environ.get("VOTYPE_GIT_FILES")
+    if exported:
+        return Path(exported).read_bytes()
+    git = ["git", "-C", str(REPO_ROOT)]
+    entries = subprocess.run([*git, "ls-files", "-s", "-z"], capture_output=True, check=True).stdout
+    requests = b"".join(re.sub(rb"^(\d+) (\w+) \d\t", rb"\2 \1 ", entry) + b"\n"
+                        for entry in entries.split(b"\0") if entry)
+    return subprocess.run([*git, "cat-file", f"--batch={BATCH_FORMAT}"], input=requests,
+                          capture_output=True, check=True).stdout
 
 
-def runnable_outside_the_package() -> dict[str, Path]:
-    found = {}
-    for path in tracked_files():
-        relative = path.relative_to(REPO_ROOT)
-        if relative.parts[0] not in PACKAGE_AND_TESTS and is_runnable(path):
-            found[relative.as_posix()] = path
-    return found
+def tracked_files() -> dict[str, TrackedFile]:
+    """The files in git's index, outside dot-directories such as .beads/, as git stores them: the working
+    tree's untracked files and its file permissions (bd makes .beads 0750) do not matter."""
+    export, files, at = git_export(), {}, 0
+    while at < len(export):
+        end = export.index(b"\n", at)
+        header = export[at:end].decode()
+        assert not header.endswith(" missing"), header
+        _object, kind, size, rest = header.split(" ", 3)
+        mode, path = rest.split(" ", 1)
+        at = end + 1 + int(size) + 1  # the content, then a newline
+        if kind == "blob" and not any(part.startswith(".") for part in path.split("/")[:-1]):
+            files[path] = TrackedFile(mode == "100755", export[end + 1:end + 1 + int(size)])
+    assert files, "no tracked files listed"
+    return files
+
+
+def is_runnable(path: str, file: TrackedFile) -> bool:
+    name = PurePosixPath(path)
+    return (name.suffix in RUNNABLE_SUFFIXES or name.name in RUNNABLE_NAMES or file.executable
+            or file.content.startswith(b"#!"))
+
+
+def runnable_outside_the_package() -> dict[str, TrackedFile]:
+    return {path: file for path, file in tracked_files().items()
+            if path.split("/")[0] not in PACKAGE_AND_TESTS and is_runnable(path, file)}
 
 
 def code_lines(markdown: str) -> list[str]:
@@ -85,10 +109,8 @@ def code_lines(markdown: str) -> list[str]:
 
 def docs() -> dict[str, str]:
     tracked = tracked_files()
-    paths = [REPO_ROOT / "README.md", REPO_ROOT / "CONTEXT.md",
-             *(path for path in tracked if path.suffix == ".md" and path.relative_to(REPO_ROOT).parts[0] == "docs")]
-    assert set(paths) <= set(tracked)
-    return {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in paths}
+    paths = ["README.md", "CONTEXT.md", *(path for path in tracked if path.startswith("docs/") and path.endswith(".md"))]
+    return {path: tracked[path].text for path in paths}
 
 
 def section(markdown: str, heading: str) -> str:
@@ -104,8 +126,8 @@ def test_every_runnable_file_outside_the_package_is_a_known_tool():
 
 def test_no_tool_runs_sudo():
     """Printing the install command for the user is fine; running a privileged command is not."""
-    for name, path in runnable_outside_the_package().items():
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for name, file in runnable_outside_the_package().items():
+        for number, line in enumerate(file.text.splitlines(), 1):
             command = line.strip()
             if re.search(r"\bsudo\b", command) and not command.startswith(("#", "echo ", "printf ", "say ", "die ")):
                 raise AssertionError(f"{name}:{number} runs sudo: {command}")
