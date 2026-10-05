@@ -98,6 +98,7 @@ def test_files_and_modes(deb):
     for path in ("/usr/share/votype/votype/cli.py", "/usr/share/votype/votype/__main__.py",
                  "/usr/share/votype/votype/resources/polish-system.txt",
                  "/usr/share/votype/votype/resources/terms.txt",
+                 "/usr/share/votype/votype/resources/polish-phonemes.txt",
                  "/usr/share/votype/votype/resources/icons/mic-idle.svg",
                  "/usr/lib/systemd/user/votype.service", "/usr/share/doc/votype/copyright",
                  "/usr/share/doc/votype/changelog.gz", "/usr/share/man/man1/votype.1.gz"):

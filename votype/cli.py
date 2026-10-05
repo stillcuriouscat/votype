@@ -23,6 +23,7 @@ def _add_transcribe(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--secondary-asr", help="secondary ASR service base URL (this run only; default: stored)")
     parser.add_argument("--polishing-endpoint", help="Polishing endpoint base URL (this run only; default: stored)")
     parser.add_argument("--polishing-model", help="Polishing model (this run only; default: stored)")
+    parser.add_argument("--phoneme-service", help="Phoneme service base URL, on (this run only; default: stored)")
     _add_api_key_file(parser)
     parser.set_defaults(handler=_run_transcribe)
 
@@ -39,14 +40,16 @@ def _run_transcribe(args: argparse.Namespace, config_root: config.ConfigRoot) ->
     overrides = {
         "primary_asr": args.primary_asr, "secondary_asr": args.secondary_asr,
         "polishing_endpoint": args.polishing_endpoint, "polishing_model": args.polishing_model,
-        "api_key_file": args.api_key_file,
+        "api_key_file": args.api_key_file, "phoneme_service": args.phoneme_service,
     }
-    for name in ("primary_asr", "secondary_asr", "polishing_endpoint"):
+    for name in ("primary_asr", "secondary_asr", "polishing_endpoint", "phoneme_service"):
         if overrides[name] is not None:
             settings.validate_url(overrides[name])
     user_settings = replace(stored, **{name: value for name, value in overrides.items() if value is not None})
     if args.secondary_asr is not None:
         user_settings = replace(user_settings, secondary_asr_on=True)
+    if args.phoneme_service is not None:
+        user_settings = replace(user_settings, phoneme_service_on=True)
     pipeline_settings = pipeline.settings_from(user_settings)
     result = pipeline.run(args.recording, pipeline_settings, config_root)
     for failure in result.failures:

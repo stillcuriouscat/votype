@@ -176,6 +176,8 @@ scripts/install-git-hooks.sh                # run the suite before every git pus
 
 Edit the Polish prompt in `votype/resources/polish-system.txt` and the Term list in `votype/resources/terms.txt`.
 
+With the Phoneme service on, the Recording also goes to it (at the same time as to the ASR services, piece by piece for a long Recording), the Polish request gets a last user-message line `Phonemes (IPA): ...`, and the note in `votype/resources/polish-phonemes.txt` is appended to the Polish prompt. When the Phoneme service is off, fails or hears nothing, Polish runs without phonemes (a failure is reported once).
+
 ## License
 
 MIT

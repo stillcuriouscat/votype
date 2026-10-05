@@ -125,7 +125,9 @@ When the Phoneme service is on, its IPA phonemes go into the Polish request. It 
 sets it up; when it is off or fails, Polish runs without it.
 
 - Decided by: the user, 2026-10-04/05 (A/B on 95 real Recordings: English-term recall 75% -> 79%).
-- Proven by: open (feat/zipa-service, then Votype integration).
+- Proven by: `tests/thin/test_phoneme_polish.py` (sandbox, fake services: option C in the Polish request,
+  parallel with the ASR services, per piece of a long Recording, off and failure paths). Status: **open**
+  until feat/phoneme-polish is merged and its real-service check (127.0.0.1:8060 + Polish) has run.
 
 ## R8. The refactor keeps the old features
 

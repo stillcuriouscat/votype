@@ -23,10 +23,12 @@ class PolishingSettings:
 
 @dataclass(frozen=True)
 class Transcript:
-    """The primary text, and the secondary text or None when the secondary ASR service failed."""
+    """The primary text, the secondary text or None when the secondary ASR service failed, and the
+    Phoneme service's IPA or None when it is off, failed or heard nothing (R7)."""
 
     primary: str
     secondary: str | None
+    phonemes: str | None = None
 
 
 class PolishError(ServiceError):
@@ -42,10 +44,17 @@ def default_system_prompt() -> str:
     return f"{prompt}\n\n术语表（出现时按此拼写）：\n{terms}\n"
 
 
+def phoneme_note() -> str:
+    """The system prompt note for a Transcript with phonemes (A/B option C, decided 2026-10-05)."""
+    return resources.files("votype.resources").joinpath("polish-phonemes.txt").read_text(encoding="utf-8").strip()
+
+
 def user_message(transcript: Transcript) -> str:
     message = f"Chinese ASR: {transcript.primary}"
     if transcript.secondary is not None:
         message += f"\nEnglish ASR: {transcript.secondary}"
+    if transcript.phonemes is not None:
+        message += f"\nPhonemes (IPA): {transcript.phonemes}"
     return message
 
 
@@ -68,6 +77,8 @@ def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcri
     """
     if settings.api_key_error:
         raise PolishError(settings.api_key_error)
+    if transcript.phonemes is not None:
+        system_prompt = f"{system_prompt}\n\n{phoneme_note()}"
     payload = {
         "model": settings.model,
         "messages": [

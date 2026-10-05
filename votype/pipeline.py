@@ -1,8 +1,12 @@
 """The voice pipeline: Recording -> both ASR services in parallel -> Polish -> final text.
 
+When the Phoneme service is on, the Recording goes to it at the same time as to the ASR services, and
+its IPA phonemes go into the Polish request (R7); it is never asked with Polish off.
+
 A long Recording is cut at pauses into pieces of at most audio.PIECE_MAX_S seconds, as long as the
 ASR services take (R1 in docs/requirements.md); each piece goes to the ASR services, and the texts
-are joined in order. Only the audio is cut: the joined Transcript is polished in one request, whose
+are joined in order (the Phoneme service gets the same pieces, and its phonemes are joined the same
+way). Only the audio is cut: the joined Transcript is polished in one request, whose
 timeout grows with the text. A Recording no longer than one piece is sent as it is. Pieces exist
 only in memory: the Training data keeps the whole Recording and one CSV row with the joined texts.
 
@@ -24,6 +28,7 @@ once (notification + log) and the pipeline degrades as follows:
   - the Recording is digital silence (dead microphone): no final text, no service is called;
   - primary ASR fails: no final text, no Polish request;
   - secondary ASR fails: Polish the primary text alone (a Short Transcript: type it as is);
+  - the Phoneme service fails: Polish without phonemes (a Short Transcript: type it as is);
   - Polish fails (including empty output): the final text is the primary text;
   - Polish off, the single ASR fails: no final text;
   - Polish off, the conversion is unavailable: the final text is the unconverted ASR text.
@@ -39,16 +44,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from votype import chinese, config, training_data
-from votype.asr import PRIMARY_MODEL, SECONDARY_MODEL, AsrService, transcribe
+from votype.asr import PHONEME_MODEL, PRIMARY_MODEL, SECONDARY_MODEL, AsrService, transcribe
 from votype.audio import Piece, cut, is_digital_silence, trim_leading_clipping
 from votype.config import ConfigRoot
 from votype.http_client import ServiceError
 from votype.polish import PolishingSettings, Transcript, default_system_prompt, long_polish_timeout_s, polish
 from votype.reporting import Reporter
-from votype.settings import PRIMARY_ASR, SECONDARY_ASR, SERVICE_NAMES, Settings
+from votype.settings import PHONEME_SERVICE, PRIMARY_ASR, SECONDARY_ASR, SERVICE_NAMES, Settings
 
 STEP_PRIMARY_ASR = "primary_asr"
 STEP_SECONDARY_ASR = "secondary_asr"
+STEP_PHONEMES = "phonemes"
 STEP_POLISH = "polish"
 STEP_SINGLE_ASR = "single_asr"
 STEP_SIMPLIFY = "simplify"
@@ -67,6 +73,7 @@ PIECE_RETRY_DELAYS_S = (1.0, 2.0, 4.0)  # before each retry: a crashed service r
 CONSEQUENCE = {
     STEP_PRIMARY_ASR: "Nothing was typed.",
     STEP_SECONDARY_ASR: "Polishing the primary ASR text alone.",
+    STEP_PHONEMES: "Polishing without phonemes.",
     STEP_POLISH: "Using the primary ASR text unpolished.",
     STEP_SINGLE_ASR: "Nothing was typed.",
     STEP_SIMPLIFY: "Typing the ASR text unconverted.",
@@ -76,6 +83,7 @@ CONSEQUENCE = {
 }
 PIECES_CONSEQUENCE = {  # a step that failed for pieces of a long Recording (the others are in CONSEQUENCE)
     STEP_SECONDARY_ASR: "Polishing without the secondary ASR text of those pieces.",
+    STEP_PHONEMES: "Polishing without the phonemes of those pieces.",
 }
 SHORT_SECONDARY_CONSEQUENCE = "Typing the short primary ASR text as is."
 SILENCE_SECONDARY_CONSEQUENCE = "Nothing was typed (no speech in the primary ASR text)."
@@ -91,6 +99,7 @@ class PipelineSettings:
     system_prompt: str
     polish_enabled: bool = True
     single_asr: str = PRIMARY_ASR  # which of primary/secondary is used alone when Polish is off
+    phoneme: AsrService | None = None  # None when the Phoneme service is off
 
     @property
     def single(self) -> AsrService:
@@ -110,6 +119,9 @@ def settings_from(user_settings: Settings, api_key_file: Path | str | None = Non
     secondary = None
     if user_settings.secondary_asr_on:
         secondary = AsrService(SERVICE_NAMES[SECONDARY_ASR], user_settings.secondary_asr, SECONDARY_MODEL)
+    phoneme = None
+    if user_settings.phoneme_service_on:
+        phoneme = AsrService(SERVICE_NAMES[PHONEME_SERVICE], user_settings.phoneme_service, PHONEME_MODEL)
     return PipelineSettings(
         primary=AsrService(SERVICE_NAMES[PRIMARY_ASR], user_settings.primary_asr, PRIMARY_MODEL),
         secondary=secondary,
@@ -118,6 +130,7 @@ def settings_from(user_settings: Settings, api_key_file: Path | str | None = Non
         system_prompt=default_system_prompt(),
         polish_enabled=user_settings.polish_enabled,
         single_asr=user_settings.single_asr,
+        phoneme=phoneme,
     )
 
 
@@ -201,22 +214,26 @@ def _timed_transcribe_all(service: AsrService, pieces: list[Piece]) -> tuple[lis
     return _without_silent_pieces(outcomes, outcomes), seconds
 
 
-def _timed_transcribe_both(primary: AsrService, secondary: AsrService | None,
-                           pieces: list[Piece]) -> tuple[tuple[list[Outcome], float], tuple[list[Outcome], float]]:
-    """Both services at once. In a long Recording a piece whose primary text is silence adds no text to either.
+def _timed_transcribe_services(primary: AsrService, others: tuple[AsrService | None, ...],
+                               pieces: list[Piece]) -> list[tuple[list[Outcome], float]]:
+    """The primary and the other services all at once; (outcomes, seconds) for each, the primary first.
 
-    A secondary that is off (None) yields (None, None) per piece in no time: Polish uses the primary text.
+    In a long Recording a piece whose primary text is silence adds no text to any of them. A service
+    that is off (None) yields (None, None) per piece in no time.
     """
-    if secondary is None:
-        primary_outcomes, primary_s = _timed_transcribe(primary, pieces)
-        return ((_without_silent_pieces(primary_outcomes, primary_outcomes), primary_s),
-                ([(None, None)] * len(pieces), 0.0))
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=1 + len(others)) as pool:
         primary_run = pool.submit(_timed_transcribe, primary, pieces)
-        secondary_run = pool.submit(_timed_transcribe, secondary, pieces)
-        (primary_outcomes, primary_s), (secondary_outcomes, secondary_s) = primary_run.result(), secondary_run.result()
-    return ((_without_silent_pieces(primary_outcomes, primary_outcomes), primary_s),
-            (_without_silent_pieces(secondary_outcomes, primary_outcomes), secondary_s))
+        other_runs = [None if service is None else pool.submit(_timed_transcribe, service, pieces)
+                      for service in others]
+    primary_outcomes, primary_s = primary_run.result()
+    results = [(_without_silent_pieces(primary_outcomes, primary_outcomes), primary_s)]
+    for run in other_runs:
+        if run is None:
+            results.append(([(None, None)] * len(pieces), 0.0))
+        else:
+            outcomes, seconds = run.result()
+            results.append((_without_silent_pieces(outcomes, primary_outcomes), seconds))
+    return results
 
 
 def transcribe_both(primary: AsrService, secondary: AsrService | None,
@@ -225,7 +242,7 @@ def transcribe_both(primary: AsrService, secondary: AsrService | None,
 
     In a long Recording a piece whose primary text is silence adds no text to either.
     """
-    (primary_outcomes, _), (secondary_outcomes, _) = _timed_transcribe_both(primary, secondary, pieces)
+    (primary_outcomes, _), (secondary_outcomes, _) = _timed_transcribe_services(primary, (secondary,), pieces)
     return primary_outcomes, secondary_outcomes
 
 
@@ -409,23 +426,25 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     pieces = cut(wav_bytes)
     if not settings.polish_enabled:
         return _run_single_asr(recording, pieces, settings, config_root, reporter, type_text)
-    (primary, primary_s), (secondary, secondary_s) = _timed_transcribe_both(settings.primary, settings.secondary,
-                                                                            pieces)
+    (primary, primary_s), (secondary, secondary_s), (phonemes, _) = _timed_transcribe_services(
+        settings.primary, (settings.secondary, settings.phoneme), pieces)
     nothing = _nothing_to_type(primary)
     primary_text = None if nothing else join_texts(_texts(primary))
     secondary_failed = all(error is not None for _text, error in secondary)
     secondary_text = None if settings.secondary is None or secondary_failed else join_texts(_texts(secondary))
+    phoneme_text = join_texts(_texts(phonemes)) or None  # None: off, failed for every piece, or heard nothing
 
     short = primary_text is not None and _is_short_transcript(primary_text)
     silence = primary_text is not None and _is_silence(primary_text)
-    secondary_consequence = None
+    unpolished_consequence = None
     if short:
-        secondary_consequence = SHORT_SECONDARY_CONSEQUENCE
+        unpolished_consequence = SHORT_SECONDARY_CONSEQUENCE
     elif silence:
-        secondary_consequence = SILENCE_SECONDARY_CONSEQUENCE
+        unpolished_consequence = SILENCE_SECONDARY_CONSEQUENCE
     reported = (
         _report_pieces(reporter, STEP_PRIMARY_ASR if nothing else STEP_PRIMARY_ASR_PIECES, pieces, primary),
-        _report_pieces(reporter, STEP_SECONDARY_ASR, pieces, secondary, secondary_consequence),
+        _report_pieces(reporter, STEP_SECONDARY_ASR, pieces, secondary, unpolished_consequence),
+        _report_pieces(reporter, STEP_PHONEMES, pieces, phonemes, unpolished_consequence),
     )
     failures = [failure for failure in reported if failure is not None]
 
@@ -433,7 +452,7 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     final_text = ""
     polish_s = None
     if primary_text is not None:
-        transcript = Transcript(primary=primary_text, secondary=secondary_text)
+        transcript = Transcript(primary=primary_text, secondary=secondary_text, phonemes=phoneme_text)
     if short:
         final_text = _one_line(primary_text)
     elif primary_text is not None and not silence:
