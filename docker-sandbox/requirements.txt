@@ -2,3 +2,8 @@
 # Changing this file (or the Dockerfile) triggers an automatic image rebuild.
 pytest==9.1.1
 pytest-timeout==2.4.0
+# Chinese Gherkin scenarios (tests/features/), the pty driver for `votype setup`,
+# and the browser driver for the settings page (uses Debian's chromium, no browser download).
+pytest-bdd==9.0.0
+pexpect==4.9.0
+playwright==1.63.0
