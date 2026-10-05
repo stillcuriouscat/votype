@@ -51,15 +51,30 @@ line break never presses Enter: Polish output keeps its line breaks (paragraphs)
 bracketed paste when the program in it enabled bracketed paste (shells, Claude Code), other windows through
 the clipboard paste; ASR text typed without Polish is joined into one line.
 
+Decided cases (2026-10-05, local/decisions-2026-10-05.md):
+- The hotkey with no daemon running notifies, starts the daemon (the systemd user unit for the installed
+  package) and says when it is ready or why it failed; a daemon that does not answer is reported (4b).
+- A missing or empty API key file is a Polish failure: the primary text is typed (5a).
+- A damaged settings database: Votype refuses to record; the notification names the file and
+  `votype setup` (6a).
+- A config root that cannot be written: the text is still typed; the notification says the Recording, the
+  Training data row or the log line was not saved, and why (7a).
+- A recorder that exits during the Recording (microphone unplugged): what it recorded is typed, and the
+  interruption is reported (8a; the Legacy version typed nothing).
+- The secondary ASR service fails: the primary text alone is polished (9a).
+
 - Decided by: the user, 2026-10-01 (ADR 0001) and 2026-10-02/05 (dead microphone, recorder crash, empty or
-  cut-off Polish, newlines: keep Polish line breaks, bracketed paste in Kitty).
-- Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard, cut-off and empty
-  output), `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, empty
-  Polish output, typing failure with the full text, empty or missing Recording, internal error, hung daemon),
-  `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window with its line
-  breaks). Status: **open** — not yet proven: the hotkey pressed while the daemon is not running (awaiting
-  the user's decision); a Polish output longer than 2048 bytes reaches Kitty as several pastes (bd
-  voice_input-8x3, awaiting the user's decision).
+  cut-off Polish, newlines: keep Polish line breaks, bracketed paste in Kitty; the cases above).
+- Proven by: `tests/thin/test_failure_reporting.py` (service failures incl. the secondary alone, Polish
+  length guard, cut-off and empty output, unreadable API key file, unwritable errors.log),
+  `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, interrupted
+  Recording typed, empty Polish output, typing failure with the full text, empty or missing Recording,
+  internal error, hung daemon, API key file, damaged settings database, unwritable config root),
+  `test_daemon_start.py` (hotkey with no daemon or a hung one), `test_settings_cli.py` (damaged settings
+  database), `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window
+  with its line breaks). Status: **open** — not yet proven: a Polish output longer than 2048 bytes reaches
+  Kitty as several pastes (bd voice_input-8x3, awaiting the user's decision); the desktop-level checks of
+  the cases above are not yet in the pre-release check.
 
 ## R4. Text reaches every kind of window
 
