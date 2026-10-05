@@ -455,6 +455,26 @@ def test_recorder_dying_mid_recording_reports_its_error(start_daemon):
     toggle_round(start_daemon())  # an unrelated daemon still works: nothing global was left behind
 
 
+def test_recorder_failing_as_it_is_stopped_is_reported_once_and_not_processed(start_daemon):
+    """Regression (2026-10-05, bd voice_input-yoh): a recorder that exited with code 3 in the moment the
+    second toggle stopped it was taken for a normal stop, so its failure went unreported and the
+    Recording went through the pipeline (seen as a flaky test_recorder_dying_mid_recording_reports_its_error)."""
+    under_test = start_daemon(recorder_mode="dies-on-stop")
+    assert under_test.send("toggle")["ok"]
+    assert under_test.status() == "recording"
+
+    reply = under_test.send("toggle")
+
+    assert reply["ok"] is False
+    assert under_test.status() == "idle"
+    assert under_test.typed == []
+    assert len(under_test.notified) == 1, under_test.notified
+    message = under_test.notified[0]["message"]
+    assert "stopped while recording" in message and "code 3" in message and "device disappeared" in message
+    assert message in (under_test.root / "errors.log").read_text(encoding="utf-8")
+    assert not (under_test.root / "transcriptions.csv").exists()  # the Recording was not processed
+
+
 # --- retention ------------------------------------------------------------------
 
 def test_oldest_recordings_deleted_when_over_cap(start_daemon, tmp_path):

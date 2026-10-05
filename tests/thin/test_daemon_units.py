@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.thin.fake_recorder import STOPPED_EXIT_CODE
 from votype import daemon, recordings
 from votype.config import ConfigRoot, PRODUCTION_CONFIG_ROOT
 from votype.daemon import Status
@@ -205,7 +206,18 @@ def test_recorder_that_exited_while_recording_raises_on_stop(in_repo, tmp_path):
 def test_recorder_stopped_normally_does_not_raise(in_repo, tmp_path):
     active = SubprocessRecorder(FAKE_RECORDER).start(tmp_path / "out.wav")
 
-    active.stop()  # SIGTERM from us is not a failure, whatever the exit code
+    active.stop()  # exits with pw-record's code for SIGTERM: a normal stop
+
+    assert active.process.returncode == STOPPED_EXIT_CODE
+
+
+def test_recorder_failing_as_it_is_stopped_raises(in_repo, tmp_path):
+    """Regression (2026-10-05, bd voice_input-yoh): the recorder exited with an error just as it was
+    stopped; stop() sent SIGTERM, never looked at the exit code, and the Recording was processed."""
+    active = SubprocessRecorder(FAKE_RECORDER + ["--mode", "dies-on-stop"]).start(tmp_path / "out.wav")
+
+    with pytest.raises(RecorderError, match="stopped while recording.*code 3.*device disappeared"):
+        active.stop()
 
 
 def test_recorder_stderr_cannot_block_the_recorder(in_repo, tmp_path):
@@ -232,7 +244,8 @@ def test_recorder_ignoring_sigterm_is_killed(tmp_path):
                 "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
 
     active = SubprocessRecorder(stubborn, stop_timeout_s=0.5).start(tmp_path / "out.wav")
-    active.stop()
+    with pytest.raises(RecorderError, match="killed"):  # its WAV was never finished: not a normal stop
+        active.stop()
 
     with pytest.raises(ProcessLookupError):
         os.kill(active.pid, 0)
