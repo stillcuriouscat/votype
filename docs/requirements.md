@@ -36,14 +36,18 @@ run; the secondary text is only logged.
 
 Every failure (a service down, Polish empty or cut off, a dead microphone, a recorder crash, typing failure)
 is reported once by a notification and in errors.log, and the user gets the best text still available. A
-multi-line result is typed as one line, so it never presses Enter.
+line break never presses Enter: Polish output keeps its line breaks (paragraphs) and reaches Kitty as a
+bracketed paste when the program in it enabled bracketed paste (shells, Claude Code), other windows through
+the clipboard paste; ASR text typed without Polish is joined into one line.
 
 - Decided by: the user, 2026-10-01 (ADR 0001) and 2026-10-02/05 (dead microphone, recorder crash, empty or
-  cut-off Polish, newlines).
-- Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard and cut-off output),
-  `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash). Status: **open** —
-  not yet proven: empty Polish output (fix on fix/silent-polish, not merged), typing failure, empty Recording,
-  internal error, the hotkey pressed while the daemon is not running.
+  cut-off Polish, newlines: keep Polish line breaks, bracketed paste in Kitty).
+- Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard, cut-off and empty
+  output), `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, empty
+  Polish output), `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window
+  with its line breaks). Status: **open** — not yet proven: typing failure, empty Recording, internal error,
+  the hotkey pressed while the daemon is not running; a Polish output longer than 2048 bytes reaches Kitty as
+  several pastes (bd voice_input-8x3, awaiting the user's decision).
 
 ## R4. Text reaches every kind of window
 
@@ -51,7 +55,7 @@ Dictation is typed into the focused window: Kitty, other terminals, browsers (Ch
 applications (Obsidian).
 
 - Decided by: the user, 2026-10-02/03 (paste into Chrome and Obsidian failed).
-- Proven by: `tests/thin/test_paste_typing.py` (GTK window, non-Kitty terminal); a real Chrome test is
+- Proven by: `tests/thin/test_paste_typing.py` (GTK window, non-Kitty terminal, Kitty); a real Chrome test is
   **open** (feat/deb-upgrade).
 
 ## R5. Install and upgrade with one command

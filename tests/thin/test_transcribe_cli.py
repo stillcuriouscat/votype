@@ -148,6 +148,29 @@ def test_output_at_exactly_twice_input_passes(services, recording, config_root, 
     assert capsys.readouterr().out.strip() == LONG_PRIMARY + "。" * len(LONG_PRIMARY)
 
 
+def test_multi_line_polish_output_keeps_its_line_breaks(services, recording, config_root, api_key_file, capsys):
+    """Paragraphs stay paragraphs; typing makes them safe (bracketed paste, see test_paste_typing.py)."""
+    primary, secondary, polishing = services(primary="第一段比较长的主文本，第二段也比较长",
+                                             polished="第一段。\n第二段。")
+
+    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+
+    assert capsys.readouterr().out == "第一段。\n第二段。\n"
+    assert read_rows(config_root / "transcriptions.csv")[1][4] == "第一段。\n第二段。"
+
+
+def test_multi_line_primary_text_becomes_one_line_when_polish_fails(services, recording, config_root,
+                                                                     api_key_file, capsys, notifications):
+    primary, secondary, polishing = services(primary="第一段说的是部署\n第二段说的是测试",
+                                             polished="远远超过两倍长度的润色输出结果" * 3)
+
+    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+
+    assert capsys.readouterr().out == "第一段说的是部署 第二段说的是测试\n"
+    assert len(notifications) == 1 and "length guard" in notifications[0][1]
+    assert read_rows(config_root / "transcriptions.csv")[1][4] == "第一段说的是部署 第二段说的是测试"
+
+
 def test_leading_clipping_is_trimmed_before_upload(services, tmp_path, config_root, api_key_file):
     clipped = write_wav(tmp_path / "clipped.wav", square(0.2, 32000) + tone(1.0, 3000))
     primary, secondary, polishing = services()

@@ -47,7 +47,7 @@ def user_message(transcript: Transcript) -> str:
 
 
 def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcript) -> str:
-    """Return the final text; raise PolishError on any failure, including the length guard."""
+    """Return the final text; raise PolishError on any failure, including empty output and the length guard."""
     payload = {
         "model": settings.model,
         "messages": [
@@ -68,6 +68,8 @@ def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcri
         raise PolishError(f"unexpected response: {reply!r}") from exc
     if choice.get("finish_reason") == "length":
         raise PolishError(f"output cut off at the model's output limit after {len(output)} chars")
+    if not output:
+        raise PolishError("empty output")
     if len(output) > LENGTH_GUARD_RATIO * len(transcript.primary):
         raise PolishError(
             f"length guard: output {len(output)} chars > {LENGTH_GUARD_RATIO}x "

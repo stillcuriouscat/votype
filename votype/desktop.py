@@ -1,9 +1,11 @@
 """Desktop side effects: typing text into the focused window, and notifications (X11).
 
 Typing: when the focused window is a Kitty window whose instance has a remote-control
-socket, the text goes through `kitty @ send-text` (exact, no clipboard involved).
-Otherwise the text is pasted through the clipboard with an xdotool key press
-(ctrl+shift+v in terminals, ctrl+v elsewhere) and the previous clipboard is restored.
+socket, the text goes through `kitty @ send-text` (exact, no clipboard involved), as a
+bracketed paste if the program enabled it. Otherwise the text is pasted through the clipboard
+with an xdotool key press (ctrl+shift+v in terminals, ctrl+v elsewhere) and the previous
+clipboard is restored. Either way newlines in the text are pasted, not pressed as Enter, in
+programs that use bracketed paste.
 """
 
 import json
@@ -118,8 +120,11 @@ class XdotoolTyper:
             if target is None:
                 log.warning("no Kitty window matches X window %s, falling back to paste", window)
                 return False
-            # --stdin sends the text as is, with no escape interpretation.
-            _run(remote + ["send-text", "--match", f"id:{target}", "--stdin"], text.encode("utf-8"))
+            # --stdin sends the text as is, with no escape interpretation. --bracketed-paste=auto wraps
+            # it in paste brackets when the program asked for them (shells, Claude Code), so its
+            # newlines are pasted text, not Enter.
+            _run(remote + ["send-text", "--match", f"id:{target}", "--bracketed-paste=auto", "--stdin"],
+                 text.encode("utf-8"))
         except (TypingError, ValueError) as exc:
             log.warning("kitty send-text failed, falling back to paste: %s", exc)
             return False

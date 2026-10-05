@@ -367,6 +367,29 @@ def test_polish_failure_types_primary_text_and_reports_once(start_daemon):
     assert "length guard" in under_test.notified[0]["message"]
 
 
+@pytest.mark.parametrize("empty", ["", "  "])
+def test_empty_polish_output_types_primary_text_and_reports_once(empty, start_daemon):
+    """An empty Polish reply must not be mistaken for silence: the utterance would be lost."""
+    under_test = start_daemon(polished=empty)
+
+    toggle_round(under_test)
+
+    assert under_test.typed == [LONG_PRIMARY]
+    assert len(under_test.notified) == 1, under_test.notified
+    assert "Polishing endpoint" in under_test.notified[0]["message"]
+    assert "empty output" in (under_test.root / "errors.log").read_text(encoding="utf-8")
+
+
+def test_multi_line_polish_output_reaches_the_typer_with_its_line_breaks(start_daemon):
+    """The typer gets the paragraphs as they are; it pastes them so no line break acts as Enter."""
+    under_test = start_daemon(polished="打好\n的字。")
+
+    toggle_round(under_test)
+
+    assert under_test.typed == ["打好\n的字。"]
+    assert under_test.notified == []
+
+
 def test_silence_types_nothing_and_reports_nothing(start_daemon):
     under_test = start_daemon(primary_reply=asr_reply(""))
 
