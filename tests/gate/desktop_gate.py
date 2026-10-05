@@ -1,12 +1,16 @@
-"""Desktop checks of the installed Candidate, run INSIDE the gate container (see scripts/deploy).
+"""Install test of a Candidate .deb, run INSIDE the gate container (see scripts/pre-release-check).
 
-    python3 /gate/tests/gate/desktop_gate.py VERSION
+    python3 /gate/tests/gate/desktop_gate.py CANDIDATE_VERSION PRODUCTION_VERSION
 
-Runs as the container's desktop user after `apt install` of the Candidate. Everything here is the
-container's own (systemd user manager, D-Bus, dconf, Xvfb + gnome-shell, /tmp); the only shared
-things are the host audio sockets and the loopback ports of the three services. Checks state:
-  - the package: dpkg version, the packaged user unit file;
-  - systemd: start/status/restart (new MainPID)/stop of the packaged votype.service;
+Runs as the container's desktop user, who installs packages the way the user does: `sudo dpkg -i`.
+Everything here is the container's own (systemd user manager, D-Bus, dconf, Xvfb + gnome-shell,
+/tmp); the only shared things are the host audio sockets and the loopback ports of the three
+services. In order:
+  - Production as on the user's desktop: /gate/production.deb installed, its votype.service enabled
+    and running, Super+R bound to `/usr/bin/votype toggle` in the user's custom0 keybinding;
+  - upgrade: `sudo dpkg -i /gate/candidate.deb` -> the running daemon is a new process that reports
+    the Candidate's version, and the user's hotkey is unchanged; lintian has no errors or warnings;
+  - systemd: the packaged unit, status (channel=production), restart (new MainPID);
   - tray: one item registered with GNOME Shell; (Midscene) its menu's Settings... opens the dialog;
   - hotkey + real microphone: Super+R (xdotool -> gnome-shell -> gsd-media-keys -> votype toggle)
     starts a Recording, the fixture is played through the host speakers (its own paplay stream; the
@@ -16,13 +20,19 @@ things are the host audio sockets and the loopback ports of the three services. 
   - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
     first on the service's PATH): a dead microphone (digital zero) and a recorder that dies mid-Recording
     -> nothing typed, errors.log, and a Votype notification sent to the session's notification daemon;
-  - clipboard paste into a GUI window that is not Kitty (tests/thin/paste_target.py, a GTK text box):
-    Super+R with the stand-in delivering the fixture and Polish off (no Polish call), the text must
-    arrive in the window (regression: every paste into Chrome/Obsidian timed out on 2026-10-02).
-Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/deploy.
+  - clipboard paste into GUI windows that are not Kitty, a GTK text box (tests/thin/paste_target.py)
+    and Google Chrome: Super+R with the stand-in delivering the fixture and Polish off (no Polish
+    call), the text must arrive in the window (regression: every paste into Chrome/Obsidian timed
+    out on 2026-10-02);
+  - `sudo dpkg -r votype` stops the daemon and removes the files, `sudo dpkg -P votype` removes the
+    enable link; the user's config root is untouched by both;
+  - fresh install on a desktop that never had votype: `sudo dpkg -i` enables and starts the daemon,
+    which binds Super+R next to the user's own binding, and Super+R starts a Recording.
+Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/pre-release-check.
 """
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -44,8 +54,16 @@ GUI_MODULES = Path("/opt/gate-gui/node_modules")
 FIXTURE = Path("/gate/fixture.wav")
 PULSE_SERVER = "unix:/run/host-audio/pulse-native"
 PROD_ROOT = Path.home() / ".config/voice-input"
+CANDIDATE_DEB = "/gate/candidate.deb"
+PRODUCTION_DEB = "/gate/production.deb"
 UNIT_FILE = "/usr/lib/systemd/user/votype.service"
-HOTKEY_COMMAND = "'/usr/bin/votype toggle'"
+ENABLE_LINK = Path("/etc/systemd/user/graphical-session.target.wants/votype.service")
+# Where the old Deploy script enabled it on the user's desktop (systemctl --user enable).
+USER_ENABLE_LINK = Path.home() / ".config/systemd/user/graphical-session.target.wants/votype.service"
+MEDIA_KEYS = "org.gnome.settings-daemon.plugins.media-keys"
+CUSTOM_DIR = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
+USER_HOTKEY = f"{CUSTOM_DIR}custom0/"
+VOTYPE_HOTKEY = f"{CUSTOM_DIR}votype/"  # the one the daemon adds (votype/hotkey.py)
 # Not under /tmp: the container's /tmp is a noexec tmpfs, and an unexecutable stub is silently
 # skipped in favour of the next pw-record on PATH (the real one).
 STUB_BIN = Path.home() / ".cache/votype-gate/stub-bin"
@@ -54,8 +72,12 @@ PASTE_TARGET = Path("/gate/tests/thin/paste_target.py")
 PASTE_TITLE = "gate-paste-target"
 PASTE_OUT = Path("/tmp/gate-paste.txt")
 STUB_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/gate-stub-recorder.conf"
-CUSTOM0 = ("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"
-           "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/")
+CHROME_PROFILE = Path("/tmp/gate-chrome")
+# The page mirrors its textarea into the window title, which xdotool reads back.
+CHROME_PAGE = ("data:text/html;charset=utf-8,<title>empty</title><textarea id=t autofocus "
+               "oninput=\"document.title='GOT:'+this.value\" style='width:600px;height:200px'></textarea>"
+               "<script>setInterval(()=>{if(!document.title.startsWith('GOT:'))document.title="
+               "'FOCUS:'+(document.hasFocus()&&document.activeElement.id==='t')},100)</script>")
 SESSION_NAMES = ("org.gnome.Shell", "org.kde.StatusNotifierWatcher", "org.gnome.SettingsDaemon.MediaKeys")
 KITTY_TITLE = "gate-target"
 VISION_BUDGET = int(os.environ.get("VOTYPE_GATE_VISION_BUDGET", "40"))
@@ -106,6 +128,53 @@ def votype_status() -> tuple[str, str]:
     out = run("votype", "status", check=False).stdout
     daemon = re.search(r"^Daemon: (\S+)", out, re.M)
     return (out.splitlines()[0] if out else ""), (daemon.group(1) if daemon else "unknown")
+
+
+def daemon_version() -> str:
+    """What `votype status` says about the code the running daemon loaded."""
+    line = re.search(r"^Daemon version: (.*)$", run("votype", "status", check=False).stdout, re.M)
+    return line.group(1) if line else ""
+
+
+def installed_version() -> str:
+    return run("dpkg-query", "-W", "-f=${Status} ${Version}", "votype", check=False).stdout.strip()
+
+
+def sudo_dpkg(*args: str) -> subprocess.CompletedProcess:
+    """The user's command; its output is kept with the results."""
+    result = run("sudo", "dpkg", *args, check=False, timeout=600)
+    with open(RESULTS / "dpkg.log", "a", encoding="utf-8") as log:
+        log.write(f"$ sudo dpkg {' '.join(args)}  (exit {result.returncode})\n{result.stdout}{result.stderr}\n")
+    return result
+
+
+def keybinding(path: str) -> tuple[str, ...]:
+    schema = f"{MEDIA_KEYS}.custom-keybinding:{path}"
+    return tuple(run("gsettings", "get", schema, key).stdout.strip() for key in ("name", "command", "binding"))
+
+
+def keybinding_paths() -> str:
+    return run("gsettings", "get", MEDIA_KEYS, "custom-keybindings").stdout.strip()
+
+
+def users_own_keybinding(name: str, command: str, binding: str) -> None:
+    """The user's custom0 keybinding, the only one in the list (gsettings values: quoted GVariant text)."""
+    schema = f"{MEDIA_KEYS}.custom-keybinding:{USER_HOTKEY}"
+    for key, value in (("name", name), ("command", command), ("binding", binding)):
+        run("gsettings", "set", schema, key, value)
+    run("gsettings", "set", MEDIA_KEYS, "custom-keybindings", f"['{USER_HOTKEY}']")
+
+
+def tree_digest(root: Path) -> str:
+    """Names and contents of every file under root: proves dpkg left the user's data alone."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+def daemon_processes() -> list[str]:
+    return run("pgrep", "-af", "--", "-m votype daemon", check=False).stdout.splitlines()
 
 
 def daemon_is(wanted: str, timeout_s: float) -> bool:
@@ -247,8 +316,9 @@ def unused_port_url() -> str:
 
 
 class Gate:
-    def __init__(self, version: str) -> None:
+    def __init__(self, version: str, production_version: str) -> None:
         self.version = version
+        self.production_version = production_version
         self.results: dict[str, tuple[bool, str]] = {}
         self.vision_calls = 0
         self.kitty_socket = ""
@@ -281,32 +351,50 @@ class Gate:
 
     # --- steps ----------------------------------------------------------------------------------
 
-    def package(self) -> None:
-        installed = run("dpkg-query", "-W", "-f=${Version}", "votype", check=False).stdout
-        self.check("apt_installed_candidate_version", installed == self.version, installed, required=True)
-        self.check("packaged_user_unit_present", Path(UNIT_FILE).is_file(), UNIT_FILE, required=True)
-
     def desktop(self) -> None:
         run("systemctl", "--user", "start", "gate-desktop.target")
         up = wait(lambda: all(has_bus_name(name) for name in SESSION_NAMES), STARTUP_TIMEOUT_S, 0.5)
         self.check("virtual_gnome_session_up", up, ", ".join(SESSION_NAMES), required=True)
         time.sleep(2)
         run("xdotool", "key", "Escape")  # gnome-shell starts in the overview
-        hotkey = run("gsettings", "get", CUSTOM0, "command").stdout.strip()
-        binding = run("gsettings", "get", CUSTOM0, "binding").stdout.strip()
-        self.check("hotkey_custom0_is_installed_toggle", hotkey == HOTKEY_COMMAND and binding == "'<Super>r'",
-                   f"{binding} -> {hotkey}", required=True)
 
-    def systemd_start_restart(self) -> None:
-        started = run("systemctl", "--user", "start", "votype", check=False)
+    def install_production(self) -> None:
+        """The user's desktop before the upgrade: the old Deploy script installed Production, enabled
+        and restarted its unit in the user's systemd config, and pointed custom0 (Super+R) at it."""
+        users_own_keybinding("'voice input'", "'/usr/bin/votype toggle'", "'<Super>r'")
+        installed = sudo_dpkg("-i", PRODUCTION_DEB)
+        run("systemctl", "--user", "daemon-reload", check=False)
+        run("systemctl", "--user", "enable", "votype", check=False)
+        run("systemctl", "--user", "restart", "votype", check=False)
         idle = daemon_is("idle", 20)
+        self.check("production_installed_and_running",
+                   installed.returncode == 0 and installed_version() == f"install ok installed {self.production_version}"
+                   and idle and USER_ENABLE_LINK.is_symlink(), f"{installed_version()} idle={idle}", required=True)
+
+    def upgrade(self) -> None:
+        """`sudo dpkg -i` of the Candidate over the running Production, exactly as the user upgrades."""
+        pid, hotkeys = unit_prop("MainPID"), (keybinding_paths(), keybinding(USER_HOTKEY))
+        upgraded = sudo_dpkg("-i", CANDIDATE_DEB)
+        self.check("sudo_dpkg_i_upgrades_production",
+                   upgraded.returncode == 0 and installed_version() == f"install ok installed {self.version}",
+                   f"{installed_version()} {(upgraded.stdout + upgraded.stderr)[-200:]}", required=True)
+        restarted = wait(lambda: unit_prop("MainPID") not in ("", "0", pid), 20) and daemon_is("idle", 20)
+        self.check("upgrade_restarted_the_running_daemon", restarted, f"MainPID {pid} -> {unit_prop('MainPID')}")
+        self.check("running_daemon_reports_candidate_version", daemon_version() == self.version,
+                   f"Daemon version: {daemon_version()!r}, Candidate {self.version}", required=True)
+        self.check("upgrade_kept_users_hotkey", (keybinding_paths(), keybinding(USER_HOTKEY)) == hotkeys,
+                   f"{keybinding_paths()} {keybinding(USER_HOTKEY)}", required=True)
+
+    def lintian(self) -> None:
+        result = run("lintian", "--fail-on", "error,warning", CANDIDATE_DEB, check=False, timeout=600)
+        self.check("lintian_no_errors_or_warnings", result.returncode == 0, (result.stdout + result.stderr).strip())
+
+    def systemd_restart(self) -> None:
         first, daemon = votype_status()
-        self.check("systemd_start_packaged_unit", started.returncode == 0 and unit_prop("FragmentPath") == UNIT_FILE
-                   and unit_prop("ActiveState") == "active", f"{unit_prop('FragmentPath')} {unit_prop('ActiveState')}",
-                   required=True)
-        self.check("status_production_channel_idle",
-                   idle and first.startswith(f"root={PROD_ROOT} channel=production "), f"{first} / {daemon}",
-                   required=True)
+        self.check("packaged_unit_active_production_channel",
+                   unit_prop("FragmentPath") == UNIT_FILE and unit_prop("ActiveState") == "active"
+                   and daemon == "idle" and first.startswith(f"root={PROD_ROOT} channel=production "),
+                   f"{unit_prop('FragmentPath')} {unit_prop('ActiveState')} {first} / {daemon}", required=True)
         pid = unit_prop("MainPID")
         run("systemctl", "--user", "restart", "votype")
         idle = daemon_is("idle", 20)
@@ -436,22 +524,17 @@ class Gate:
                    f"{r['errors'][:160]} typed={r['typed'][:40]!r} rows={len(r['rows'])}")
         self.check("recorder_death_notification_sent", reason in notified, notified[-300:])
 
-    def gui_paste(self) -> None:
-        """Super+R into a focused GTK window: the text arrives through the clipboard and Ctrl+V."""
-        run("systemd-run", "--user", "--unit", "gate-paste-target", "--",
-            "python3", str(PASTE_TARGET), PASTE_TITLE, str(PASTE_OUT))
-        found = wait(lambda: bool(paste_windows()), 20)
-        window = paste_windows()
-        self.check("gui_paste_target_window_ready", found and bool(window), window, required=True)
+    def paste_by_hotkey(self, target: str, focus) -> dict:
+        """Super+R twice into the window FOCUS activates, with Polish off and the stand-in delivering
+        the fixture: the text goes through SenseVoice and the clipboard (Ctrl+V), no Polish call."""
         polish = re.search(r"^polish = (\w+)", run("votype", "settings", "show").stdout, re.M)
         run("votype", "settings", "set", "polish", "off")
         try:
             with stub_recorder("copy", FIXTURE) as ready:
-                self.check("stub_recorder_copy_on_daemon_path", ready, service_path(), required=True)
-                run("xdotool", "windowactivate", "--sync", window[0], check=False)
-                focused = run("xdotool", "getactivewindow", "getwindowname", check=False).stdout.strip()
-                self.check("focused_gui_paste_target", focused == PASTE_TITLE, focused, required=True)
-                errors_before = len(text_of(PROD_ROOT / "errors.log"))
+                self.check(f"stub_recorder_copy_on_daemon_path_{target}", ready, service_path(), required=True)
+                focused, detail = focus()
+                self.check(f"focused_{target}", focused, detail, required=True)
+                errors_before, rows_before = len(text_of(PROD_ROOT / "errors.log")), len(training_rows())
                 run("xdotool", "key", "super+r")
                 recording = daemon_is("recording", 10)
                 time.sleep(1.0)
@@ -461,12 +544,71 @@ class Gate:
                 errors = text_of(PROD_ROOT / "errors.log")[errors_before:].strip()
         finally:
             run("votype", "settings", "set", "polish", polish.group(1) if polish else "on")
+        return {"recording": recording, "idle": idle, "errors": errors, "rows": training_rows()[rows_before:]}
+
+    def gui_paste(self) -> None:
+        """A GTK text box: the text arrives through the clipboard and Ctrl+V."""
+        run("systemd-run", "--user", "--unit", "gate-paste-target", "--",
+            "python3", str(PASTE_TARGET), PASTE_TITLE, str(PASTE_OUT))
+        found = wait(lambda: bool(paste_windows()), 20)
+        window = paste_windows()
+        self.check("gui_paste_target_window_ready", found and bool(window), window, required=True)
+
+        def focus() -> tuple[bool, str]:
+            run("xdotool", "windowactivate", "--sync", window[0], check=False)
+            focused = run("xdotool", "getactivewindow", "getwindowname", check=False).stdout.strip()
+            return focused == PASTE_TITLE, focused
+
+        try:
+            r = self.paste_by_hotkey("gui_paste_target", focus)
+        finally:
             run("systemctl", "--user", "stop", "gate-paste-target", check=False)
         typed = text_of(PASTE_OUT)
         error_rate = cer(FIXTURE_REF, typed)
         self.check("gui_window_receives_pasted_text",
-                   recording and idle and not errors and error_rate <= MAX_SMOKE_CER,
-                   f"CER={error_rate:.2f} typed={typed[:80]!r} errors={errors[:160]!r}")
+                   r["recording"] and r["idle"] and not r["errors"] and error_rate <= MAX_SMOKE_CER,
+                   f"CER={error_rate:.2f} typed={typed[:80]!r} errors={r['errors'][:160]!r}")
+
+    def chrome_paste(self) -> None:
+        """Google Chrome, where dictation failed on 2026-10-02: the textarea must hold exactly the
+        text Votype typed (its training row), not a stale clipboard or a part of it."""
+        # --simulate-outdated-no-au: a fresh profile otherwise shows a "can't update" bubble that takes the focus.
+        run("systemd-run", "--user", "--unit", "gate-chrome", "--", "google-chrome",
+            f"--user-data-dir={CHROME_PROFILE}", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+            "--disable-dev-shm-usage", "--password-store=basic", "--disable-features=Translate",
+            "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT", f"--app={CHROME_PAGE}")
+
+        def chrome_windows() -> list[str]:
+            return run("xdotool", "search", "--name", "^(empty|FOCUS:.*|GOT:.*)$", check=False).stdout.split()
+
+        found = wait(lambda: bool(chrome_windows()), 30)
+        window = chrome_windows()[0] if found else ""
+        self.check("chrome_window_ready", bool(window), window, required=True)
+
+        def title() -> str:
+            return run("xdotool", "getwindowname", window, check=False).stdout.strip()
+
+        def focus() -> tuple[bool, str]:
+            run("xdotool", "windowactivate", "--sync", window, check=False)
+            for _ in range(30):  # click into the textarea until the page itself reports the focus
+                run("xdotool", "mousemove", "--window", window, "100", "100", "click", "1", check=False)
+                time.sleep(0.3)
+                if title() == "FOCUS:true":
+                    return True, title()
+            return False, title()
+
+        try:
+            r = self.paste_by_hotkey("chrome_textarea", focus)
+            wait(lambda: title().startswith("GOT:"), 5)
+            final_title = title()
+            got = final_title.removeprefix("GOT:") if final_title.startswith("GOT:") else ""
+        finally:
+            run("systemctl", "--user", "stop", "gate-chrome", check=False)
+            self.screenshot("chrome")
+        typed = r["rows"][-1].get("polished", "") if len(r["rows"]) == 1 else ""
+        self.check("chrome_receives_exactly_the_typed_text",
+                   r["recording"] and r["idle"] and not r["errors"] and bool(typed) and got == typed,
+                   f"chrome={got[:80]!r} typed={typed[:80]!r} errors={r['errors'][:160]!r}")
 
     def settings_dialog(self) -> None:
         work = Path("/tmp/gui-work")
@@ -476,12 +618,55 @@ class Gate:
         steps = len(re.findall(r"^PASS ", output, re.M))
         self.check("settings_dialog_flow", ok and "RESULT: PASS" in output, f"{steps} steps passed")
 
-    def systemd_stop(self) -> None:
-        stopped = run("systemctl", "--user", "stop", "votype", check=False)
-        self.check("systemd_stop_daemon_gone",
-                   stopped.returncode == 0 and unit_prop("ActiveState") == "inactive"
-                   and votype_status()[1] == "not" and not recorders(),
-                   f"{unit_prop('ActiveState')} daemon={votype_status()[1]}")
+    def remove(self) -> None:
+        data, pid = tree_digest(PROD_ROOT), unit_prop("MainPID")
+        removed = sudo_dpkg("-r", "votype")
+        stopped = wait(lambda: not daemon_processes(), 20)
+        self.check("sudo_dpkg_r_stops_daemon_and_removes_files",
+                   removed.returncode == 0 and stopped and not recorders()
+                   and not installed_version().startswith("install ok installed")
+                   and not Path("/usr/bin/votype").exists() and not Path("/usr/share/votype").exists(),
+                   f"{installed_version()} MainPID was {pid}, daemons left {daemon_processes()}")
+        self.check("sudo_dpkg_r_keeps_user_data", tree_digest(PROD_ROOT) == data, PROD_ROOT)
+
+    def purge(self) -> None:
+        data = tree_digest(PROD_ROOT)
+        purged = sudo_dpkg("-P", "votype")
+        self.check("sudo_dpkg_p_removes_enable_link",
+                   purged.returncode == 0 and installed_version() == ""  # dpkg no longer knows the package
+                   and not ENABLE_LINK.exists() and not ENABLE_LINK.is_symlink(),
+                   f"{installed_version()!r} link={ENABLE_LINK.is_symlink()}")
+        self.check("sudo_dpkg_p_keeps_user_data", tree_digest(PROD_ROOT) == data, PROD_ROOT)
+
+    def fresh_install(self) -> None:
+        """A desktop that never had votype: no enable link of the user's own, no votype hotkey, and an
+        unrelated binding of the user's that must survive."""
+        USER_ENABLE_LINK.unlink(missing_ok=True)
+        run("systemctl", "--user", "daemon-reload")
+        run("dconf", "reset", "-f", "/org/gnome/settings-daemon/plugins/media-keys/")
+        users_own_keybinding("'terminal'", "'kitty'", "'<Super>t'")
+        installed = sudo_dpkg("-i", CANDIDATE_DEB)
+        running = daemon_is("idle", 20)
+        enabled = run("systemctl", "--user", "is-enabled", "votype", check=False).stdout.strip()
+        self.check("fresh_install_enables_and_starts_daemon",
+                   installed.returncode == 0 and running and enabled == "enabled" and ENABLE_LINK.is_symlink()
+                   and daemon_version() == self.version,
+                   f"{installed_version()} enabled={enabled} running={running} version={daemon_version()!r}",
+                   required=True)
+        added = wait(lambda: keybinding_paths() == f"['{USER_HOTKEY}', '{VOTYPE_HOTKEY}']", 10)
+        self.check("daemon_binds_super_r_beside_users_binding",
+                   added and keybinding(VOTYPE_HOTKEY) == ("'Votype'", "'/usr/bin/votype toggle'", "'<Super>r'")
+                   and keybinding(USER_HOTKEY) == ("'terminal'", "'kitty'", "'<Super>t'"),
+                   f"{keybinding_paths()} {keybinding(VOTYPE_HOTKEY)} {keybinding(USER_HOTKEY)}", required=True)
+        run("votype", "settings", "set", "polish", "off")  # the room sound needs no Polish call
+        self.focus_kitty()
+        run("xdotool", "key", "super+r")
+        recording = daemon_is("recording", 10)
+        time.sleep(1.0)
+        run("xdotool", "key", "super+r")
+        idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
+        self.check("fresh_install_super_r_records", recording and idle and not recorders(),
+                   f"recording={recording} idle={idle}")
 
     # --- run --------------------------------------------------------------------------------------
 
@@ -491,9 +676,11 @@ class Gate:
         (GUI_DIR / "node_modules").symlink_to(GUI_MODULES)
         started = time.time()
         try:
-            self.package()
             self.desktop()
-            self.systemd_start_restart()
+            self.install_production()
+            self.upgrade()
+            self.lintian()
+            self.systemd_restart()
             self.kitty()
             self.tray()
             self.real_mic_smoke()
@@ -502,7 +689,10 @@ class Gate:
             self.dead_microphone()
             self.recorder_died()
             self.gui_paste()
-            self.systemd_stop()
+            self.chrome_paste()
+            self.remove()
+            self.purge()
+            self.fresh_install()
         except Stop as exc:
             self.check("completed", False, f"stopped: {exc}")
             self.screenshot("stopped")
@@ -525,6 +715,6 @@ class Gate:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: desktop_gate.py VERSION")
-    sys.exit(Gate(sys.argv[1]).run())
+    if len(sys.argv) != 3:
+        sys.exit("usage: desktop_gate.py CANDIDATE_VERSION PRODUCTION_VERSION")
+    sys.exit(Gate(sys.argv[1], sys.argv[2]).run())

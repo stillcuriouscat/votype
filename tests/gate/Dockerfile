@@ -1,24 +1,25 @@
-# Pre-deploy gate image: a whole Ubuntu 24.04 desktop machine in a container.
+# Pre-release check image: a whole Ubuntu 24.04 desktop machine in a container.
 #
-# systemd runs as PID 1 so the Candidate .deb is installed with a real `apt install` and its
-# packaged systemd user unit is started by a real user manager (user@UID.service via linger).
-# The user session is Xvfb + gnome-shell --x11 (with the ubuntu-appindicators extension) +
-# gsd-media-keys, the container's own D-Bus session bus, dconf and at-spi, and Kitty as the
-# typing target. Midscene (@midscene/computer) drives the virtual screen. No audio server runs
-# here: paplay and pw-record are clients of the host's sockets (mounted by scripts/deploy), so the
-# host microphone is open only while a Recording runs.
+# systemd runs as PID 1 and the desktop user installs packages the way the user does, with
+# `sudo dpkg -i` (sudo without a password here), so the .deb's maintainer scripts reach a real
+# user manager (user@UID.service via linger). The user session is Xvfb + gnome-shell --x11 (with
+# the ubuntu-appindicators extension) + gsd-media-keys, the container's own D-Bus session bus,
+# dconf and at-spi; Kitty, Google Chrome and a GTK window are the typing targets. Midscene
+# (@midscene/computer) drives the virtual screen. No audio server runs here: paplay and
+# pw-record are clients of the host's sockets (mounted by scripts/pre-release-check), so the host
+# microphone is open only while a Recording runs.
 #
-# Built by scripts/deploy with the build context tests/ ; everything comes from the Ubuntu
-# archive except the Midscene packages, which come from the npm registry (official @midscene
-# scope, versions pinned by tests/gui/bun.lock).
+# Built by scripts/pre-release-check with the build context tests/ ; everything comes from the
+# Ubuntu archive except Google Chrome (Google's signed apt repository) and the Midscene packages
+# (the npm registry, official @midscene scope, versions pinned by tests/gui/bun.lock).
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60
 
 ARG GATE_UID=1000
 ARG BUN_VERSION=1.4.2
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
-# Package lists stay in the image: the gate's `apt install ./candidate.deb` runs offline, so
-# every Depends of packaging/control.in is preinstalled here.
+# The container runs offline and `dpkg -i` resolves nothing, so every Depends of
+# packaging/control.in is preinstalled here.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         systemd systemd-sysv dbus dbus-user-session libpam-systemd \
@@ -31,12 +32,25 @@ RUN apt-get update \
     && npm install -g "bun@${BUN_VERSION}" \
     && npm cache clean --force
 
+# The user's install command (sudo dpkg -i), the .deb's maintainer-script helpers and Depends
+# added since, lintian; and Google Chrome, a typing target (dictation into Chrome failed on
+# 2026-10-02), from Google's signed apt repository.
+RUN apt-get install -y --no-install-recommends libglib2.0-bin init-system-helpers sudo lintian \
+    && install -d -m 0755 /etc/apt/keyrings \
+    && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o /etc/apt/keyrings/google-chrome.asc \
+    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.asc] https://dl.google.com/linux/chrome/deb/ stable main" \
+        > /etc/apt/sources.list.d/google-chrome.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends google-chrome-stable
+
 # Boot only what the gate needs; never start an audio server (gnome-shell pulls PipeWire in).
 RUN systemctl mask getty.target console-getty.service systemd-udevd.service systemd-udev-trigger.service \
         systemd-modules-load.service sys-kernel-debug.mount sys-kernel-tracing.mount \
     && systemctl --global mask pipewire.socket pipewire.service pipewire-pulse.socket pipewire-pulse.service \
         wireplumber.service filter-chain.service pulseaudio.socket pulseaudio.service \
     && useradd --create-home --uid "${GATE_UID}" --shell /bin/bash tester \
+    && echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/gate-tester \
+    && chmod 0440 /etc/sudoers.d/gate-tester \
     && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester
 
 COPY gate/image/ /
