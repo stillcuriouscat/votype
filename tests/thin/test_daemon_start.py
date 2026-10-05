@@ -3,7 +3,7 @@
 `votype toggle` with no daemon running: notify "Starting service...", start the daemon (the systemd user
 unit for the installed Production root, `votype daemon` otherwise), wait until it answers, then notify
 "Service started!" (or "Service failed to start" with the reason). A daemon that runs but does not answer
-cannot be replaced while it holds the socket: notify, as the old version did for a daemon still starting.
+within 5 s is broken: kill it, start a new one and say why (errors.log).
 
 The daemon really is started (a detached process through `daemon.start_in_background`); only the command
 is the test harness's (fake recorder, typer and services) and notifications are recorded instead of shown.
@@ -12,7 +12,6 @@ is the test harness's (fake recorder, typer and services) and notifications are 
 import json
 import os
 import signal
-import socket
 import sys
 import time
 from pathlib import Path
@@ -128,21 +127,35 @@ def test_daemon_that_fails_to_start_is_reported_with_its_output(root, notified, 
     assert "failed to start" in capsys.readouterr().err
 
 
-def test_hung_daemon_is_reported_and_nothing_else_is_started(root, notified, monkeypatch):
-    calls = []
-    monkeypatch.setattr(daemon, "start_command", lambda config_root: calls.append(config_root) or ["true"])
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hung:
-        hung.bind(daemon.socket_name(root))
-        hung.listen()  # holds the socket, never answers
+def test_hung_daemon_is_replaced_and_says_so(root, notified, harness_command, hung_daemon):
+    """4b also for a daemon that does not answer within 5 s (user, 2026-10-05: it is broken anyway): it is
+    killed and a new one started; the first notification says why, as a failure (errors.log)."""
+    hung = hung_daemon(root)
 
-        exit_code = cli.main(["--root", str(root), "toggle"])
+    exit_code = cli.main(["--root", str(root), "toggle"])
 
-    assert exit_code == 1
-    assert calls == []  # a second daemon could not bind the socket anyway
-    assert len(notified) == 1, notified
-    assert notified[0]["urgent"]
-    assert "not responding" in notified[0]["message"]
-    assert notified[0]["message"] in (root / "errors.log").read_text(encoding="utf-8")
+    assert exit_code == 0
+    assert hung.wait(timeout=5) == -signal.SIGKILL
+    assert len(notified) == 2, notified
+    first, second = notified
+    assert first["urgent"] and "not responding" in first["message"] and "restarting" in first["message"]
+    assert first["message"] in (root / "errors.log").read_text(encoding="utf-8")
+    assert second["message"] == "Service started!\nPress the hotkey again to start recording"
+    assert len(harness_command) == 1
+    assert daemon.send_command(root, "status")["status"] == "idle"
+
+
+def test_installed_production_root_kills_then_restarts_the_unit_of_a_hung_daemon(tmp_path, monkeypatch):
+    """A hung daemon may never finish a SIGTERM shutdown (systemd would wait TimeoutStopSec, 90 s): kill
+    the unit's processes first, then restart it."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    production = ConfigRoot(PRODUCTION_CONFIG_ROOT.expanduser(), installed=True)
+
+    assert daemon.restart_commands(production) == [
+        ["systemctl", "--user", "kill", "--signal=SIGKILL", "votype"],
+        ["systemctl", "--user", "restart", "votype"],
+    ]
+    assert daemon.restart_commands(ConfigRoot(tmp_path / "elsewhere", installed=True)) is None
 
 
 def test_installed_production_root_starts_the_systemd_user_unit(tmp_path, monkeypatch):

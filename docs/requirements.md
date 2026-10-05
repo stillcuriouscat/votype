@@ -46,7 +46,7 @@ without Polish; a primary text with no letter or digit is silence and types noth
 run; the secondary text is only logged.
 
 - Decided by: the user, 2026-10-04 (data on 547 real Recordings).
-- Proven by: `tests/thin/test_short_transcript.py`. Status: **met**.
+- Proven by: `tests/thin/test_short_transcript.py`, `tests/thin/test_no_filler_removal.py` (fillers kept, counted). Status: **met**.
 
 - Filler words (嗯、啊、那个…) are removed only by Polish, never by code: there is no rule-based filler
   removal, so the 15-character count is on the primary text as the ASR service returned it, and a Short
@@ -62,20 +62,33 @@ bracketed paste when the program in it enabled bracketed paste (shells, Claude C
 the clipboard paste; ASR text typed without Polish is joined into one line. A long text reaches Kitty whole:
 Votype sends it in pieces of at most 1024 bytes cut between characters, so no character is broken.
 
+Decided cases (2026-10-05, local/decisions-2026-10-05.md):
+- The hotkey with no daemon running notifies, starts the daemon (the systemd user unit for the installed
+  package) and says when it is ready or why it failed; a daemon that does not answer within 5 s is broken:
+  it is reported, killed and started again the same way (4b).
+- A missing or empty API key file is a Polish failure: the primary text is typed (5a).
+- A damaged settings database: Votype refuses to record; the notification names the file and
+  `votype setup` (6a).
+- A config root that cannot be written: the text is still typed; the notification says the Recording, the
+  Training data row or the log line was not saved, and why (7a).
+- A recorder that exits during the Recording (microphone unplugged): what it recorded is typed, and the
+  interruption is reported (8a; the Legacy version typed nothing).
+- The secondary ASR service fails: the primary text alone is polished (9a).
+
 - Decided by: the user, 2026-10-01 (ADR 0001) and 2026-10-02/05 (dead microphone, recorder crash, empty or
   cut-off Polish, newlines: keep Polish line breaks, bracketed paste in Kitty, long text in pieces cut
-  between characters).
-- Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard, cut-off and empty
-  output), `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, empty
-  Polish output, typing failure with the full text, empty or missing Recording, internal error, hung daemon),
-  `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, a text over 4096 bytes into Kitty
-  with no broken character, into a GTK window with its line breaks), `test_kitty_chunks.py` (pieces cut
-  between characters, sent in order, no second paste after a partial send). Status: **open** — not yet
-  proven: the hotkey pressed while the daemon is not running (awaiting the user's decision).
-
-- When the recorder stops in the middle of a Recording (for example the microphone is unplugged), what was
-  recorded so far is transcribed and typed as usual, and one notification says the Recording was
-  interrupted (user, 2026-10-05, Q8 a; a change from the Legacy version, which typed nothing).
+  between characters; the cases above).
+- Proven by: `tests/thin/test_failure_reporting.py` (service failures incl. the secondary alone, Polish
+  length guard, cut-off and empty output, unreadable API key file, unwritable errors.log),
+  `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, interrupted
+  Recording typed, empty Polish output, typing failure with the full text, empty or missing Recording,
+  internal error, hung daemon, API key file, damaged settings database, unwritable config root),
+  `test_daemon_start.py` (hotkey with no daemon, or a hung one that is replaced), `test_settings_cli.py`
+  (damaged settings database), `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, a
+  text over 4096 bytes into Kitty with no broken character, into a GTK window with its line breaks),
+  `test_kitty_chunks.py` (pieces cut between characters, sent in order, no second paste after a partial
+  send). Status: **open** — not yet proven: the desktop-level checks of the cases above are not yet in the
+  pre-release check.
 
 ## R4. Text reaches every kind of window
 
@@ -119,14 +132,12 @@ sets it up; when it is off or fails, Polish runs without it.
 The 2026-10-02 rewrite changed the implementation, not the features: what the old version did, the new
 one does too (user, 2026-10-05: "重构只是技术重构，它只是实现重构，需求还是一致的，功能还是一致的"). Restored so far:
 
-- Filler words are removed from text typed without Polish (a Short Transcript, Polish off, the primary
-  text after a Polish failure), as the old `remove_fillers` did for every text; a text of fillers only
-  types nothing. Before Polish the text stays as the ASR service returned it: the 2026-09-27 ablation the
-  user asked for (ADR 0001) found the regex adds nothing there. The old patterns' cuts of real words
-  (额度 -> 度, 也就是说 -> 也, Error -> or) are fixed.
-  Proven by: `tests/thin/test_fillers.py`.
-- `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (the installed
-  package's through `systemctl --user stop votype.service`, then SIGTERM for a daemon started by hand).
+- Not kept, by the user's decision of 2026-10-05: the Legacy version's rule-based filler removal. Only
+  Polish removes fillers (R2); it was restored on fix/legacy-features (a89ce30) and removed again on
+  fix/no-filler-code. Proven by: `tests/thin/test_no_filler_removal.py`.
+- `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (for the installed
+  package's Production root through `systemctl --user stop votype` first, then SIGTERM for a daemon
+  started by hand).
   Proven by: `tests/thin/test_cli_commands.py`.
 - Without PipeWire, Votype records with arecord; the recorder is chosen at each Recording.
   Proven by: `tests/thin/test_recorder_fallback.py`, `test_cli_commands.py` (a daemon with only arecord).
