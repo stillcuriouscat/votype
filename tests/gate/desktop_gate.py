@@ -27,7 +27,10 @@ services. In order:
   - `sudo dpkg -r votype` stops the daemon and removes the files, `sudo dpkg -P votype` removes the
     enable link; the user's config root is untouched by both;
   - fresh install on a desktop that never had votype: `sudo dpkg -i` enables and starts the daemon,
-    which binds Super+R next to the user's own binding, and Super+R starts a Recording.
+    which binds Super+R next to the user's own binding, and Super+R starts a Recording;
+  - downgrade (rollback) to the Production .deb with `sudo dpkg -i`: the Production daemon runs (restarted
+    by hand when that package has no maintainer scripts, as the README says), Settings and Training data
+    are unchanged, and Super+R starts a Recording.
 Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/pre-release-check.
 """
 
@@ -174,6 +177,12 @@ def tree_digest(root: Path) -> str:
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
     return digest.hexdigest()
+
+
+def settings_values() -> dict[str, str]:
+    """`votype settings show` of the installed version as {key: value}, without its "(default)" marks."""
+    out = run("votype", "settings", "show", check=False).stdout
+    return {key: value.removesuffix(" (default)") for key, value in re.findall(r"^(\S+) = (.*)$", out, re.M)}
 
 
 def daemon_processes() -> list[str]:
@@ -692,6 +701,44 @@ class Gate:
         self.check("fresh_install_super_r_records", recording and idle and not recorders(),
                    f"recording={recording} idle={idle}")
 
+    def downgrade(self) -> None:
+        """Rollback: `sudo dpkg -i` of the Production .deb over the Candidate, as the user undoes a release.
+        A Production package without maintainer scripts (2.0.0~git20261002152536.f3632e2) leaves the
+        Candidate's daemon running; the README tells the user to restart it, and so does this step."""
+        data, settings, pid = tree_digest(PROD_ROOT), settings_values(), unit_prop("MainPID")
+        downgraded = sudo_dpkg("-i", PRODUCTION_DEB)
+        data_after_dpkg, version = tree_digest(PROD_ROOT), installed_version()
+        self.check("sudo_dpkg_i_downgrades_to_production",
+                   downgraded.returncode == 0 and version == f"install ok installed {self.production_version}",
+                   f"{version} {(downgraded.stdout + downgraded.stderr)[-200:]}", required=True)
+        by_package = wait(lambda: unit_prop("MainPID") not in ("", "0", pid), 10)
+        if not by_package:
+            run("systemctl", "--user", "restart", "votype", check=False)
+        running = daemon_is("idle", 20)
+        first, _daemon = votype_status()
+        new_pid = unit_prop("MainPID")
+        self.check("production_daemon_runs_after_downgrade",
+                   running and new_pid not in ("", "0", pid) and first.startswith(f"root={PROD_ROOT} channel=production "),
+                   f"MainPID {pid} -> {new_pid}, "
+                   f"{'restarted by the package' if by_package else 'restarted by hand (no maintainer scripts)'}; "
+                   f"{first}", required=True)
+        after = settings_values()
+        kept = {key: (settings[key], after[key]) for key in settings.keys() & after.keys() if settings[key] != after[key]}
+        self.check("downgrade_keeps_settings", bool(after) and not kept and "polish" in after,
+                   f"changed {kept}; Production shows {after}")
+        data_after_start = tree_digest(PROD_ROOT)
+        self.check("downgrade_keeps_user_data", data_after_dpkg == data and data_after_start == data,
+                   f"{PROD_ROOT} unchanged by dpkg: {data_after_dpkg == data}, by the Production daemon's start: "
+                   f"{data_after_start == data}")
+        self.focus_kitty()
+        run("xdotool", "key", "super+r")  # Polish is still off (fresh_install): the room sound costs no quota
+        recording = daemon_is("recording", 10)
+        time.sleep(1.0)
+        run("xdotool", "key", "super+r")
+        idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
+        self.check("downgrade_super_r_records", recording and idle and not recorders(),
+                   f"recording={recording} idle={idle}")
+
     # --- run --------------------------------------------------------------------------------------
 
     def run(self) -> int:
@@ -718,6 +765,7 @@ class Gate:
             self.remove()
             self.purge()
             self.fresh_install()
+            self.downgrade()
         except Stop as exc:
             self.check("completed", False, f"stopped: {exc}")
             self.screenshot("stopped")

@@ -4,7 +4,7 @@ Global voice typing for Linux. Press a hotkey, speak, press it again, and the po
 
 Votype is a thin orchestrator. It holds no speech model of its own:
 
-1. It records with `pw-record`.
+1. It records with `pw-record` (or `arecord` when PipeWire is not installed).
 2. It sends the Recording to two ASR services at once (or, with Polish off, to one chosen ASR service and types its text directly): a primary (Chinese-strong) and a secondary (English-strong).
 3. It sends both texts to an OpenAI-compatible Polishing endpoint in one request, together with a hand-maintained Term list.
 4. It types the result into the focused window (clipboard paste via `xdotool`, `Ctrl+Shift+V` in terminals).
@@ -15,7 +15,7 @@ When a service fails, Votype reports the error (desktop notification and `errors
 
 - Linux with an X11 session (Wayland is not supported: typing uses `xdotool`)
 - Python 3.12 with PyGObject, GTK 3 and Ayatana AppIndicator for the tray and settings dialog
-- `pw-record` (PipeWire), `xdotool`, `xclip`, `notify-send`
+- `pw-record` (PipeWire) or `arecord` (ALSA), `xdotool`, `xclip`, `notify-send`
 
 On Ubuntu 24.04:
 
@@ -42,7 +42,9 @@ Votype expects three HTTP services. Running them is their own job (for example a
 
 The URLs and the Polishing model are user settings (see below).
 
-**Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed as is, without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
+**Short Transcript**: with Polish on, a primary text of fewer than 15 characters (Chinese characters, letters, digits, punctuation and spaces count 1 each) is typed without a Polish request; the secondary text is still recorded but not used. A primary text with no letter or digit (empty, or only `.` / `。`) is silence: nothing is typed, whatever the secondary says. Training data rows record `polish` = `short`.
+
+**Filler words**: text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure) has filler words such as 嗯, 呃, 额, 哦, a sentence-initial 啊, 那个那个, 就是说 and um/uh removed first; a text of fillers only types nothing. Polish receives the ASR text unchanged and removes fillers itself.
 
 **Polish off**: each Recording goes only to the Single ASR (`single-asr`, chosen in the CLI or the dialog, where the Polishing model is greyed out meanwhile). Its text is converted to Simplified Chinese with OpenCC (`libopencc1.1`, `libopencc-data`, through ctypes) and typed; if that service fails, nothing is typed. The ASR list comes from each service's `GET /models` (a service without it, like whisper.cpp, is listed by its address). Training data rows record `polish`, `asr_service` and `asr_model`.
 
@@ -53,6 +55,9 @@ Run from the source checkout with `python -m votype`:
 ```bash
 python -m votype daemon            # tray icon + daemon (one per config root); --no-tray for headless
 python -m votype toggle            # start a Recording, or stop it and type the text
+python -m votype start             # start a Recording (refused while one runs)
+python -m votype stop              # stop the Recording and type the text
+python -m votype kill              # stop the daemon (installed: stops votype.service first)
 python -m votype status            # config root, channel, daemon state, Polishing model
 
 python -m votype transcribe recording.wav    # run the pipeline on a WAV file and print the text
@@ -70,7 +75,7 @@ Bind a desktop hotkey to the `toggle` command (for example in GNOME: Settings, K
 
 ### Config root
 
-Everything Votype writes lives under one config root: `settings.db`, `errors.log`, and the Training data (`recording_YYYYMMDD_HHMMSS.wav` files, kept until they exceed 10 GiB in total, and one row per Recording in `transcriptions.csv`).
+Everything Votype writes lives under one config root: `settings.db`, `errors.log`, and the Training data (`recording_YYYYMMDD_HHMMSS.wav` files, kept until they exceed 10 GiB in total, and one row per Recording in `transcriptions.csv`, including how many seconds the primary ASR, the secondary ASR, Polish and typing took: `primary_asr_s`, `secondary_asr_s`, `polish_s`, `typing_s`, empty for a step that did not run).
 
 The root is `--root DIR`, else `$VOTYPE_ROOT`, else the channel's default:
 
@@ -83,7 +88,7 @@ A development run refuses to start when its root is the Production root (or insi
 
 ## Packaging
 
-Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, and a systemd user unit `votype.service`. Installing, upgrading or removing it never touches `~/.config/voice-input`.
+Votype ships as one `Architecture: all` .deb with no bundled Python libraries: everything it needs comes from Ubuntu (`Depends:` in `packaging/control.in`). It installs `/usr/bin/votype`, the package under `/usr/share/votype/`, a man page, and a systemd user unit `votype.service`. Installing, upgrading or removing it never touches `~/.config/voice-input`.
 
 ```bash
 scripts/build-deb.sh                          # -> dist/votype_<version>_all.deb (needs a clean checkout)
@@ -101,9 +106,13 @@ The only install and upgrade command is:
 sudo dpkg -i votype_<version>_all.deb
 ```
 
-The package has no maintainer scripts yet (the change that adds debhelper's user-unit scripts waits for the user's approval, because it replaces the test that requires none). Until then `dpkg -i` replaces the files but leaves a running daemon on the old code: `votype status` then flags it, and `systemctl --user restart votype` starts the new one. The pre-release check fails on exactly this.
+The package's maintainer scripts are debhelper's own code for systemd user units (`packaging/postinst`, `prerm`, `postrm`, copied from `dh_installsystemduser`):
 
-On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
+- install: enables `votype.service` for every user and starts it in every running user session;
+- upgrade: reloads every running user manager and restarts the running daemons, so they run the new code;
+- `dpkg -r`: stops the daemons; `dpkg -P`: also removes the enable links.
+
+A user manager that cannot be reached never fails the package. On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
 
 ### Pre-release check
 

@@ -1,4 +1,7 @@
-"""Recorder: one subprocess (pw-record by default) per Recording.
+"""Recorder: one subprocess per Recording: pw-record, or arecord when PipeWire is not installed.
+
+The recorder is chosen at each Recording, as the old version did: pw-record if it is on PATH (no
+startup clipping, unlike arecord), else arecord. Both finish the WAV header and exit 1 on SIGTERM.
 
 The recorder must never outlive the daemon. Each child gets PR_SET_PDEATHSIG, so
 the kernel sends it SIGTERM when the daemon dies, even by SIGKILL. PDEATHSIG fires
@@ -16,6 +19,7 @@ exit, also one that happens in the moment the recorder is stopped, is the record
 import ctypes
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -25,15 +29,25 @@ from pathlib import Path
 from typing import IO, Callable
 
 PW_RECORD_ARGV = ["pw-record", "--format=s16", "--rate=16000", "--channels=1"]
+ARECORD_ARGV = ["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"]
+RECORDERS = (PW_RECORD_ARGV, ARECORD_ARGV)  # the first one on PATH records
 START_CHECK_S = 0.3  # a recorder that cannot open the microphone exits within this time
 STOP_TIMEOUT_S = 3.0
-STOPPED_RETURNCODE = 1  # pw-record (PipeWire 1.0.5) exits 1, silently, after SIGTERM (measured 2026-10-05)
+STOPPED_RETURNCODE = 1  # after SIGTERM: pw-record 1.0.5 silently, arecord 1.2.9 too (measured 2026-10-05)
 STDERR_LIMIT = 500
 PR_SET_PDEATHSIG = 1
 
 
 class RecorderError(Exception):
     """The recorder could not start, or it stopped on its own while recording."""
+
+
+def installed_recorder() -> list[str]:
+    """The argv of the first recorder in RECORDERS that is on PATH."""
+    for argv in RECORDERS:
+        if shutil.which(argv[0]):
+            return argv
+    raise RecorderError("no recorder installed: neither pw-record (PipeWire) nor arecord (ALSA) is on PATH")
 
 
 def _stderr_tail(stderr: IO[bytes]) -> str:
@@ -111,16 +125,16 @@ class ActiveRecording:
 
 
 class SubprocessRecorder:
-    """Starts `argv + [output path]` as the recorder."""
+    """Starts `argv + [output path]` as the recorder; without argv, the installed recorder of the moment."""
 
     def __init__(self, argv: list[str] | None = None, stop_timeout_s: float = STOP_TIMEOUT_S) -> None:
-        self._argv = list(argv or PW_RECORD_ARGV)
+        self._argv = list(argv) if argv else None
         self._stop_timeout_s = stop_timeout_s
         self._libc = ctypes.CDLL(None, use_errno=True)
         self._spawner = _SpawnThread()
 
     def start(self, output: Path) -> ActiveRecording:
-        argv = self._argv + [str(output)]
+        argv = (self._argv or installed_recorder()) + [str(output)]
         stderr = tempfile.TemporaryFile()
 
         def spawn() -> subprocess.Popen:

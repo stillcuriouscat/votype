@@ -10,6 +10,7 @@ import email
 import email.policy
 import json
 import math
+import os
 import socket
 import subprocess
 import sys
@@ -209,3 +210,21 @@ def hung_daemon():
         if process.poll() is None:
             process.kill()
         process.communicate(timeout=10)
+
+
+@pytest.fixture
+def path_with(tmp_path, monkeypatch):
+    """Factory: path_with(*dirs) sets PATH to exactly those dirs plus one holding only `python3`.
+
+    The stand-in executables in tests/thin/fake_bin start with `#!/usr/bin/env python3`; putting the
+    interpreter's own directory on PATH instead could bring in real tools (on a host /usr/bin also
+    holds pw-record and systemctl).
+    """
+    python_bin = tmp_path / "python-bin"
+    python_bin.mkdir()
+    (python_bin / "python3").symlink_to(sys.executable)
+
+    def use(*dirs):
+        monkeypatch.setenv("PATH", os.pathsep.join(str(d) for d in (*dirs, python_bin)))
+
+    return use

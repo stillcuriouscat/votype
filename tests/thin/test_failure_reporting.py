@@ -8,7 +8,9 @@
 """
 
 import csv
+import socket
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -21,7 +23,8 @@ API_KEY = "test-secret-key"
 SHORT_TIMEOUT_S = 1.0  # generous: a busy host must not turn a quick fake reply into a timeout
 SLOW_DELAY_S = 3.0
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
-              "failed_step", "polish", "asr_service", "asr_model"]
+              "failed_step", "polish", "asr_service", "asr_model",
+              "primary_asr_s", "secondary_asr_s", "polish_s", "typing_s"]
 POLISH_ON_TAIL = ["on", "", ""]  # polish, asr_service, asr_model of a Polish-on row
 
 # Each failure kind: (fake service respond, delay) or None for "nobody listens".
@@ -113,11 +116,52 @@ def test_polish_failure_outputs_primary_text(kind, fake_service, broken_service,
     assert_reported_once(notifications, config_root, "Polishing endpoint", EXPECTED_REASON[kind])
     rows = read_rows(config_root / "transcriptions.csv")
     assert rows[0] == CSV_HEADER
-    assert rows[1][2:] == [LONG_PRIMARY, "secondary text", LONG_PRIMARY, "gpt-x", "polish", *POLISH_ON_TAIL]
+    assert rows[1][2:10] == [LONG_PRIMARY, "secondary text", LONG_PRIMARY, "gpt-x", "polish", *POLISH_ON_TAIL]
     assert len(primary.requests) == 1 and len(secondary.requests) == 1
     if polishing is not None:
         assert len(polishing.requests) == 1
     assert recording.exists()
+
+
+@pytest.fixture
+def dropping_server():
+    """A local server that reads each request and closes the connection without replying.
+
+    Yields (base_url, accepted connections)."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    accepted = []
+
+    def serve():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            accepted.append(connection)
+            connection.recv(65536)
+            connection.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    host, port = listener.getsockname()
+    yield f"http://{host}:{port}/v1", accepted
+    listener.close()
+
+
+def test_dropped_polish_connection_is_not_retried(fake_service, dropping_server, recording, config_root,
+                                                  api_key_file, notifications, capsys):
+    """Votype never retries Polish: a connection closed without a reply is one failed request, reported
+    once, and the primary text is typed (ported from the unmerged a54cf0ca worktree)."""
+    primary = fake_service(asr_reply(LONG_PRIMARY))
+    secondary = fake_service(asr_reply("secondary text"))
+    polishing_url, accepted = dropping_server
+
+    assert run_cli(recording, config_root, api_key_file, primary.base_url, secondary.base_url,
+                   polishing_url) == 0
+
+    assert capsys.readouterr().out.strip() == LONG_PRIMARY
+    assert_reported_once(notifications, config_root, "Polishing endpoint",
+                         f"request to {polishing_url}/chat/completions failed: ")
+    assert len(accepted) == 1
 
 
 def test_length_guard_outputs_primary_text(fake_service, recording, config_root, api_key_file,
@@ -171,7 +215,7 @@ def test_empty_polish_output_outputs_primary_text(empty, fake_service, recording
     assert capsys.readouterr().out.strip() == LONG_PRIMARY
     assert_reported_once(notifications, config_root, "Polishing endpoint", "empty output")
     rows = read_rows(config_root / "transcriptions.csv")
-    assert rows[1][2:] == [LONG_PRIMARY, "secondary text", LONG_PRIMARY, "gpt-x", "polish", *POLISH_ON_TAIL]
+    assert rows[1][2:10] == [LONG_PRIMARY, "secondary text", LONG_PRIMARY, "gpt-x", "polish", *POLISH_ON_TAIL]
     assert len(polishing.requests) == 1
 
 
@@ -195,7 +239,7 @@ def test_primary_failure_outputs_nothing(kind, fake_service, broken_service, rec
     if primary is not None:
         assert len(primary.requests) == 1
     rows = read_rows(config_root / "transcriptions.csv")
-    assert rows[1][2:] == ["", "secondary text", "", "test-model", "primary_asr", *POLISH_ON_TAIL]
+    assert rows[1][2:10] == ["", "secondary text", "", "test-model", "primary_asr", *POLISH_ON_TAIL]
     assert recording.exists()
 
 
@@ -235,7 +279,7 @@ def test_secondary_failure_polishes_primary_alone(kind, fake_service, broken_ser
     if secondary is not None:
         assert len(secondary.requests) == 1
     rows = read_rows(config_root / "transcriptions.csv")
-    assert rows[1][2:] == ["我用派森写代码，顺便测试一下润色", "", "我用 Python 写代码。", "gpt-x", "secondary_asr", *POLISH_ON_TAIL]
+    assert rows[1][2:10] == ["我用派森写代码，顺便测试一下润色", "", "我用 Python 写代码。", "gpt-x", "secondary_asr", *POLISH_ON_TAIL]
 
 
 def test_secondary_and_polish_fail_outputs_primary(fake_service, recording, config_root,

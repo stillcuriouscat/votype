@@ -11,8 +11,8 @@ One audio capture, from the first hotkey press to the second.
 _Avoid_: clip, session
 
 **Piece**:
-A part of a long Recording, cut at a pause, at most 60 seconds long. Each piece goes to the ASR services and to Polish on its own; the texts are joined in order. A Recording of 60 seconds or less is one piece. Pieces exist only in memory.
-_Avoid_: chunk, segment, slice
+A part of a long Recording's audio, cut at a pause only because an ASR service cannot take the whole Recording at once. Pieces exist only for the ASR services: their texts are joined in order into one Transcript, and Polish always works on the whole Transcript.
+_Avoid_: chunk, segment, split
 
 **Transcript**:
 The pair of texts the two ASR services return for one Recording: the primary (Chinese-strong) and the secondary (English-strong).
@@ -31,16 +31,20 @@ Turning a Transcript into the final text with a single request to the Polishing 
 _Avoid_: post-processing, PP, merge, fix
 
 **Short Transcript**:
-A Transcript whose primary text has fewer than 15 characters (but at least one letter or digit). Its primary text is typed as is, without Polish. A primary text with no letter or digit counts as silence: nothing is typed, whatever the secondary says.
+A Transcript whose primary text has fewer than 15 characters (but at least one letter or digit). Its primary text is typed without Polish (filler words removed). A primary text with no letter or digit counts as silence: nothing is typed, whatever the secondary says.
 _Avoid_: short sentence, short text, quick path
 
 **Polish off**:
-The mode in which each Recording goes only to the Single ASR and its text, converted to Simplified Chinese, is typed without Polish. The Polishing model stays stored for when Polish is turned back on.
+The mode in which each Recording goes only to the Single ASR and its text, converted to Simplified Chinese and without Filler words, is typed without Polish. The Polishing model stays stored for when Polish is turned back on.
 _Avoid_: raw mode, no-polish mode, bypass
 
 **Single ASR**:
 The one ASR service, chosen by the user from those configured, that serves Polish off. When it fails, nothing is typed.
 _Avoid_: fallback ASR, default ASR
+
+**Filler word**:
+A sound such as 嗯, 呃 or um that carries no meaning. Removed from text typed without Polish (a Short Transcript, Polish off, the primary text after a Polish failure); Polish gets the ASR text as is and removes Filler words itself.
+_Avoid_: disfluency, verbal tic
 
 **Polishing model**:
 The model name, chosen from those the Polishing endpoint offers, that performs Polish. Switchable from both the CLI and the settings dialog.
@@ -72,6 +76,18 @@ _Avoid_: logs, history
 
 ### Release lifecycle
 
+**Package**:
+The one file `votype.deb` that installs, upgrades and removes Votype with `sudo dpkg -i` (or `dpkg -r`). Everything it needs to stop the old daemon and start the new one is inside it and run by dpkg itself.
+_Avoid_: installer, release
+
+**Install script**:
+Any file other than the Package (a `.sh`, `.py` or similar) that the user would run to install, upgrade or configure Votype. There must be none. Scripts inside the Package that dpkg runs on its own are part of the Package, not install scripts.
+_Avoid_: deploy script, setup script
+
+**Legacy version**:
+Votype as it was before the 2026-10-02 rewrite. The rewrite changed only the implementation, so the Legacy version's behaviour is the reference: anything it did, Votype still does, unless the user decided otherwise.
+_Avoid_: old code, v1
+
 **Production**:
 The installed package the user runs daily through the hotkey, together with its configuration and Training data.
 _Avoid_: live, prod daemon, deployed copy
@@ -85,7 +101,7 @@ A built package that is not yet installed, run in isolation for the final end-to
 _Avoid_: staging, test daemon, release
 
 **Pre-release check**:
-`scripts/pre-release-check` on a Candidate: the sandbox tests, then the Candidate installed with `sudo dpkg -i` over a running Production in the gate container and every desktop test run on that installed system.
+`scripts/pre-release-check` on a Candidate: the sandbox tests, then the Candidate installed with `sudo dpkg -i` over a running Production in the gate container and every desktop test run on that installed system. It never installs anything on the user's computer, so it is a test tool, not an Install script.
 _Avoid_: gate (for the whole check), deploy gate, CI
 
 **Deploy**:

@@ -3,16 +3,36 @@
 import csv
 import io
 import os
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 LEGACY_CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor"]
 FAILED_STEP_CSV_HEADER = [*LEGACY_CSV_HEADER, "failed_step"]
-CSV_HEADER = [*FAILED_STEP_CSV_HEADER, "polish", "asr_service", "asr_model"]
-OLDER_CSV_HEADERS = (LEGACY_CSV_HEADER, FAILED_STEP_CSV_HEADER)  # upgraded in place by appending columns
+POLISH_CSV_HEADER = [*FAILED_STEP_CSV_HEADER, "polish", "asr_service", "asr_model"]
+CSV_HEADER = [*POLISH_CSV_HEADER, "primary_asr_s", "secondary_asr_s", "polish_s", "typing_s"]
+OLDER_CSV_HEADERS = (LEGACY_CSV_HEADER, FAILED_STEP_CSV_HEADER, POLISH_CSV_HEADER)  # upgraded by appending columns
 POLISH_ON = "on"
 POLISH_OFF = "off"
 POLISH_SHORT = "short"  # Polish on, but a Short Transcript: the primary text typed without Polish
+
+
+@dataclass(frozen=True)
+class StepTimes:
+    """Seconds each step of one Recording took; None for a step that did not run.
+
+    An ASR step lasts until the service had answered every piece, Polish until its reply or failure,
+    typing until the text was handed to the window.
+    """
+
+    primary_asr: float | None = None
+    secondary_asr: float | None = None
+    polish: float | None = None
+    typing: float | None = None
+
+    def columns(self) -> list[str]:
+        return [f"{value:.2f}" if value is not None else ""
+                for value in (self.primary_asr, self.secondary_asr, self.polish, self.typing)]
 
 
 def _header_line(header: list[str]) -> bytes:
@@ -39,14 +59,15 @@ def _upgrade_older_header(csv_path: Path) -> None:
 
 def append_row(csv_path: Path, recording: Path, primary: str, secondary: str,
                polished: str, polishing_model: str, failed_step: str = "", polish: str = POLISH_ON,
-               asr_service: str = "", asr_model: str = "") -> None:
+               asr_service: str = "", asr_model: str = "", times: StepTimes = StepTimes()) -> None:
     """Append one row; write the header only when the file is new.
 
     The legacy column name `post_processor` is kept for compatibility; it holds the Polishing model
     (empty with Polish off, for a Short Transcript and for silence). `failed_step`
     names the failed steps joined by "+", or is empty when every step succeeded. `polish` is "on",
     "off" or "short" (a Short Transcript, typed without Polish); with Polish off, `asr_service` and
-    `asr_model` name the single ASR service (base URL) and model that produced the text.
+    `asr_model` name the single ASR service (base URL) and model that produced the text. The last four
+    columns are `times` in seconds with two decimals, empty for a step that did not run.
     """
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     is_new = not csv_path.exists()
@@ -67,4 +88,5 @@ def append_row(csv_path: Path, recording: Path, primary: str, secondary: str,
             polish,
             asr_service,
             asr_model,
+            *times.columns(),
         ])
