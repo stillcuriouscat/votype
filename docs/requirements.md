@@ -49,17 +49,19 @@ Every failure (a service down, Polish empty or cut off, a dead microphone, a rec
 is reported once by a notification and in errors.log, and the user gets the best text still available. A
 line break never presses Enter: Polish output keeps its line breaks (paragraphs) and reaches Kitty as a
 bracketed paste when the program in it enabled bracketed paste (shells, Claude Code), other windows through
-the clipboard paste; ASR text typed without Polish is joined into one line.
+the clipboard paste; ASR text typed without Polish is joined into one line. A long text reaches Kitty whole:
+Votype sends it in pieces of at most 1024 bytes cut between characters, so no character is broken.
 
 - Decided by: the user, 2026-10-01 (ADR 0001) and 2026-10-02/05 (dead microphone, recorder crash, empty or
-  cut-off Polish, newlines: keep Polish line breaks, bracketed paste in Kitty).
+  cut-off Polish, newlines: keep Polish line breaks, bracketed paste in Kitty, long text in pieces cut
+  between characters).
 - Proven by: `tests/thin/test_failure_reporting.py` (service failures, Polish length guard, cut-off and empty
   output), `test_no_signal.py` (dead microphone), `test_daemon.py` (recorder start failure and crash, empty
   Polish output, typing failure with the full text, empty or missing Recording, internal error, hung daemon),
-  `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, into a GTK window with its line
-  breaks). Status: **open** — not yet proven: the hotkey pressed while the daemon is not running (awaiting
-  the user's decision); a Polish output longer than 2048 bytes reaches Kitty as several pastes (bd
-  voice_input-8x3, awaiting the user's decision).
+  `test_paste_typing.py` (multi-line text into Kitty as one bracketed paste, a text over 4096 bytes into Kitty
+  with no broken character, into a GTK window with its line breaks), `test_kitty_chunks.py` (pieces cut
+  between characters, sent in order, no second paste after a partial send). Status: **open** — not yet
+  proven: the hotkey pressed while the daemon is not running (awaiting the user's decision).
 
 - When the recorder stops in the middle of a Recording (for example the microphone is unplugged), what was
   recorded so far is transcribed and typed as usual, and one notification says the Recording was
