@@ -1,0 +1,116 @@
+"""No Install script: the Package is the only thing the user runs to install, upgrade or configure Votype.
+
+CONTEXT.md "Install script" (the user's requirement, 2026-10-03/05): `sudo dpkg -i votype.deb` is the one
+install and upgrade step; any other file the user would run for it (`.sh`, `.py`, ...) must not exist.
+The Deploy script it replaced (scripts/deploy, removed in dd1983d) ran `sudo apt install` on the host.
+
+Checked on the source tree:
+  - every runnable file outside the Package's sources (votype/, packaging/) and the tests is a known
+    developer or test tool (TOOLS), and none of them runs sudo: they never touch the host system;
+  - the docs (README.md, CONTEXT.md, docs/) show `sudo dpkg -i <...>.deb` as the only privileged command
+    and no `apt install` or `pip install`; every script they mention is one of TOOLS; the README's
+    install section gives exactly that one command.
+"""
+
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PACKAGE_AND_TESTS = ("votype", "packaging", "tests")  # packaging/ holds the Package's own maintainer scripts
+NOT_SOURCES = ("local", "dist", "node_modules")  # gitignored: private data and build output
+RUNNABLE_SUFFIXES = (".sh", ".bash", ".py", ".pl", ".rb")
+RUNNABLE_NAMES = ("Makefile", "justfile")
+TOOLS = {
+    "scripts/build-deb.sh": "builds the Package",
+    "scripts/pre-release-check": "test tool: installs only inside its gate and lifecycle containers",
+    "scripts/verify-deb-lifecycle.sh": "test tool: installs only inside a throwaway container",
+    "scripts/run-candidate.sh": "runs an extracted Candidate on its own config root, installs nothing",
+    "scripts/install-git-hooks.sh": "developer tool: the sandbox tests before every git push",
+    "docker-sandbox/run-tests.sh": "test tool: the sandbox tests",
+    "docker-sandbox/run-python.sh": "test tool: Python inside the sandbox",
+    "docker-sandbox/lib.sh": "sourced by the two sandbox tools",
+}
+INSTALL_STEP = re.compile(r"^sudo dpkg -i \S+\.deb$")
+PACKAGE_MANAGER_INSTALL = re.compile(r"\b(apt|apt-get|pip3?|pipx|snap)\s+install\b")
+SCRIPT_MENTION = re.compile(r"\b((?:scripts|docker-sandbox)/[\w.-]+)")
+
+
+def source_files() -> list[Path]:
+    """Every file of the source tree, without dot-directories (.git, .beads, ...) and gitignored output."""
+    return sorted(path for path in REPO_ROOT.rglob("*")
+                  if path.is_file()
+                  and not any(part.startswith(".") or part in NOT_SOURCES or part == "__pycache__"
+                              for part in path.relative_to(REPO_ROOT).parts[:-1]))
+
+
+def is_runnable(path: Path) -> bool:
+    if path.suffix in RUNNABLE_SUFFIXES or path.name in RUNNABLE_NAMES or path.stat().st_mode & 0o111:
+        return True
+    with open(path, "rb") as f:
+        return f.read(2) == b"#!"
+
+
+def runnable_outside_the_package() -> dict[str, Path]:
+    found = {}
+    for path in source_files():
+        relative = path.relative_to(REPO_ROOT)
+        if relative.parts[0] not in PACKAGE_AND_TESTS and is_runnable(path):
+            found[relative.as_posix()] = path
+    return found
+
+
+def code_lines(markdown: str) -> list[str]:
+    """The lines inside ``` fences, stripped, without comments."""
+    lines, inside = [], False
+    for line in markdown.splitlines():
+        if line.lstrip().startswith("```"):
+            inside = not inside
+        elif inside:
+            command = line.split("#", 1)[0].strip()
+            if command:
+                lines.append(command)
+    return lines
+
+
+def docs() -> dict[str, str]:
+    paths = [REPO_ROOT / "README.md", REPO_ROOT / "CONTEXT.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]
+    return {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in paths}
+
+
+def section(markdown: str, heading: str) -> str:
+    start = markdown.index(f"\n{heading}\n")
+    level = heading.split(" ", 1)[0]
+    following = re.search(rf"\n#{{1,{len(level)}}} ", markdown[start + 1:])
+    return markdown[start:start + 1 + following.start()] if following else markdown[start:]
+
+
+def test_every_runnable_file_outside_the_package_is_a_known_tool():
+    assert sorted(runnable_outside_the_package()) == sorted(TOOLS)
+
+
+def test_no_tool_runs_sudo():
+    """Printing the install command for the user is fine; running a privileged command is not."""
+    for name, path in runnable_outside_the_package().items():
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            command = line.strip()
+            if re.search(r"\bsudo\b", command) and not command.startswith(("#", "echo ", "printf ", "say ", "die ")):
+                raise AssertionError(f"{name}:{number} runs sudo: {command}")
+
+
+def test_docs_give_sudo_dpkg_i_as_the_only_install_step():
+    for name, markdown in docs().items():
+        for command in code_lines(markdown):
+            assert not command.startswith("sudo ") or INSTALL_STEP.match(command), f"{name}: {command}"
+            assert not PACKAGE_MANAGER_INSTALL.search(command), f"{name}: {command}"
+
+
+def test_docs_mention_no_script_but_the_known_tools():
+    for name, markdown in docs().items():
+        mentioned = set(SCRIPT_MENTION.findall(markdown))
+        assert mentioned <= set(TOOLS), f"{name} mentions {sorted(mentioned - set(TOOLS))}"
+
+
+def test_readme_install_section_is_the_one_dpkg_command():
+    install = section(docs()["README.md"], "### Install and upgrade")
+
+    assert code_lines(install) == ["sudo dpkg -i votype_<version>_all.deb"]

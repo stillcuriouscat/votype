@@ -17,14 +17,7 @@ When a service fails, Votype reports the error (desktop notification and `errors
 - Python 3.12 with PyGObject, GTK 3 and Ayatana AppIndicator for the tray and settings dialog
 - `pw-record` (PipeWire), `xdotool`, `xclip`, `notify-send`
 
-On Ubuntu 24.04:
-
-```bash
-sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 \
-    pipewire-bin xdotool xclip libnotify-bin libopencc1.1 libopencc-data
-```
-
-The code uses only the Python standard library plus `gi`. There is no `pip install` step.
+All of them are Ubuntu packages named in the Package's `Depends:` (`packaging/control.in`); `sudo dpkg -i` (see [Install and upgrade](#install-and-upgrade)) is the only install step, and it names any that is missing. The code uses only the Python standard library plus `gi`, so there is no `pip install` step and no install script.
 
 ## External services
 
@@ -66,7 +59,7 @@ python -m votype settings set single-asr secondary-asr
 python -m votype settings asr      # list the ASR services by the model they report (* = Single ASR)
 ```
 
-Bind a desktop hotkey to the `toggle` command (for example in GNOME: Settings, Keyboard, Custom Shortcuts). Setting keys are `primary-asr`, `secondary-asr`, `polishing-endpoint`, `polishing-model`, `polish` (`on`/`off`) and `single-asr`; changes apply to the next Recording without restarting the daemon.
+The installed daemon binds Super+R to `toggle` itself (see [Install and upgrade](#install-and-upgrade)); a daemon run from the source checkout binds no key. Setting keys are `primary-asr`, `secondary-asr`, `polishing-endpoint`, `polishing-model`, `polish` (`on`/`off`) and `single-asr`; changes apply to the next Recording without restarting the daemon.
 
 ### Config root
 
