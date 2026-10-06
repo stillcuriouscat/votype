@@ -14,11 +14,13 @@ services. In order:
   - tray: one item registered with GNOME Shell; (Midscene) its menu's Settings... opens the settings
     page in the user's default browser (Google Chrome);
   - hotkey + real microphone: a desktop notification on the user's own desktop asks them to pause
-    their audio for about a minute (tests/gate/host_notify.py relays it, a second one says when it is
-    over); once the host speaker plays nothing for a few seconds (the microphone hears the room; it is
+    their audio for about a minute, or to unmute the speaker if it is muted (the gate never unmutes
+    it; tests/gate/host_notify.py relays it, a second one says when it is over); once the host
+    speaker is unmuted and plays nothing for a few seconds (the microphone hears the room; it is
     measured again right before and after the fixture, RMS only), Super+R (xdotool -> gnome-shell ->
     gsd-media-keys -> votype toggle) starts a Recording, the fixture is played through the host
-    speakers (its own paplay stream; the speaker is at 100% only meanwhile, then restored exactly),
+    speakers (its own paplay stream; the speaker is at 100% only meanwhile, then restored exactly,
+    unless the user had to unmute it: then it plays at the user's volume),
     Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
   - the settings page flow (tests/gui/settings-page.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
@@ -112,6 +114,7 @@ RESTORE_TIMEOUT_S = 2  # PipeWire applies a volume change a moment after pactl r
 # 2026-10-06), and the smoke waits until the speaker plays nothing for QUIET_STREAK captures in a row.
 QUIET_RMS = 30
 QUIET_STREAK = 2  # captures of about 1.5 s each
+MUTED_POLL_S = 2  # how often a muted speaker is looked at again
 HOST_EVENTS = Path("/gate-host")  # shared with the host's notification relay (tests/gate/host_notify.py)
 PIPEWIRE_REMOTE = "/run/host-audio/pipewire-0"
 CAPTURE_RATE = 16000
@@ -323,9 +326,10 @@ def sink_state() -> tuple[str, tuple[str, ...], str]:
 
 @contextmanager
 def speaker_at_full_volume(events: Path = HOST_EVENTS):
-    """The default speaker at 100% and unmuted while the fixture plays, then exactly the previous
-    volume and mute again, also on failure. The user decided this (voice_input-846.19 notes,
-    "USER DECISION" 2026-10-02); it is the gate's only change to a host volume.
+    """The default speaker at 100% while the fixture plays, then exactly the previous volume again,
+    also on failure. The user decided this (voice_input-846.19 notes, "USER DECISION" 2026-10-02); it
+    is the gate's only change to a host volume. Mute is never touched (user decision 2026-10-06: only
+    the user unmutes the speaker; the 2026-10-02 decision also allowed unmuting).
 
     The state found is left in EVENTS as speaker-before, and speaker-restored once it is back: if
     the container dies in between, scripts/pre-release-check restores that state, and only then.
@@ -335,12 +339,10 @@ def speaker_at_full_volume(events: Path = HOST_EVENTS):
     (events / "speaker-before").write_text(f"{sink}\t{' '.join(volumes)}\t{mute}\n")
     speaker = {"before": before}
     try:
-        pactl("set-sink-mute", sink, "0")
         pactl("set-sink-volume", sink, "100%")
         yield speaker
     finally:
         pactl("set-sink-volume", sink, *volumes)
-        pactl("set-sink-mute", sink, "1" if mute == "yes" else "0")
         wait(lambda: sink_state() == before, RESTORE_TIMEOUT_S, 0.1)
         speaker["restored"] = sink_state()
         if speaker["restored"] == before:
@@ -374,23 +376,52 @@ def speaker_sound() -> bytes:
                           env={**os.environ, "PIPEWIRE_REMOTE": PIPEWIRE_REMOTE}).stdout
 
 
-def wait_for_silence(measure: Callable[[], bytes], timeout_s: float, streak: int = QUIET_STREAK) -> tuple[bool, bytes]:
-    """Measure until STREAK captures in a row are silent: (True, last capture); (False, last capture)
-    once timeout_s has passed without that."""
+def speaker_muted() -> bool:
+    return sink_state()[2] == "yes"
+
+
+def wait_for_speaker(measure: Callable[[], bytes], is_muted: Callable[[], bool], timeout_s: float,
+                     streak: int = QUIET_STREAK, muted_poll_s: float = MUTED_POLL_S) -> tuple[bool, bool, bytes]:
+    """Wait until the speaker is not muted and STREAK captures of it in a row are silent:
+    (True, False, last capture). After timeout_s: (False, whether it is still muted, last capture).
+    Only the user unmutes it (decision 2026-10-06): this only looks."""
     deadline = time.monotonic() + timeout_s
-    silent_in_a_row, was_silent = 0, True
+    silent_in_a_row, sound, was = 0, b"", "silent"
     while True:
-        sound = measure()
-        silent = is_silent(sound)
-        silent_in_a_row = silent_in_a_row + 1 if silent else 0
-        if silent_in_a_row >= streak:
-            return True, sound
+        muted = is_muted()
+        if muted:
+            silent_in_a_row, now = 0, "muted"
+            time.sleep(muted_poll_s)
+        else:
+            sound = measure()
+            silent_in_a_row = silent_in_a_row + 1 if is_silent(sound) else 0
+            if silent_in_a_row >= streak:
+                return True, False, sound
+            now = "silent" if silent_in_a_row else "loud"
+        if now != was:  # one line per change, not one per capture
+            print(f"waiting for the host speaker before the smoke: {now}"
+                  + (f", {len(sound)} bytes, RMS {pcm_rms(sound)}" if now == "loud" else ""), flush=True)
+            was = now
         if time.monotonic() >= deadline:
-            return False, sound
-        if was_silent and not silent:
-            print(f"waiting for the host speaker to fall silent before the smoke: {len(sound)} bytes, "
-                  f"RMS {pcm_rms(sound)}", flush=True)
-        was_silent = silent
+            return False, muted, sound
+
+
+@contextmanager
+def speaker_as_set():
+    """The speaker exactly as the user set it: nothing is changed, nothing is left to restore.
+    Yields {"before": state}; on exit it also holds "restored", the state read back then."""
+    speaker = {"before": sink_state()}
+    try:
+        yield speaker
+    finally:
+        speaker["restored"] = sink_state()
+
+
+def fixture_volume(muted_when_needed: bool, events: Path = HOST_EVENTS):
+    """The volume the fixture plays at. A speaker that was muted when the smoke needed it was
+    unmuted by the user for it: their volume, untouched (decision 2026-10-06). Otherwise 100%, then
+    restored exactly (decision 2026-10-02)."""
+    return speaker_as_set() if muted_when_needed else speaker_at_full_volume(events)
 
 
 def tell_host(event: str, directory: Path = HOST_EVENTS) -> None:
@@ -586,8 +617,8 @@ class Gate:
         text = run("kitty", "@", "--to", self.kitty_socket, "get-text", "--extent", "all").stdout
         return "".join(text.rsplit(marker, 1)[-1].split()) if marker in text else ""
 
-    def hotkey_recording(self, marker: str, play: bool) -> dict:
-        """Super+R, optionally the fixture through the host speakers, Super+R; wait for idle."""
+    def hotkey_recording(self, marker: str, play: bool, muted_when_needed: bool = False) -> dict:
+        """Super+R, optionally the fixture through the host speakers (fixture_volume), Super+R; wait for idle."""
         self.check(f"focused_kitty_{marker}", self.focus_kitty(), KITTY_TITLE, required=True)
         run("kitty", "@", "--to", self.kitty_socket, "send-text", "--", f"\n{marker}\n")
         errors_before, rows_before = len(text_of(PROD_ROOT / "errors.log")), len(training_rows())
@@ -596,7 +627,7 @@ class Gate:
         recorder = recorders()
         time.sleep(0.5)
         if play:
-            with speaker_at_full_volume() as speaker:
+            with fixture_volume(muted_when_needed) as speaker:
                 self.speaker = speaker
                 # The microphone hears whatever else the speaker plays, and the user may start a video
                 # at any time: the speaker is measured again right before and right after the fixture.
@@ -618,25 +649,31 @@ class Gate:
                 "rows": training_rows()[rows_before:], "typed": self.kitty_text_after(marker),
                 "orphans": recorders()}
 
-    def wait_for_quiet_speaker(self) -> bool:
-        """Wait until the host speaker plays nothing for a few seconds; False after QUIET_TIMEOUT_S."""
+    def speaker_ready_for_smoke(self, muted_when_needed: bool) -> bool:
+        """Wait until the host speaker is unmuted (by the user) and plays nothing for a few seconds;
+        False after QUIET_TIMEOUT_S."""
         started = time.monotonic()
-        quiet, sound = wait_for_silence(speaker_sound, QUIET_TIMEOUT_S)
-        if quiet:
-            detail = f"silent after {time.monotonic() - started:.0f} s"
+        ready, muted, sound = wait_for_speaker(speaker_sound, speaker_muted, QUIET_TIMEOUT_S)
+        asked = "unmute the speaker" if muted_when_needed else "pause audio"
+        if ready:
+            detail = f"{'unmuted by the user and ' if muted_when_needed else ''}silent after {time.monotonic() - started:.0f} s"
+        elif muted:
+            detail = (f"the default speaker was still muted {QUIET_TIMEOUT_S} s after the desktop notification "
+                      f"asked to {asked}; the gate never unmutes it, and the fixture was not played")
         else:
             detail = (f"the host speaker still played sound {QUIET_TIMEOUT_S} s after the desktop notification "
-                      f"asked to pause audio ({len(sound)} bytes, RMS {pcm_rms(sound)}, max {QUIET_RMS}; "
+                      f"asked to {asked} ({len(sound)} bytes, RMS {pcm_rms(sound)}, max {QUIET_RMS}; "
                       f"playback streams: {other_streams()}); the fixture was not played")
-        self.check("host_speaker_silent_before_smoke", quiet, detail)
-        return quiet
+        self.check("host_speaker_silent_before_smoke", ready, detail)
+        return ready
 
     def real_mic_smoke(self) -> None:
-        tell_host("speaker-needed")
+        muted_when_needed = speaker_muted()
+        tell_host("speaker-muted" if muted_when_needed else "speaker-needed")
         try:
-            if not self.wait_for_quiet_speaker():
-                return  # the fixture would be typed together with the other sound: nothing to learn
-            r = self.hotkey_recording("<<GATE-SMOKE>>", play=True)
+            if not self.speaker_ready_for_smoke(muted_when_needed):
+                return  # muted, or the fixture would be typed together with the other sound
+            r = self.hotkey_recording("<<GATE-SMOKE>>", play=True, muted_when_needed=muted_when_needed)
         finally:
             tell_host("speaker-done")  # once, normally right after the fixture (hotkey_recording)
         self.check("hotkey_super_r_starts_recording", r["recording"] and len(r["recorder"]) == 1, r["recorder"])
