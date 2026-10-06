@@ -1,0 +1,230 @@
+"""A private desktop session made of the real tools votype talks to, for black-box tests.
+
+    def test_x(real_desktop):          # the shared fixture: one RealSession per test
+        subprocess.run([...votype...], env=real_desktop.env)
+
+    with real_session(tmp_path / "session") as session:   # or started by hand
+        ...
+
+One session is:
+  - Xvfb (a private X display) with metacity (for _NET_ACTIVE_WINDOW), so the real xdotool, xclip
+    and xprop type into real windows;
+  - a private D-Bus session bus (dbus-daemon) with dunst as the notification server, so the real
+    notify-send shows real notifications; dbus-monitor records every Notify call on the bus;
+  - PipeWire with WirePlumber, whose default source is a virtual microphone (pw-loopback): whatever
+    `play()` plays into the loopback's sink is what the real pw-record (or arecord through PipeWire's
+    ALSA plugin) records.
+
+`session.env` holds DISPLAY, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR (PipeWire's socket is there)
+and a private HOME/XDG dirs; pass it to every process under test. Nothing reaches the user's display,
+bus or audio. Every process runs in its own process group and is gone after the `with` block.
+"""
+
+import os
+import re
+import signal
+import subprocess
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+STARTUP_TIMEOUT_S = 10.0
+MIC_SOURCE = "votype-test-mic"  # the default source: what votype records
+MIC_INPUT = "votype-test-mic-input"  # the sink feeding it: where play() plays
+NOTIFY_MATCH = "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
+# dbus-monitor prints a Notify call as its arguments, one per line, strings unescaped between quotes
+# (a body may span lines): app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout.
+NOTIFY_CALL = re.compile(
+    r'^method call .*member=Notify\n'
+    r'   string "(?P<app_name>.*)"\n'
+    r'   uint32 \d+\n'
+    r'   string ".*"\n'
+    r'   string "(?P<summary>.*)"\n'
+    r'   string "(?P<body>.*?)"\n'
+    r'   array \[\n(?:.*\n)*?   \]\n'
+    r'   array \[\n(?P<hints>(?:.*\n)*?)   \]\n'
+    r'   int32 (?P<expire_timeout>-?\d+)$',
+    re.MULTILINE)
+URGENCY_HINT = re.compile(r'string "urgency"\n\s+variant\s+byte (\d)')
+URGENCY_NAMES = {0: "low", 1: "normal", 2: "critical"}
+
+
+def wait_for(predicate, timeout_s: float = STARTUP_TIMEOUT_S, interval_s: float = 0.05):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval_s)
+    raise AssertionError(f"condition not met within {timeout_s}s")
+
+
+def x(*argv: str, env: dict | None = None) -> str:
+    return subprocess.run(list(argv), capture_output=True, text=True, timeout=5, env=env).stdout.strip()
+
+
+def stop_process_group(process: subprocess.Popen) -> None:
+    """Stop the process and, if it leads its own process group, everything left in that group."""
+    group = os.getpgid(process.pid) if process.poll() is None else None
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+    if group == process.pid:
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(group, signum)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+
+
+def session_processes() -> dict[int, str]:
+    """{pid: state} of every process in this container except the test runner itself."""
+    processes = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and int(entry.name) != os.getpid():
+            try:
+                processes[int(entry.name)] = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                pass
+    return processes
+
+
+@dataclass(frozen=True)
+class Notification:
+    app_name: str
+    summary: str
+    body: str
+    urgency: str  # low, normal or critical
+    expire_timeout_ms: int
+
+
+def parse_notifications(monitor_output: str) -> list[Notification]:
+    """Every Notify call in dbus-monitor's output, in order."""
+    found = []
+    for call in NOTIFY_CALL.finditer(monitor_output):
+        urgency = URGENCY_HINT.search(call["hints"])
+        found.append(Notification(call["app_name"], call["summary"], call["body"],
+                                  URGENCY_NAMES[int(urgency[1])] if urgency else "normal",
+                                  int(call["expire_timeout"])))
+    return found
+
+
+@dataclass
+class RealSession:
+    env: dict
+    notify_log: Path
+    processes: list = field(default_factory=list)
+
+    def start(self, argv: list[str], **popen) -> subprocess.Popen:
+        """Start a process in this session, in its own process group (stopped with the session)."""
+        popen.setdefault("stdout", subprocess.DEVNULL)
+        popen.setdefault("stderr", subprocess.DEVNULL)
+        popen.setdefault("env", self.env)
+        process = subprocess.Popen(argv, start_new_session=True, **popen)
+        self.processes.append(process)
+        return process
+
+    def run(self, *argv: str) -> str:
+        return x(*argv, env=self.env)
+
+    def open_focused(self, argv: list[str], title: str) -> str:
+        """Start an application, wait for its window and focus it; returns the X window id."""
+        self.start(argv)
+        window = wait_for(lambda: self.run("xdotool", "search", "--name", f"^{title}$")).split()[0]
+        self.run("xdotool", "windowactivate", "--sync", window)
+        wait_for(lambda: self.run("xdotool", "getactivewindow") == window)
+        return window
+
+    def play(self, wav: Path) -> None:
+        """Play a WAV file into the microphone; returns once it has been played."""
+        subprocess.run(["pw-play", "--target", MIC_INPUT, str(wav)], env=self.env, check=True, timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    def notifications(self) -> list[Notification]:
+        return parse_notifications(self.notify_log.read_text(encoding="utf-8", errors="replace"))
+
+
+def session_env(home: Path) -> dict:
+    runtime = home / "run"
+    runtime.mkdir(parents=True, mode=0o700)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "PULSE_SERVER", "PIPEWIRE_REMOTE")}
+    env.update(HOME=str(home), XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(home / ".config"),
+               XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
+               XDG_STATE_HOME=str(home / ".local/state"),
+               NO_AT_BRIDGE="1")  # GTK: no accessibility bus to activate
+    return env
+
+
+def _start_display(session: RealSession) -> None:
+    read_fd, write_fd = os.pipe()
+    session.start(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
+                  pass_fds=(write_fd,))
+    os.close(write_fd)
+    with os.fdopen(read_fd) as displayfd:
+        session.env["DISPLAY"] = f":{displayfd.readline().strip()}"
+
+
+def _start_bus(session: RealSession) -> None:
+    address = f"unix:path={session.env['XDG_RUNTIME_DIR']}/bus"
+    bus = session.start(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={address}",
+                         "--print-address=1"], stdout=subprocess.PIPE, text=True)
+    with bus.stdout:
+        bus.stdout.readline()  # printed once it listens
+    session.env["DBUS_SESSION_BUS_ADDRESS"] = address
+
+
+def _has_owner(session: RealSession, name: str) -> bool:
+    return "true" in session.run("gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                                 "--object-path", "/org/freedesktop/DBus",
+                                 "--method", "org.freedesktop.DBus.NameHasOwner", name)
+
+
+def _start_notifications(session: RealSession) -> None:
+    with open(session.notify_log, "w") as log:
+        session.start(["dbus-monitor", "--session", NOTIFY_MATCH], stdout=log, stderr=subprocess.STDOUT)
+    wait_for(lambda: "member=NameLost" in session.notify_log.read_text())  # it became a monitor
+    session.start(["dunst"])
+    wait_for(lambda: _has_owner(session, "org.freedesktop.Notifications"))
+
+
+def _start_audio(session: RealSession) -> None:
+    session.start(["pipewire"])
+    wait_for(lambda: Path(session.env["XDG_RUNTIME_DIR"], "pipewire-0").is_socket())
+    session.start(["wireplumber"])
+    session.start(["pw-loopback",
+                   f"--capture-props=media.class=Audio/Sink node.name={MIC_INPUT} audio.position=[MONO]",
+                   f"--playback-props=media.class=Audio/Source node.name={MIC_SOURCE} audio.position=[MONO]"])
+    wait_for(lambda: f'node.name = "{MIC_SOURCE}"' in session.run("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"))
+
+
+@contextmanager
+def real_session(home: Path):
+    """Start a RealSession under `home` (a new directory); everything it started is stopped afterwards."""
+    session = RealSession(session_env(home), home / "notifications.log")
+    try:
+        _start_display(session)
+        _start_bus(session)
+        session.start(["metacity", "--no-composite"])
+        wait_for(lambda: session.run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")
+                 .startswith("_NET_SUPPORTING_WM_CHECK(WINDOW)"))
+        _start_notifications(session)
+        _start_audio(session)
+        yield session
+    finally:
+        for process in reversed(session.processes):
+            stop_process_group(process)
+
+
+@pytest.fixture
+def real_desktop(tmp_path):
+    """A RealSession for this test, under tmp_path/session; stopped afterwards."""
+    with real_session(tmp_path / "session") as session:
+        yield session
