@@ -91,7 +91,7 @@ scripts/run-candidate.sh dist/votype_<version>_all.deb status   # run it without
 scripts/verify-deb-lifecycle.sh               # install/upgrade/downgrade/remove, and an install without PipeWire, in a clean ubuntu:24.04 container
 ```
 
-The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`.
+The version lives in `votype/__init__.py`; a build appends `~git<commit time>.<short sha>`. `run-candidate.sh` extracts the .deb into `~/.cache/votype-candidate/<version>/root` and runs it with `--root ~/.cache/votype-candidate/<version>/config`. First it checks the .deb's `Depends:` against the installed packages as `dpkg -i` would (alternatives and versions, with `dpkg-checkbuilddeps` from `dpkg-dev`).
 
 ### Install and upgrade
 

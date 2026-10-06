@@ -9,6 +9,7 @@ FROM python:3.12-slim
 # gsettings and GNOME's media-keys schema for the hotkey tests (tests/thin/test_hotkey.py). libopencc for the
 # real Traditional-to-Simplified converter (votype/chinese.py), as the .deb depends on it.
 # Chromium for the settings page scenarios (tests/features/), driven headless by Playwright.
+# dpkg-dev for dpkg-checkbuilddeps, which scripts/run-candidate.sh uses to check a .deb's Depends.
 # Downloaded packages and package lists live in BuildKit cache mounts shared by every build on
 # this host, so changing the package list re-downloads only the new packages, not all of them.
 RUN --mount=type=cache,id=votype-apt-debian-archives,target=/var/cache/apt,sharing=locked \
@@ -18,7 +19,7 @@ RUN --mount=type=cache,id=votype-apt-debian-archives,target=/var/cache/apt,shari
     && apt-get install -y --no-install-recommends \
         xvfb xauth metacity dbus dbus-x11 xclip xdotool x11-utils \
         python3 python3-gi gir1.2-gtk-3.0 fonts-dejavu-core xfce4-terminal \
-        kitty libgl1-mesa-dri libglib2.0-bin gnome-settings-daemon-common libopencc1.1 libopencc-data chromium
+        kitty libgl1-mesa-dri libglib2.0-bin gnome-settings-daemon-common libopencc1.1 libopencc-data chromium dpkg-dev
 
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin sandbox
 
