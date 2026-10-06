@@ -63,9 +63,10 @@ the clipboard paste; ASR text typed without Polish is joined into one line. A lo
 Votype sends it in pieces of at most 1024 bytes cut between characters, so no character is broken.
 
 Decided cases (2026-10-05, local/decisions-2026-10-05.md):
-- The hotkey with no daemon running notifies, starts the daemon (the systemd user unit for the installed
-  package) and says when it is ready or why it failed; a daemon that does not answer within 5 s is broken:
-  it is reported, killed and started again the same way (4b).
+- The hotkey with no daemon running notifies, starts the daemon (the systemd user unit when the root is
+  the default root and votype.service is installed) and says when it is ready or why it failed; a daemon
+  that does not answer within 5 s is broken: it is reported, killed and started again (through the unit
+  when systemd runs it) (4b).
 - A missing or empty API key file is a Polish failure: the primary text is typed (5a).
 - A damaged settings database: Votype refuses to record; the notification names the file and
   `votype setup` (6a).
@@ -143,9 +144,9 @@ one does too (user, 2026-10-05: "重构只是技术重构，它只是实现重�
 - Not kept, by the user's decision of 2026-10-05: the Legacy version's rule-based filler removal. Only
   Polish removes fillers (R2); it was restored on fix/legacy-features (a89ce30) and removed again on
   fix/no-filler-code. Proven by: `tests/thin/test_no_filler_removal.py`.
-- `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (for the installed
-  package's Production root through `systemctl --user stop votype` first, then SIGTERM for a daemon
-  started by hand).
+- `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (through
+  `systemctl --user stop votype` first when systemd runs it, or would start it on the default root;
+  SIGTERM for a daemon started by hand).
   Proven by: `tests/thin/test_cli_commands.py`.
 - Without PipeWire, Votype records with arecord; the recorder is chosen at each Recording.
   Proven by: `tests/thin/test_recorder_fallback.py`, `test_cli_commands.py` (a daemon with only arecord).
