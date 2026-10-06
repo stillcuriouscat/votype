@@ -21,13 +21,28 @@ die() {
     exit 1
 }
 
-# Every package in the .deb's Depends must be installed: the Candidate runs on the system Python and tools.
+# The .deb's Depends must be satisfied, as dpkg -i would require: the Candidate runs on the system Python
+# and tools. dpkg-checkbuilddeps (dpkg-dev) checks a relation string against the dpkg database with dpkg's
+# own parser: "|" alternatives, version constraints, virtual packages. It ignores $DPKG_ADMINDIR, so it is
+# passed on, as dpkg and dpkg-query honour it. Its messages differ between dpkg versions, so the unmet
+# items are named by checking each comma-separated item on its own.
+satisfied() {
+    dpkg-checkbuilddeps --admindir="${DPKG_ADMINDIR:-/var/lib/dpkg}" -d "$1" /dev/null >/dev/null 2>&1
+}
+
 check_depends() {
-    local deb="$1" missing=() name
-    for name in $(dpkg-deb -f "$deb" Depends | tr ',' '\n' | sed 's/(.*)//; s/[[:space:]]//g'); do
-        dpkg-query -W -f='${Status}' "$name" 2>/dev/null | grep -q "install ok installed" || missing+=("$name")
+    local depends items item missing=()
+    command -v dpkg-checkbuilddeps >/dev/null || die "dpkg-checkbuilddeps not found (package dpkg-dev)"
+    depends="$(dpkg-deb -f "$1" Depends | tr '\n' ' ')"
+    satisfied "$depends" && return
+    IFS=',' read -ra items <<< "$depends"
+    for item in "${items[@]}"; do
+        read -r item <<< "$item"  # trims the spaces around it
+        satisfied "$item" || missing+=("$item")
     done
-    [ "${#missing[@]}" -eq 0 ] || die "missing dependencies: ${missing[*]} (install them with apt)"
+    [ "${#missing[@]}" -gt 0 ] || die "dpkg-checkbuilddeps rejects Depends: $depends"
+    item="$(printf '%s, ' "${missing[@]}")"
+    die "missing dependencies: ${item%, } (install them with apt)"
 }
 
 extract() {
