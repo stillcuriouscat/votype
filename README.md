@@ -165,8 +165,9 @@ scripts/             .deb build, Candidate runner, pre-release check, git hook i
 Run the tests in the Docker sandbox (non-root, read-only source mount, no network, no host home):
 
 ```bash
-docker-sandbox/run-tests.sh                 # whole suite
+docker-sandbox/run-tests.sh                 # whole suite, on 8 pytest-xdist workers
 docker-sandbox/run-tests.sh -k settings     # extra arguments go to pytest
+VOTYPE_TEST_WORKERS=0 docker-sandbox/run-tests.sh   # one process, tests in order (debugging)
 scripts/install-git-hooks.sh                # run the suite before every git push
 ```
 
