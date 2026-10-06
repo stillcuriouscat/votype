@@ -4,7 +4,7 @@
 # Usage: scripts/run-candidate.sh DEB [votype-args...]
 #   Extracts DEB into <dir>/<version>/root (replacing an earlier extraction) and
 #   runs its own launcher with --root <dir>/<version>/config, so its settings and
-#   Training data never mix with Production or Development. With no votype-args
+#   Training data never mix with the default root's. With no votype-args
 #   it only extracts and prints the paths.
 #
 #   <dir> is ~/.cache/votype-candidate (override with VOTYPE_CANDIDATE_DIR).

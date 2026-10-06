@@ -1,4 +1,4 @@
-"""The Super+R hotkey the installed daemon adds on start (votype/hotkey.py).
+"""The Super+R hotkey every daemon adds on start (votype/hotkey.py), wherever its code lives.
 
 Real `gsettings` with GNOME's media-keys schema, on GLib's keyfile backend in a private
 XDG_CONFIG_HOME, so every read and write goes through the same tool and schema as on the desktop.
@@ -104,3 +104,20 @@ def test_without_gsettings_the_daemon_still_starts(tmp_path, monkeypatch):
     message = hotkey.ensure_toggle_hotkey()
 
     assert message.startswith("hotkey not set:")
+
+
+def test_a_daemon_run_from_the_source_checkout_binds_super_r_on_every_start(source_daemon, tmp_path):
+    """One way to run (user decision 2026-10-06): the daemon ensures the binding on every start, as the
+    installed daemon always did; the binding still runs the installed `/usr/bin/votype toggle`."""
+    root = tmp_path / "root"
+    first = source_daemon(root)
+
+    assert keybinding_list() == f"['{hotkey.VOTYPE_PATH}']"
+    assert binding_at(hotkey.VOTYPE_PATH) == ("'Votype'", "'/usr/bin/votype toggle'", "'<Super>r'")
+
+    first.terminate()
+    first.wait(timeout=10)
+    gsettings("reset", hotkey.MEDIA_KEYS, hotkey.CUSTOM_KEYBINDINGS)  # the user removed it meanwhile
+    source_daemon(root)
+
+    assert keybinding_list() == f"['{hotkey.VOTYPE_PATH}']"  # the next start binds it again

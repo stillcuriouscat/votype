@@ -1,5 +1,6 @@
-"""Unit tests for daemon building blocks: socket naming, channel, retention, recorder."""
+"""Unit tests for daemon building blocks: socket naming, naming and systemd, retention, recorder."""
 
+import json
 import os
 import socket
 import sys
@@ -10,12 +11,13 @@ from pathlib import Path
 import pytest
 
 from tests.thin.fake_recorder import STOPPED_EXIT_CODE
-from votype import daemon, recordings, settings
-from votype.config import ConfigRoot, PRODUCTION_CONFIG_ROOT
+from votype import daemon, desktop, recordings, settings
+from votype.config import DEFAULT_CONFIG_ROOT, ConfigRoot
 from votype.daemon import Status
 from votype.recorder import RecorderError, SubprocessRecorder
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+FAKE_BIN = Path(__file__).resolve().parent / "fake_bin"
 
 
 # --- socket name ------------------------------------------------------------------
@@ -40,7 +42,7 @@ def test_socket_name_follows_realpath(tmp_path):
 
 
 def test_production_and_test_roots_never_share_a_socket(tmp_path):
-    assert daemon.socket_name(PRODUCTION_CONFIG_ROOT.expanduser()) != daemon.socket_name(tmp_path)
+    assert daemon.socket_name(DEFAULT_CONFIG_ROOT.expanduser()) != daemon.socket_name(tmp_path)
 
 
 def test_bind_twice_raises_already_running(tmp_path):
@@ -58,21 +60,52 @@ def test_send_command_without_daemon_raises(tmp_path):
         daemon.send_command(tmp_path, "status")
 
 
-# --- channel ----------------------------------------------------------------------
+# --- one way to run (user decision 2026-10-06) ---------------------------------------
 
-def test_development_root_is_labelled_dev(tmp_path):
-    root = ConfigRoot(tmp_path)
+def test_a_daemon_on_any_root_is_named_plain_votype(source_daemon, path_with, tmp_path, monkeypatch):
+    """One name everywhere: a daemon run from the source checkout on a root of its own names itself "Votype"
+    in its notifications, exactly as the installed package on its default root always did."""
+    log = tmp_path / "notify.jsonl"
+    monkeypatch.setenv("VOTYPE_FAKE_NOTIFY_LOG", str(log))
+    path_with(FAKE_BIN / "notify")
+    root = tmp_path / "any-root"
+    source_daemon(root)
 
-    assert root.channel == "development"
-    assert root.display_name == "Votype (dev)"
+    reply = daemon.send_command(root, "toggle")  # not set up: one notification, no Recording
+
+    assert not reply["ok"]
+    assert [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] == [
+        ["-a", "Votype", "-u", "critical", "-t", str(desktop.NOTIFY_EXPIRE_MS), "Votype", reply["message"]]]
 
 
-def test_installed_package_is_labelled_plain(monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    root = ConfigRoot(PRODUCTION_CONFIG_ROOT.expanduser(), installed=True)
+def test_status_reply_says_whether_systemd_runs_the_daemon(source_daemon, tmp_path):
+    """The daemon reports whether it runs as the systemd user unit; it has no channel any more."""
+    root = tmp_path / "by-hand"
+    source_daemon(root)
 
-    assert root.channel == "production"
-    assert root.display_name == "Votype"
+    reply = daemon.send_command(root, "status")
+
+    assert reply["systemd_managed"] is False  # started by hand, not by systemd
+    assert "channel" not in reply
+
+
+@pytest.mark.parametrize("cgroup, managed", [
+    ("0::/user.slice/user-1003.slice/user@1003.service/app.slice/votype.service\n", True),
+    ("0::/user.slice/user-1003.slice/user@1003.service/app.slice/kitty-8887-0.scope\n", False),
+    ("0::/user.slice/user-1003.slice/user@1003.service/app.slice/votype-old.service\n", False),
+    ("12:pids:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/user@1000.service/votype.service\n"
+     "0::/user.slice/user-1000.slice/user@1000.service/votype.service\n", True),
+    ("0::/\n", False),
+], ids=["v2-unit", "v2-terminal-scope", "v2-other-unit", "v1-hybrid-unit", "container-root"])
+def test_systemd_runs_the_process_in_the_units_cgroup(tmp_path, monkeypatch, cgroup, managed):
+    """The cgroup is where systemd keeps a unit's processes (`systemctl status PID` reads it too); an
+    environment variable such as INVOCATION_ID is inherited by anything started from the unit's children."""
+    monkeypatch.setattr(daemon, "PROC_DIR", tmp_path)
+    (tmp_path / "4242").mkdir()
+    (tmp_path / "4242" / "cgroup").write_text(cgroup)
+
+    assert daemon.managed_by_systemd(4242) is managed
+    assert daemon.managed_by_systemd(4243) is False  # no such process
 
 
 # --- recordings -------------------------------------------------------------------

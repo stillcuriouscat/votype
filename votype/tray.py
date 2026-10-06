@@ -14,8 +14,12 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3, Gio, GLib, Gtk  # noqa: E402 - must follow require_version
 
+from votype.config import PRODUCT_NAME  # noqa: E402
 from votype.daemon import Daemon, Status, termination_requested  # noqa: E402
 
+# The id the installed package has always registered (it was "votype-<channel>" and the installed package was
+# "production"); the shell's appindicator extension may remember the icon by it.
+INDICATOR_ID = "votype-production"
 ICONS = {
     Status.IDLE: ("mic-idle", "Idle"),
     Status.RECORDING: ("mic-recording", "Recording"),
@@ -29,14 +33,13 @@ log = logging.getLogger(__name__)
 class Tray:
     def __init__(self, core: Daemon, settings_page_url: str) -> None:
         self._settings_page_url = settings_page_url
-        self._name = core.root.display_name
         self._icons_dir = str(resources.files("votype.resources").joinpath("icons"))
         self._indicator = AyatanaAppIndicator3.Indicator.new(
-            f"votype-{core.root.channel}", ICONS[Status.IDLE][0],
+            INDICATOR_ID, ICONS[Status.IDLE][0],
             AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
         )
         self._indicator.set_icon_theme_path(self._icons_dir)
-        self._indicator.set_title(self._name)
+        self._indicator.set_title(PRODUCT_NAME)
         self._indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
         self._status_item = Gtk.MenuItem(label="")
         self._status_item.set_sensitive(False)
@@ -63,8 +66,8 @@ class Tray:
 
     def _show(self, status: Status) -> bool:
         icon, label = ICONS[status]
-        self._indicator.set_icon_full(icon, f"{self._name}: {label}")
-        self._status_item.set_label(f"{self._name}: {label}")
+        self._indicator.set_icon_full(icon, f"{PRODUCT_NAME}: {label}")
+        self._status_item.set_label(f"{PRODUCT_NAME}: {label}")
         return False
 
     def run(self) -> None:

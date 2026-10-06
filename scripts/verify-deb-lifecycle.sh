@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Verify the .deb lifecycle in a clean ubuntu:24.04 container:
 # install A -> upgrade to B -> downgrade to A -> remove -> purge, then an install
-# on a machine with ALSA but no PipeWire, plus the Production-root guard for
-# source and Candidate runs. Nothing touches the host.
+# on a machine with ALSA but no PipeWire, plus a Candidate run on a root of its
+# own. Nothing touches the host.
 #
 # Usage: scripts/verify-deb-lifecycle.sh
 #   Builds two versions of this checkout (2.0.0~verify1 and 2.0.0~verify2) into a
@@ -46,14 +46,14 @@ check_installed() {
     done
     first="$(as_tester "votype status" | head -1 || true)"
     case "$first" in
-        "root=$PROD channel=production socket=@votype-"*) ;;
+        "root=$PROD socket=@votype-"*) ;;
         *) fail "$step: status first line: $first" ;;
     esac
     [ "$(as_tester "cd /src && votype --version")" = "votype $version" ] \
         || fail "$step: a source checkout in the cwd shadowed the installed code"
     [ -L /etc/systemd/user/graphical-session.target.wants/votype.service ] || fail "$step: unit not enabled by postinst"
     [ "$(sha256sum < "$CSV")" = "$CSV_SUM" ] || fail "$step: transcriptions.csv changed"
-    pass "$step: version $version, files listed by dpkg -L, status=production, unit enabled, CSV unchanged"
+    pass "$step: version $version, files listed by dpkg -L, status on $PROD, unit enabled, CSV unchanged"
 }
 
 check_absent() {
@@ -86,19 +86,14 @@ apt-get install -y -qq --allow-downgrades "$A" >/dev/null 2>&1 || fail "downgrad
 check_installed "$VERSION_A" "downgrade to A"
 
 as_tester "dpkg-deb -x $B /tmp/candidate"
-out="$(as_tester "VOTYPE_ROOT=$PROD /tmp/candidate/usr/bin/votype status 2>&1")" && fail "guard (Candidate): started"
-echo "$out" | grep -q "Production" || fail "guard (Candidate): message: $out"
-out="$(as_tester "cd /src && VOTYPE_ROOT=$PROD python3 -m votype status 2>&1")" && fail "guard (source): started"
-echo "$out" | grep -q "Production" || fail "guard (source): message: $out"
-out="$(as_tester "/tmp/candidate/usr/bin/votype --root $PROD/sub settings show 2>&1")" && fail "guard (subdir): started"
 first="$(as_tester "/tmp/candidate/usr/bin/votype --root /tmp/candidate-config status" | head -1 || true)"
 case "$first" in
-    "root=/tmp/candidate-config channel=development socket=@votype-"*) ;;
+    "root=/tmp/candidate-config socket=@votype-"*) ;;
     *) fail "Candidate on its own root: $first" ;;
 esac
 [ "$(as_tester "/tmp/candidate/usr/bin/votype --version")" = "votype $VERSION_B" ] || fail "Candidate version"
-[ ! -e "$PROD/sub" ] && [ "$(ls -A "$PROD")" = "transcriptions.csv" ] || fail "guard: Production root was written"
-pass "guard: Candidate and source refuse VOTYPE_ROOT=Production (and a subdir); Candidate on its own root is development"
+[ "$(ls -A "$PROD")" = "transcriptions.csv" ] || fail "Candidate on its own root: the default root was written"
+pass "Candidate runs on its own root and leaves the default root alone"
 
 apt-get remove -y -qq votype >/dev/null 2>&1 || fail "remove"
 check_absent "remove"

@@ -10,7 +10,8 @@ services. In order:
     and running, Super+R bound to `/usr/bin/votype toggle` in the user's custom0 keybinding;
   - upgrade: `sudo dpkg -i /gate/candidate.deb` -> the running daemon is a new process that reports
     the Candidate's version, and the user's hotkey is unchanged; lintian has no errors or warnings;
-  - systemd: the packaged unit, status (channel=production), restart (new MainPID);
+  - systemd: the packaged unit, status (root=~/.config/voice-input), the daemon reports that systemd runs it,
+    restart (new MainPID);
   - tray: one item registered with GNOME Shell; (Midscene) its menu's Settings... opens the settings
     page in the user's default browser (Google Chrome);
   - hotkey + real microphone: a desktop notification on the user's own desktop asks them to pause
@@ -71,6 +72,8 @@ GUI_MODULES = Path("/opt/gate-gui/node_modules")
 FIXTURE = Path("/gate/fixture.wav")
 PULSE_SERVER = "unix:/run/host-audio/pulse-native"
 PROD_ROOT = Path.home() / ".config/voice-input"
+# `votype status` of the Production .deb: releases before 2026-10-06 also print "channel=production".
+PRODUCTION_STATUS_LINE = re.compile(rf"root={re.escape(str(PROD_ROOT))} (channel=production )?socket=@votype-")
 CANDIDATE_DEB = "/gate/candidate.deb"
 PRODUCTION_DEB = "/gate/production.deb"
 UNIT_FILE = "/usr/lib/systemd/user/votype.service"
@@ -178,6 +181,17 @@ def votype_status() -> tuple[str, str]:
     out = run("votype", "status", check=False).stdout
     daemon = re.search(r"^Daemon: (\S+)", out, re.M)
     return (out.splitlines()[0] if out else ""), (daemon.group(1) if daemon else "unknown")
+
+
+def daemon_status_reply() -> dict:
+    """The running daemon's raw status reply, read through the installed package's own client."""
+    code = ("import json; from votype import daemon, config; "
+            "print(json.dumps(daemon.send_command(config.DEFAULT_CONFIG_ROOT.expanduser(), 'status')))")
+    out = run("/usr/bin/python3", "-s", "-P", "-c", code, check=False, PYTHONPATH="/usr/share/votype").stdout
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {}
 
 
 def daemon_version() -> str:
@@ -555,9 +569,12 @@ class Gate:
         self.check("systemd_start_packaged_unit", started.returncode == 0 and unit_prop("FragmentPath") == UNIT_FILE
                    and unit_prop("ActiveState") == "active", f"{unit_prop('FragmentPath')} {unit_prop('ActiveState')}",
                    required=True)
-        self.check("status_production_channel_idle",
-                   idle and first.startswith(f"root={PROD_ROOT} channel=production "), f"{first} / {daemon}",
+        self.check("status_production_root_idle",
+                   idle and first.startswith(f"root={PROD_ROOT} socket=@votype-"), f"{first} / {daemon}",
                    required=True)
+        reply = daemon_status_reply()
+        self.check("daemon_reports_systemd_runs_it", reply.get("systemd_managed") is True and "channel" not in reply,
+                   str(reply))
         pid = unit_prop("MainPID")
         run("systemctl", "--user", "restart", "votype")
         idle = daemon_is("idle", 20)
@@ -911,7 +928,7 @@ class Gate:
         first, _daemon = votype_status()
         new_pid = unit_prop("MainPID")
         self.check("production_daemon_runs_after_downgrade",
-                   running and new_pid not in ("", "0", pid) and first.startswith(f"root={PROD_ROOT} channel=production "),
+                   running and new_pid not in ("", "0", pid) and PRODUCTION_STATUS_LINE.match(first) is not None,
                    f"MainPID {pid} -> {new_pid}, "
                    f"{'restarted by the package' if by_package else 'restarted by hand (no maintainer scripts)'}; "
                    f"{first}", required=True)

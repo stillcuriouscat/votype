@@ -4,8 +4,8 @@ Old voice_input.py:1673-1691 (`git show 0325bf6^`): `start` starts a Recording, 
 types the text, `kill` stops the daemon. `start` while recording and `stop` without a Recording were
 refused with a notification (:407-410, :468-471). `kill` asked the daemon to stop and, when it did not
 answer, sent SIGTERM to its PID (:1512-1531); a daemon that is not running is not an error.
-The installed package's daemon is a systemd user service, so there `kill` stops the service first
-(otherwise systemd could start it again); a daemon started by hand is then still stopped by SIGTERM.
+When systemd runs the daemon (the installed package's votype.service), `kill` stops the unit first
+(otherwise systemd could start it again); a daemon started by hand is stopped by SIGTERM only.
 
 A real daemon process per test (tests/thin/daemon_harness.py), driven through `votype.cli.main`.
 """
@@ -189,37 +189,49 @@ def test_kill_reports_a_daemon_that_does_not_stop(tmp_path, capsys):
         process.wait()
 
 
-def test_kill_of_the_installed_package_stops_the_systemd_service(start_daemon, capsys, monkeypatch, path_with,
-                                                                 tmp_path):
-    log = tmp_path / "systemctl.jsonl"
-    monkeypatch.setenv("VOTYPE_FAKE_SYSTEMCTL_LOG", str(log))
-    path_with(FAKE_BIN / "systemd")
-    monkeypatch.setattr(config, "is_installed", lambda *_args: True)
-    under_test = start_daemon()  # started by hand: the fake `systemctl stop` leaves it running
-    monkeypatch.setattr(daemon, "PRODUCTION_CONFIG_ROOT", under_test.root)  # this root is Production
+def systemctl_calls(log: Path) -> list:
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_kill_of_a_daemon_systemd_runs_stops_the_unit_first(start_daemon, capsys, systemctl_log, systemd_runs):
+    under_test = start_daemon()  # the fake `systemctl stop` leaves it running
+    systemd_runs(under_test.process.pid)
 
     exit_code, output = votype(capsys, under_test.root, "kill")
 
     assert exit_code == 0, output
-    assert [json.loads(line) for line in log.read_text().splitlines()] == [["--user", "stop", "votype"]]
-    assert under_test.process.wait(timeout=10) == 0
+    assert systemctl_calls(systemctl_log) == [["--user", "stop", "votype"]]
+    assert under_test.process.wait(timeout=10) == 0  # then SIGTERM, as the unit did not stop it
     assert_socket_free(under_test.root)
 
 
-@pytest.mark.parametrize("installed", [False, True], ids=["development", "installed-other-root"])
-def test_kill_off_the_production_root_never_touches_systemd(start_daemon, capsys, monkeypatch, path_with,
-                                                            tmp_path, installed):
-    """Only the installed package's Production root is the systemd unit; `kill --root X` must not stop it."""
-    log = tmp_path / "systemctl.jsonl"
-    monkeypatch.setenv("VOTYPE_FAKE_SYSTEMCTL_LOG", str(log))
-    path_with(FAKE_BIN / "systemd")
-    monkeypatch.setattr(config, "is_installed", lambda *_args: installed)
-    under_test = start_daemon()
+@pytest.mark.parametrize("on_default_root", [False, True], ids=["other-root", "default-root-unit-installed"])
+def test_kill_of_a_daemon_started_by_hand_never_touches_systemd(start_daemon, capsys, monkeypatch, tmp_path,
+                                                                systemctl_log, on_default_root):
+    """Not the unit's process, so `kill` must not stop the unit, even on the default root with the unit
+    installed (the unit's daemon cannot run there at the same time: one daemon per root)."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    under_test = start_daemon(root=config.DEFAULT_CONFIG_ROOT.expanduser() if on_default_root else None)
 
     assert votype(capsys, under_test.root, "kill")[0] == 0
 
-    assert not log.exists()
+    assert systemctl_calls(systemctl_log) == []
     assert under_test.process.wait(timeout=10) == 0
+
+
+def test_kill_with_no_daemon_stops_the_unit_systemd_would_start(capsys, monkeypatch, tmp_path, systemctl_log):
+    """On the default root with the unit installed, a daemon that just crashed is restarted by systemd
+    (Restart=on-failure, RestartSec=3 s): `kill` stops the unit then too, as the installed package always did."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("VOTYPE_ROOT", raising=False)
+
+    exit_code = cli.main(["kill"])
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == "Daemon is not running\n"
+    assert systemctl_calls(systemctl_log) == [["--user", "cat", "votype.service"], ["--user", "stop", "votype"]]
+    assert votype(capsys, tmp_path / "other-root", "kill") == (0, "Daemon is not running\n")
+    assert len(systemctl_calls(systemctl_log)) == 2  # another root: systemd never starts its daemon
 
 
 def test_daemon_on_a_machine_without_pipewire_records_with_arecord(start_daemon, monkeypatch, path_with, tmp_path):

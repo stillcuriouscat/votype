@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Stand-in for systemctl: appends its argv as a JSON line to $VOTYPE_FAKE_SYSTEMCTL_LOG and succeeds.
 
-It stops nothing, like `systemctl --user stop` for a daemon that systemd did not start.
+It stops nothing, like `systemctl --user stop` for a daemon that systemd did not start. `cat` finds the
+unit file, unless $VOTYPE_FAKE_SYSTEMCTL_NO_UNIT is set: then it fails as for a unit that is not installed.
 """
 
 import json
@@ -10,3 +11,6 @@ import sys
 
 with open(os.environ["VOTYPE_FAKE_SYSTEMCTL_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
+if "cat" in sys.argv[1:] and os.environ.get("VOTYPE_FAKE_SYSTEMCTL_NO_UNIT"):
+    print(f"No files found for {sys.argv[-1]}.", file=sys.stderr)
+    sys.exit(1)
