@@ -156,3 +156,19 @@ one does too (user, 2026-10-05: "重构只是技术重构，它只是实现重�
 
 - Decided by: the user, 2026-10-05.
 - Status: **met** for the items above.
+
+## R9. The timeouts are Settings
+
+The ASR and Polish timeouts are stored in the settings database and changed with `votype settings set` or
+on the settings page; Setup does not ask about them. Five settings: `asr-timeout-s` (30),
+`asr-timeout-s-per-audio-s` (0.3), `polish-timeout-s` (30), `long-polish-base-s` (60) and
+`long-polish-s-per-char` (0.03), in seconds; how they combine is in R1. A setting with no row has the value
+in brackets, the timeout Votype used before, so a database without these rows behaves as before. A value
+must be a number greater than 0 (the two per-second rates may be 0); an empty value removes the row. The
+ASR timeouts apply to the Phoneme service too. A change applies to the next Recording.
+
+- Decided by: the user, 2026-10-06.
+- Proven by: `tests/thin/test_timeout_settings.py` (defaults, stored timeouts making slow fake services time
+  out, `votype settings set` validation, Setup asks nothing and stores no rows), the timeout tests in
+  `tests/thin/test_settings_page.py` and `tests/thin/test_long_recordings.py`, and two Chinese scenarios in
+  `tests/features/settings_page.feature`. Status: **met** once feat/timeout-settings is merged.
