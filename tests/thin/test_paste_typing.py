@@ -24,7 +24,6 @@ import logging
 import os
 import re
 import shutil
-import signal
 import subprocess
 import time
 from contextlib import contextmanager
@@ -33,6 +32,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.thin.real_session import session_processes, stop_process_group, wait_for, x
 from votype.desktop import TERMINAL_WM_CLASSES, TypingError, XdotoolTyper
 
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
@@ -45,21 +45,6 @@ DICTATION = "我用 Python 写代码，100% 确定。"
 MULTI_LINE_DICTATION = "第一段：先停掉服务。\n第二段：rm -rf build 然后重新构建。"
 BRACKETED_PASTE = re.compile(re.escape(b"\x1b[200~") + b"(.*?)" + re.escape(b"\x1b[201~"), re.DOTALL)
 MAX_TYPING_S = 2.0  # the paste itself takes ~0.3 s; the bug took the full 5 s timeout
-STARTUP_TIMEOUT_S = 10.0
-
-
-def wait_for(predicate, timeout_s: float = STARTUP_TIMEOUT_S, interval_s: float = 0.05):
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        value = predicate()
-        if value:
-            return value
-        time.sleep(interval_s)
-    raise AssertionError(f"condition not met within {timeout_s}s")
-
-
-def x(*argv: str, env: dict | None = None) -> str:
-    return subprocess.run(list(argv), capture_output=True, text=True, timeout=5, env=env).stdout.strip()
 
 
 @dataclass
@@ -105,20 +90,6 @@ def desktop_env(home: Path, display: str) -> dict:
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"))
     home.mkdir()
     return env
-
-
-def stop_process_group(process: subprocess.Popen) -> None:
-    """Stop the process and, if it leads its own process group, everything left in that group."""
-    group = os.getpgid(process.pid) if process.poll() is None else None
-    process.terminate()
-    process.wait(timeout=10)
-    if group == process.pid:
-        for signum in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(group, signum)
-            except ProcessLookupError:
-                return
-            time.sleep(0.1)
 
 
 @contextmanager
@@ -292,18 +263,6 @@ def test_special_characters_reach_kitty_as_is(kitty_terminal):
     XdotoolTyper().type_text(SPECIAL)
 
     assert received_bytes(received) == SPECIAL.encode()
-
-
-def session_processes() -> dict[int, str]:
-    """{pid: state} of every process in this container except the test runner itself."""
-    processes = {}
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit() and int(entry.name) != os.getpid():
-            try:
-                processes[int(entry.name)] = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
-            except OSError:
-                pass
-    return processes
 
 
 def test_private_desktop_leaves_no_process_behind(tmp_path):
