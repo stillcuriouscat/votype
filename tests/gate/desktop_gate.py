@@ -322,14 +322,17 @@ def sink_state() -> tuple[str, tuple[str, ...], str]:
 
 
 @contextmanager
-def speaker_at_full_volume():
+def speaker_at_full_volume(events: Path = HOST_EVENTS):
     """The default speaker at 100% and unmuted while the fixture plays, then exactly the previous
     volume and mute again, also on failure. The user decided this (voice_input-846.19 notes,
     "USER DECISION" 2026-10-02); it is the gate's only change to a host volume.
 
+    The state found is left in EVENTS as speaker-before, and speaker-restored once it is back: if
+    the container dies in between, scripts/pre-release-check restores that state, and only then.
     Yields {"before": state}; on exit it also holds "restored", the state read back after the restore."""
     before = sink_state()
     sink, volumes, mute = before
+    (events / "speaker-before").write_text(f"{sink}\t{' '.join(volumes)}\t{mute}\n")
     speaker = {"before": before}
     try:
         pactl("set-sink-mute", sink, "0")
@@ -340,6 +343,8 @@ def speaker_at_full_volume():
         pactl("set-sink-mute", sink, "1" if mute == "yes" else "0")
         wait(lambda: sink_state() == before, RESTORE_TIMEOUT_S, 0.1)
         speaker["restored"] = sink_state()
+        if speaker["restored"] == before:
+            (events / "speaker-restored").touch()
 
 
 def pcm_rms(pcm: bytes) -> int:

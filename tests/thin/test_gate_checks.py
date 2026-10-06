@@ -173,3 +173,74 @@ def wait_until(predicate, timeout_s: float = 10) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+
+# --- the speaker is the user's: the check undoes only its own change (2026-10-06) ----------------
+# Regression: every full check of 2026-10-05/06 ended with "speaker was 55048 / 15728 at the end;
+# restored to 51116": the user had changed their volume during the run, and the host put back what
+# it had seen minutes before the smoke.
+
+SINK = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+FAKE_PULSE = REPO_ROOT / "tests" / "thin" / "fake_bin" / "pulse"
+INSTALL_STEP_SNAPSHOT = f"{SINK}\t51116 51116\tno"  # the speaker when the install step began
+
+
+@pytest.fixture
+def speaker(tmp_path, path_with, monkeypatch):
+    """The host speaker as tests/thin/fake_bin/pulse/pactl; returns (set_volume, volume)."""
+    state = tmp_path / "pactl.json"
+    monkeypatch.setenv("VOTYPE_FAKE_PACTL_STATE", str(state))
+    monkeypatch.setenv("VOTYPE_FAKE_PACTL_LOG", str(tmp_path / "pactl.jsonl"))
+    path_with(FAKE_PULSE)
+
+    def set_volume(volume: str) -> None:
+        state.write_text(json.dumps({"sink": SINK, "volumes": [volume, volume], "mute": "no"}))
+
+    return set_volume, lambda: json.loads(state.read_text())["volumes"][0]
+
+
+def host_restore(events: Path) -> None:
+    """restore_speaker of scripts/pre-release-check, as it runs when the gate container is removed."""
+    script = (f'source <(sed \'$d\' {REPO_ROOT / "scripts" / "pre-release-check"}); '
+              f'HOST_EVENTS={events}; SPEAKER="$SNAPSHOT"; restore_speaker')
+    subprocess.run(["/bin/bash", "-c", script], check=True, timeout=30,
+                   env={**os.environ, "SNAPSHOT": INSTALL_STEP_SNAPSHOT,
+                        "PATH": f"{FAKE_PULSE}:{os.environ['PATH']}:/usr/local/bin:/usr/bin:/bin"})
+
+
+@pytest.fixture
+def events(tmp_path) -> Path:
+    path = tmp_path / "events"
+    path.mkdir()
+    return path
+
+
+def test_the_host_keeps_a_volume_the_user_changed_before_the_smoke(speaker, events):
+    set_volume, volume = speaker
+    set_volume("15728")  # the user turned it down while the check ran
+
+    with desktop_gate.speaker_at_full_volume(events):
+        assert volume() == "65536"
+    host_restore(events)
+
+    assert volume() == "15728"
+
+
+def test_the_host_restores_the_speaker_when_the_gate_died_while_it_was_raised(speaker, events):
+    set_volume, volume = speaker
+    set_volume("15728")
+    raised = desktop_gate.speaker_at_full_volume(events)
+    raised.__enter__()  # the container is gone before its own restore
+
+    host_restore(events)
+
+    assert volume() == "15728"
+
+
+def test_the_host_leaves_the_speaker_alone_when_the_gate_never_raised_it(speaker, events):
+    set_volume, volume = speaker
+    set_volume("15728")
+
+    host_restore(events)
+
+    assert volume() == "15728"

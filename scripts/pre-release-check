@@ -110,7 +110,6 @@ gate_image() {
 GATE_ID=""
 SIDECAR_ID=""
 SERVICES_VOLUME=""
-SPEAKER=""
 HOST_EVENTS=""  # the gate drops event files here; tests/gate/host_notify.py shows them on the desktop
 RELAY_PID=""
 
@@ -123,16 +122,18 @@ speaker_state() {
 }
 
 # The smoke Recording raises the speaker to 100% and restores it itself (voice_input-846.19 notes,
-# "USER DECISION" 2026-10-02). If the container dies before it could, restore it from here.
+# "USER DECISION" 2026-10-02), leaving the state it found as speaker-before in the event directory
+# and speaker-restored once it is back. Only if the container died in between is that state
+# restored from here: any other change is the user's own (2026-10-05/06 the user changed the volume
+# during the run, and an older snapshot of it overrode that).
 restore_speaker() {
-    local sink volumes mute found
-    found="$(speaker_state)"
-    [ -n "$SPEAKER" ] && [ "$found" != "$SPEAKER" ] || return 0
-    IFS=$'\t' read -r sink volumes mute <<<"$SPEAKER"
+    local before="$HOST_EVENTS/speaker-before" sink volumes mute
+    [ -n "$HOST_EVENTS" ] && [ -f "$before" ] && [ ! -e "$HOST_EVENTS/speaker-restored" ] || return 0
+    IFS=$'\t' read -r sink volumes mute < "$before"
     # shellcheck disable=SC2086 # one raw volume per channel
     pactl set-sink-volume "$sink" $volumes
     pactl set-sink-mute "$sink" "$([ "$mute" = yes ] && echo 1 || echo 0)"
-    echo "speaker was $found at the end; restored to $SPEAKER, now $(speaker_state)"
+    echo "the gate stopped with the speaker raised; restored it to $(cat "$before"), now $(speaker_state)"
 }
 
 remove_containers() {
@@ -143,7 +144,6 @@ remove_containers() {
     [ -n "$RELAY_PID" ] && kill "$RELAY_PID" 2>/dev/null && wait "$RELAY_PID" 2>/dev/null || true
     RELAY_PID=""
     restore_speaker
-    SPEAKER=""
 }
 
 # The user pauses their own audio only while the smoke needs the speaker (user, 2026-10-06): the gate
@@ -231,7 +231,6 @@ install_test() {
         || die "no reference text for $(basename "$FIXTURE") in $REPLAY (set VOTYPE_GATE_REPLAY)"
     [ -S "$HOST_RUNTIME/pulse/native" ] && [ -S "$HOST_RUNTIME/pipewire-0" ] || die "no host audio sockets in $HOST_RUNTIME"
     image="$(gate_image)"
-    SPEAKER="$(speaker_state)"
     trap remove_containers EXIT
     start_notification_relay "$out.events"
     start_gate_container "$image" "$deb" "$production"
