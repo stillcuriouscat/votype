@@ -175,6 +175,16 @@ def notifications(monkeypatch) -> list:
     return sent
 
 
+@pytest.fixture(autouse=True)
+def no_session_bus(monkeypatch):
+    """A session bus address nobody listens on: a real notify-send (the CLI's own notifier) fails at once.
+
+    With no address at all, libdbus autolaunches a bus (a dbus-daemon left running when DISPLAY is set)
+    and GLib creates $HOME/.cache. Tests that want notifications start a real bus (real_session.py).
+    """
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/votype-test-no-session-bus")
+
+
 @pytest.fixture
 def closed_port_url() -> str:
     """Base URL of a local port nobody listens on (connection refused)."""
