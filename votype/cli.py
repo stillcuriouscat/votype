@@ -67,7 +67,7 @@ def _add_settings(subparsers: argparse._SubParsersAction) -> None:
     set_parser = actions.add_parser(
         "set", help="change one setting; every service that is on is checked first and nothing is saved "
                     "unless all pass (URLs: http(s)://host[:port][/path]; *-state and polish: on|off; "
-                    "single-asr: primary-asr|secondary-asr)")
+                    "single-asr: primary-asr|secondary-asr; the timeouts: seconds, \"\" = the default)")
     set_parser.add_argument("key", choices=settings.KEYS)
     set_parser.add_argument("value")
     _add_api_key_file(set_parser)
@@ -101,7 +101,10 @@ def _run_settings_show(_args: argparse.Namespace, config_root: config.ConfigRoot
 def _run_settings_set(args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
     new = settings.with_value(settings.load(config_root), args.key, args.value)
     updated = checks.save_checked(config_root, new, api_key_file=args.api_key_file)
-    print(f"{args.key} = {updated.get(args.key)}")
+    value = updated.get(args.key)
+    if not value and args.key in settings.TIMEOUT_KEYS:
+        value = f"{settings.seconds_text(settings.default_seconds()[args.key])} (default)"
+    print(f"{args.key} = {value}")
     return 0
 
 

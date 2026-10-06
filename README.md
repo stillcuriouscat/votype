@@ -64,12 +64,13 @@ python -m votype settings models   # list the models the Polishing endpoint offe
 python -m votype settings page     # address of the daemon's settings page (the tray's "Settings...")
 python -m votype settings set polish off              # Polish off: one ASR service, no Polishing endpoint
 python -m votype settings set single-asr secondary-asr
+python -m votype settings set polish-timeout-s 45      # seconds; "" = back to the default
 python -m votype settings asr      # list the ASR services by the model they report (* = Single ASR)
 ```
 
 The daemon binds Super+R to `/usr/bin/votype toggle` itself on every start (see [Install and upgrade](#install-and-upgrade)), wherever its code lives. Until Setup has stored the primary ASR service, the daemon still runs but the hotkey only shows the notification "Votype is not set up: run `votype setup` first." and records nothing.
 
-Setting keys are `primary-asr`, `secondary-asr`, `secondary-asr-state`, `polishing-endpoint`, `polish` (the Polishing endpoint's `on`/`off`), `polishing-model`, `api-key-file`, `phoneme-service`, `phoneme-service-state` and `single-asr`; changes apply to the next Recording without restarting the daemon.
+Setting keys are `primary-asr`, `secondary-asr`, `secondary-asr-state`, `polishing-endpoint`, `polish` (the Polishing endpoint's `on`/`off`), `polishing-model`, `api-key-file`, `phoneme-service`, `phoneme-service-state`, `single-asr` and the timeouts in seconds `asr-timeout-s` (default 30), `asr-timeout-s-per-audio-s` (0.3), `polish-timeout-s` (30), `long-polish-base-s` (60) and `long-polish-s-per-char` (0.03); changes apply to the next Recording without restarting the daemon. A timeout with no row has its default (`settings show` lists only stored timeouts; `settings set <timeout> ""` removes one); Setup does not ask about them.
 
 **Settings page**: the daemon serves a page on `127.0.0.1` at a random port; the tray's "Settings..." opens it in the default browser. It shows and edits exactly what `settings.db` holds; Save runs the checks above, and only Save saves. Every request needs the random token in the page address (and the API also needs it in a header), and the Host header must name the page, so other websites cannot read or change the settings.
 

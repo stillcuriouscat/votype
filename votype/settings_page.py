@@ -100,6 +100,8 @@ def current_message(current: settings.Settings) -> str:
 def current_rows(root: ConfigRoot) -> dict:
     current = settings.load(root)
     return {"configured": current is not None, "rows": EMPTY_ROWS if current is None else current.as_rows(),
+            "timeout_defaults": {key: settings.seconds_text(seconds)
+                                 for key, seconds in settings.default_seconds().items()},
             "loading_message": LOADING_MESSAGE,
             "current_message": "" if current is None else current_message(current)}
 

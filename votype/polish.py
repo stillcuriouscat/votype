@@ -6,6 +6,8 @@ from importlib import resources
 
 from votype.http_client import ServiceError, post
 
+# The defaults of the settings polish-timeout-s, long-polish-base-s and long-polish-s-per-char (R9),
+# read when a request is sent.
 POLISH_TIMEOUT_S = 30.0  # a Recording that needed no cutting
 LONG_POLISH_BASE_S = 60.0  # a long Recording's Polish: this + LONG_POLISH_S_PER_CHAR per primary character
 LONG_POLISH_S_PER_CHAR = 0.03
@@ -19,6 +21,9 @@ class PolishingSettings:
     model: str
     api_key: str = field(repr=False)
     api_key_error: str = ""  # why the key file could not be used; Polish then fails without a request
+    timeout_s: float | None = None  # None: POLISH_TIMEOUT_S
+    long_base_s: float | None = None  # None: LONG_POLISH_BASE_S
+    long_s_per_char: float | None = None  # None: LONG_POLISH_S_PER_CHAR
 
 
 @dataclass(frozen=True)
@@ -58,7 +63,8 @@ def user_message(transcript: Transcript) -> str:
     return message
 
 
-def long_polish_timeout_s(transcript: Transcript) -> float:
+def long_polish_timeout_s(transcript: Transcript, base_s: float | None = None,
+                          s_per_char: float | None = None) -> float:
     """The Polish timeout for a long Recording's whole Transcript: it grows with the text.
 
     Measured 2026-10-05, one request for the whole text (gpt-5.6-terra, finish_reason "stop", no
@@ -66,14 +72,16 @@ def long_polish_timeout_s(transcript: Transcript) -> float:
     in 214.2 s, i.e. about 24 s + 11 ms per character. The timeout is about 2.6x that at every
     length (101 s, 324 s, 582 s), as the same request can take twice as long when the endpoint is busy.
     """
-    return LONG_POLISH_BASE_S + LONG_POLISH_S_PER_CHAR * len(transcript.primary)
+    base_s = LONG_POLISH_BASE_S if base_s is None else base_s
+    s_per_char = LONG_POLISH_S_PER_CHAR if s_per_char is None else s_per_char
+    return base_s + s_per_char * len(transcript.primary)
 
 
 def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcript,
            timeout_s: float | None = None) -> str:
     """Return the final text; raise PolishError on any failure, including empty output and the length guard.
 
-    `timeout_s` defaults to POLISH_TIMEOUT_S.
+    `timeout_s` defaults to the settings' timeout, else POLISH_TIMEOUT_S.
     """
     if settings.api_key_error:
         raise PolishError(settings.api_key_error)
@@ -88,9 +96,10 @@ def polish(settings: PolishingSettings, system_prompt: str, transcript: Transcri
     }
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {settings.api_key}"}
     url = f"{settings.endpoint.rstrip('/')}/chat/completions"
+    if timeout_s is None:
+        timeout_s = POLISH_TIMEOUT_S if settings.timeout_s is None else settings.timeout_s
     try:
-        reply = post(SERVICE_NAME, url, json.dumps(payload).encode(), headers,
-                     POLISH_TIMEOUT_S if timeout_s is None else timeout_s)
+        reply = post(SERVICE_NAME, url, json.dumps(payload).encode(), headers, timeout_s)
     except ServiceError as exc:
         raise PolishError(exc.reason) from exc
     try:

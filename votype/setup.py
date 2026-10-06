@@ -7,6 +7,9 @@ used unless the user accepts it. Each service is checked right after it is enter
   - any other service: an empty answer leaves it off; on failure the user turns it off
     or enters the URL again.
 Nothing is saved until the end, and then everything is saved at once.
+
+The timeouts are not asked (R9): a first Setup stores none, so their defaults apply, and a
+later Setup keeps the stored ones.
 """
 
 import readline
@@ -198,6 +201,7 @@ def ask_all(stored: Settings | None) -> Settings:
         single = ask_single_asr(stored)
     else:
         single = settings.PRIMARY_ASR
+    kept = stored or Settings(primary_asr="")  # the timeouts are not asked: keep them
     return Settings(
         primary_asr=primary,
         secondary_asr=secondary.url, secondary_asr_on=secondary.on,
@@ -205,6 +209,9 @@ def ask_all(stored: Settings | None) -> Settings:
         polishing_model=polishing.model, api_key_file=polishing.api_key_file,
         phoneme_service=phoneme.url, phoneme_service_on=phoneme.on,
         single_asr=single,
+        asr_timeout_s=kept.asr_timeout_s, asr_timeout_s_per_audio_s=kept.asr_timeout_s_per_audio_s,
+        polish_timeout_s=kept.polish_timeout_s, long_polish_base_s=kept.long_polish_base_s,
+        long_polish_s_per_char=kept.long_polish_s_per_char,
     )
 
 

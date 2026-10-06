@@ -63,11 +63,11 @@ An optional external service, reached by base URL, that turns a Recording into I
 _Avoid_: ZIPA (the model it runs), phone recognizer, G2P
 
 **Settings**:
-Everything the user configures: the base URL and on/off state of each ASR service, the Polishing endpoint and the Phoneme service, the Polishing model and the API key file. Stored only in the settings database under the config root; the code holds no service addresses. A change is saved only after every service that is on passes its check; otherwise nothing is saved.
+Everything the user configures: the base URL and on/off state of each ASR service, the Polishing endpoint and the Phoneme service, the Polishing model, the API key file and the ASR and Polish timeouts. Stored only in the settings database under the config root; the code holds no service addresses (a timeout with no row has its built-in default). A change is saved only after every service that is on passes its check; otherwise nothing is saved.
 _Avoid_: config, preferences, defaults
 
 **Setup**:
-The first-run dialogue (`votype setup`) that fills empty Settings. The primary ASR service must pass its check or Setup fails; any other service may be left empty or, after a failed check, turned off at the user's choice.
+The first-run dialogue (`votype setup`) that fills empty Settings. The primary ASR service must pass its check or Setup fails; any other service may be left empty or, after a failed check, turned off at the user's choice. It does not ask about the timeouts.
 _Avoid_: install wizard, onboarding
 
 **Settings page**:

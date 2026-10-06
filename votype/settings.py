@@ -1,7 +1,9 @@
-"""User Settings: the services (base URL and on/off), the Polishing model, the API key file and the single ASR.
+"""User Settings: the services (base URL and on/off), the Polishing model, the API key file, the single ASR
+and the ASR and Polish timeouts.
 
 Stored only in SQLite under the config root; the code holds no service addresses and no
-default values. Nothing is configured until the primary ASR service's URL is stored
+default values, except for the timeouts: a timeout with no row is the module constant in
+votype.asr / votype.polish (R9). Nothing is configured until the primary ASR service's URL is stored
 (by `votype setup`). Every `load` reads the database afresh, so a change applies to the
 next Recording without restarting the daemon.
 
@@ -13,6 +15,7 @@ Schema rule (downgrade safety): only additive changes. A new setting is a new ro
 key/value table; unknown rows, columns and tables are ignored, never dropped or rewritten.
 """
 
+import math
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
@@ -21,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from votype import asr, polish
 from votype.config import ConfigRoot
 from votype.http_client import ServiceError, get
 from votype.polish import SERVICE_NAME as POLISHING_SERVICE_NAME
@@ -35,6 +39,13 @@ API_KEY_FILE = "api-key-file"
 PHONEME_SERVICE = "phoneme-service"
 PHONEME_SERVICE_STATE = "phoneme-service-state"
 SINGLE_ASR = "single-asr"
+ASR_TIMEOUT = "asr-timeout-s"
+ASR_TIMEOUT_PER_AUDIO = "asr-timeout-s-per-audio-s"
+POLISH_TIMEOUT = "polish-timeout-s"
+LONG_POLISH_BASE = "long-polish-base-s"
+LONG_POLISH_PER_CHAR = "long-polish-s-per-char"
+TIMEOUT_KEYS = (ASR_TIMEOUT, ASR_TIMEOUT_PER_AUDIO, POLISH_TIMEOUT, LONG_POLISH_BASE, LONG_POLISH_PER_CHAR)
+RATE_KEYS = (ASR_TIMEOUT_PER_AUDIO, LONG_POLISH_PER_CHAR)  # seconds per unit: 0 is allowed
 ON = "on"
 OFF = "off"
 ASR_KEYS = (PRIMARY_ASR, SECONDARY_ASR)
@@ -43,7 +54,7 @@ URL_KEYS = (PRIMARY_ASR, SECONDARY_ASR, POLISHING_ENDPOINT, PHONEME_SERVICE)
 SWITCHES = {SECONDARY_ASR: SECONDARY_ASR_STATE, POLISHING_ENDPOINT: POLISH, PHONEME_SERVICE: PHONEME_SERVICE_STATE}
 SWITCH_KEYS = tuple(SWITCHES.values())
 KEYS = (PRIMARY_ASR, SECONDARY_ASR, SECONDARY_ASR_STATE, POLISHING_ENDPOINT, POLISH, POLISHING_MODEL,
-        API_KEY_FILE, PHONEME_SERVICE, PHONEME_SERVICE_STATE, SINGLE_ASR)
+        API_KEY_FILE, PHONEME_SERVICE, PHONEME_SERVICE_STATE, SINGLE_ASR, *TIMEOUT_KEYS)
 SERVICE_NAMES = {
     PRIMARY_ASR: "primary ASR service",
     SECONDARY_ASR: "secondary ASR service",
@@ -63,7 +74,8 @@ _SCHEMA = (
 
 @dataclass(frozen=True)
 class Settings:
-    """Exactly what settings.db holds. An empty string is a setting that is not set."""
+    """Exactly what settings.db holds. An empty string is a setting that is not set; a timeout that is
+    None has no row, and its default applies."""
 
     primary_asr: str
     secondary_asr: str = ""
@@ -75,20 +87,28 @@ class Settings:
     phoneme_service: str = ""
     phoneme_service_on: bool = False
     single_asr: str = PRIMARY_ASR  # the ASR service (a key of ASR_KEYS) used alone when Polish is off
+    asr_timeout_s: float | None = None
+    asr_timeout_s_per_audio_s: float | None = None
+    polish_timeout_s: float | None = None
+    long_polish_base_s: float | None = None
+    long_polish_s_per_char: float | None = None
 
     def get(self, key: str) -> str:
-        """The stored text of one row ("on"/"off" for the switches)."""
+        """The stored text of one row ("on"/"off" for the switches, "" for a timeout with no row)."""
         value = getattr(self, _FIELDS[key])
         if isinstance(value, bool):
             return ON if value else OFF
-        return value
+        if isinstance(value, (int, float)):
+            return seconds_text(float(value))
+        return "" if value is None else value
 
     def is_on(self, service: str) -> bool:
         """Whether a service (a key of URL_KEYS) is on."""
         return service == PRIMARY_ASR or self.get(SWITCHES[service]) == ON
 
     def as_rows(self) -> dict[str, str]:
-        return {key: self.get(key) for key in KEYS}
+        """Every setting's text; a timeout with no row is left out (its default applies)."""
+        return {key: self.get(key) for key in KEYS if key not in TIMEOUT_KEYS or self.get(key)}
 
 
 _FIELDS = dict(zip(KEYS, (f.name for f in fields(Settings)), strict=True))
@@ -136,6 +156,34 @@ def validate_choice(key: str, value: str) -> str:
     return value
 
 
+def seconds_text(seconds: float) -> str:
+    """A timeout as stored and shown: 30.0 -> "30", 0.03 -> "0.03"."""
+    return repr(seconds).removesuffix(".0")
+
+
+def validate_seconds(key: str, text: str) -> float | None:
+    """The timeout `text` means for `key`: None when empty (the default), else a finite number of seconds,
+    greater than 0 (0 or more for RATE_KEYS); raise InvalidSettingError otherwise."""
+    if not text.strip():
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = math.nan
+    rate = key in RATE_KEYS
+    if not math.isfinite(seconds) or seconds < 0 or (seconds == 0 and not rate):
+        expected = "a number of seconds, 0 or more" if rate else "a number of seconds greater than 0"
+        raise InvalidSettingError(f"invalid {key} {text!r} (expected {expected})")
+    return seconds
+
+
+def default_seconds() -> dict[str, float]:
+    """The timeout each timeout setting falls back to when it has no row."""
+    return {ASR_TIMEOUT: asr.ASR_TIMEOUT_S, ASR_TIMEOUT_PER_AUDIO: asr.ASR_TIMEOUT_S_PER_AUDIO_S,
+            POLISH_TIMEOUT: polish.POLISH_TIMEOUT_S, LONG_POLISH_BASE: polish.LONG_POLISH_BASE_S,
+            LONG_POLISH_PER_CHAR: polish.LONG_POLISH_S_PER_CHAR}
+
+
 def key_file_path(text: str) -> str:
     """The API key file as stored: `~` expanded, absolute."""
     if not text.strip():
@@ -157,6 +205,8 @@ def with_value(current: Settings | None, key: str, value: str) -> Settings:
         stored = validate_choice(key, value)
     elif key == API_KEY_FILE:
         stored = key_file_path(value)
+    elif key in TIMEOUT_KEYS:
+        stored = validate_seconds(key, value)
     else:
         stored = value
     if current is None:
@@ -235,7 +285,12 @@ def load(root: ConfigRoot) -> Settings | None:
     if rows.get(SINGLE_ASR) not in ASR_KEYS:
         rows.pop(SINGLE_ASR, None)
     stored = {_FIELDS[key]: (value == ON if key in SWITCH_KEYS else value)
-              for key, value in rows.items() if key in _FIELDS}
+              for key, value in rows.items() if key in _FIELDS and key not in TIMEOUT_KEYS}
+    for key in TIMEOUT_KEYS:
+        try:
+            stored[_FIELDS[key]] = validate_seconds(key, rows.get(key, ""))
+        except InvalidSettingError:
+            pass  # a row no version could have written: its default applies
     return Settings(**stored)
 
 
@@ -249,7 +304,8 @@ def set_aside_damaged(root: ConfigRoot) -> Path:
 def save(root: ConfigRoot, new: Settings) -> Settings:
     """Store all of `new` in one transaction, unchecked. Change paths use checks.save_checked instead.
 
-    A text setting that is empty is not set: its row is removed. Rows of other versions stay.
+    A text setting that is empty, or a timeout that is None, is not set: its row is removed. Rows of
+    other versions stay.
     """
     root.path.mkdir(parents=True, exist_ok=True)
     now = datetime.now().isoformat(timespec="seconds")
@@ -258,7 +314,8 @@ def save(root: ConfigRoot, new: Settings) -> Settings:
         db.execute(_SCHEMA)
         db.execute("BEGIN IMMEDIATE")
         try:
-            for key, value in rows.items():
+            for key in KEYS:
+                value = rows.get(key, "")
                 if value:
                     db.execute(
                         "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
