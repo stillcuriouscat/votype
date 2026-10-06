@@ -17,6 +17,7 @@ from pathlib import Path
 TITLE = "Votype 发布前检查"
 MESSAGES = {  # event file name -> (urgency, text)
     "speaker-needed": ("critical", "现在要用音箱放一段录音（约 1 分钟），请暂停视频/音乐"),
+    "speaker-muted": ("critical", "音箱是静音的，要放一段录音（约 1 分钟），请取消静音，并暂停视频/音乐"),
     "speaker-done": ("normal", "放完了，可以继续"),
 }
 POLL_S = 0.5

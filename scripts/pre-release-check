@@ -25,9 +25,10 @@
 #      `sudo dpkg -i DEB` upgrades it (new daemon process, new version, hotkey kept); lintian; the
 #      whole desktop series on the installed system (tray, Super+R with one real Recording played
 #      through the speakers: a desktop notification first asks the user to pause their audio for
-#      about a minute and the check waits until the speaker is silent, a second one says when it is
-#      over; settings page, notifications, recorder failures, paste into a GTK
-#      window and into Google Chrome); `dpkg -r`, `dpkg -P`, a fresh install, and the downgrade to the
+#      about a minute, or to unmute the speaker if it is muted (the check never unmutes it), and the
+#      check waits until the speaker is unmuted and silent, a second one says when it is over;
+#      settings page, notifications, recorder failures, paste into a GTK window and into Google
+#      Chrome); `dpkg -r`, `dpkg -P`, a fresh install, and the downgrade to the
 #      Production .deb with `sudo dpkg -i` (its daemon runs; Settings and Training data survive)
 #   8. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
 #   9. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
@@ -39,9 +40,10 @@
 # the fixture's ref), VOTYPE_GATE_PLAY_VOLUME (its paplay stream volume, default 65536 = 100%),
 # VOTYPE_ASR_CONTRACT_FIXTURES (manifest.json and the Recordings of step 3), VOTYPE_LONG_FIXTURES
 # (the directory of step 4's 37 s and 187 s WAVs), VOTYPE_PHONEME_FIXTURE (the Recording of step 6),
-# VOTYPE_RELEASES_DIR. The only host volume change: the default speaker is at 100% and unmuted while
-# the fixture plays, then its exact volume and mute are restored (voice_input-846.19 notes, "USER
-# DECISION" 2026-10-02).
+# VOTYPE_RELEASES_DIR. The only host volume change: the default speaker is at 100% while the fixture
+# plays, then its exact volume is restored (voice_input-846.19 notes, "USER DECISION" 2026-10-02).
+# A muted speaker is never unmuted: the user is asked to unmute it, and the fixture plays at their
+# volume (user decision 2026-10-06).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -127,12 +129,11 @@ speaker_state() {
 # restored from here: any other change is the user's own (2026-10-05/06 the user changed the volume
 # during the run, and an older snapshot of it overrode that).
 restore_speaker() {
-    local before="$HOST_EVENTS/speaker-before" sink volumes mute
+    local before="$HOST_EVENTS/speaker-before" sink volumes _mute
     [ -n "$HOST_EVENTS" ] && [ -f "$before" ] && [ ! -e "$HOST_EVENTS/speaker-restored" ] || return 0
-    IFS=$'\t' read -r sink volumes mute < "$before"
-    # shellcheck disable=SC2086 # one raw volume per channel
+    IFS=$'\t' read -r sink volumes _mute < "$before"
+    # shellcheck disable=SC2086 # one raw volume per channel; mute is the user's alone (2026-10-06)
     pactl set-sink-volume "$sink" $volumes
-    pactl set-sink-mute "$sink" "$([ "$mute" = yes ] && echo 1 || echo 0)"
     echo "the gate stopped with the speaker raised; restored it to $(cat "$before"), now $(speaker_state)"
 }
 
@@ -332,7 +333,7 @@ run_gate() {
 main() {
     local deb
     case "${1:-}" in
-        -h|--help) sed -n '2,40p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,/^[^#]/{/^#/p}' "${BASH_SOURCE[0]}"; exit 0 ;;  # the header comment
     esac
     [ "$#" -eq 1 ] || die "usage: scripts/pre-release-check DEB"
     deb="$(realpath "$1")"
