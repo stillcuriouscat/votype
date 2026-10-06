@@ -1,6 +1,6 @@
 """The Super+R hotkey: a GNOME custom keybinding that runs the installed `votype toggle`.
 
-The package never edits user configuration. The installed daemon adds the binding when it starts,
+The package never edits user configuration. The daemon adds the binding every time it starts,
 and only when the user has no custom keybinding for votype yet and Super+R is free; it never
 changes an existing binding (the user may have moved votype to another key on purpose).
 Settings are read and written with the `gsettings` command, so this needs no gi and no display.

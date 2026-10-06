@@ -728,7 +728,8 @@ def test_cli_status_and_toggle(start_daemon, capsys):
     assert "Daemon: idle" in status_out
     assert f"Daemon version: {__version__}\n" in status_out
     assert "Polishing model: test-model" in status_out
-    assert "channel=development" in status_out
+    assert status_out.splitlines()[0] == (f"root={under_test.root} "
+                                          f"socket={daemon.printable_socket_name(under_test.root)}")
     assert "recording" in toggle_out.lower()
     assert under_test.status() == "recording"
 

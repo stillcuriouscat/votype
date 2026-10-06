@@ -340,3 +340,16 @@ def test_the_host_never_touches_mute_when_it_restores_the_volume(speaker, events
 
     assert pactl_calls(tmp_path, "set-sink-mute") == []
     assert volume() == "15728"
+
+
+@pytest.mark.parametrize("line, production", [
+    ("root={root} channel=production socket=@votype-0123456789abcdef", True),  # releases before 2026-10-06
+    ("root={root} socket=@votype-0123456789abcdef", True),
+    ("root={root} channel=development socket=@votype-0123456789abcdef", False),
+    ("root={root}-old socket=@votype-0123456789abcdef", False),
+])
+def test_downgrade_accepts_the_status_line_of_any_production_release(line, production):
+    """The rollback installs the Production .deb, which may predate the one run mode (no channel field)."""
+    first = line.format(root=desktop_gate.PROD_ROOT)
+
+    assert (desktop_gate.PRODUCTION_STATUS_LINE.match(first) is not None) is production

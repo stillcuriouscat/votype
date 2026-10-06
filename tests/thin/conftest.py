@@ -24,7 +24,7 @@ from typing import Callable
 
 import pytest
 
-from votype import settings
+from votype import daemon, settings
 from votype.config import ConfigRoot
 
 SAMPLE_RATE = 16000
@@ -213,6 +213,66 @@ def hung_daemon():
         if process.poll() is None:
             process.kill()
         process.communicate(timeout=10)
+
+
+@pytest.fixture
+def source_daemon():
+    """Factory: source_daemon(root) -> `python -m votype --root ROOT daemon --no-tray` run from this checkout
+    with the test's environment, once it answers. The real CLI daemon, not the test harness."""
+    processes = []
+    repo_root = Path(__file__).resolve().parents[2]
+
+    def start(root: Path) -> subprocess.Popen:
+        process = subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), "daemon", "--no-tray"],
+                                   cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True)
+        processes.append(process)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                daemon.send_command(root, "status")
+                return process
+            except (daemon.DaemonNotRunning, daemon.DaemonNotResponding):
+                assert process.poll() is None, process.communicate(timeout=10)[1]
+                time.sleep(0.05)
+        raise AssertionError(f"the daemon on {root} did not answer within 20 s")
+
+    yield start
+    for process in processes:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=10)
+
+
+@pytest.fixture
+def systemctl_log(tmp_path, monkeypatch, path_with) -> Path:
+    """The fake systemctl first on PATH; returns the file its calls go to."""
+    log = tmp_path / "systemctl.jsonl"
+    monkeypatch.setenv("VOTYPE_FAKE_SYSTEMCTL_LOG", str(log))
+    path_with(Path(__file__).resolve().parent / "fake_bin" / "systemd")
+    return log
+
+
+SYSTEMD_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/votype.service\n"
+
+
+@pytest.fixture
+def systemd_runs(tmp_path, monkeypatch):
+    """systemd_runs(pid): from now on votype reads that process's cgroup as the one of votype.service, as
+    /proc/<pid>/cgroup shows it for the daemon systemd started (Ubuntu 24.04, cgroup v2). Other processes
+    then have no cgroup file, as if they had exited."""
+    proc = tmp_path / "proc"
+    monkeypatch.setattr(daemon, "PROC_DIR", proc)
+
+    def mark(pid: int) -> None:
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "cgroup").write_text(SYSTEMD_CGROUP)
+
+    return mark
 
 
 @pytest.fixture
