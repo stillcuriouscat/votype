@@ -4,7 +4,9 @@ imports votype (tests/blackbox/test_no_votype_import.py)."""
 import pytest
 
 from tests import votype_cmd
+from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
 from tests.fake_http import closed_port_url, fake_service, held_service  # noqa: F401 - fixtures
+from tests.real_session import real_desktop  # noqa: F401 - fixture
 
 
 @pytest.fixture(scope="session", autouse=True)
