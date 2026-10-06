@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply, tone, write_wav
-from tests.thin.real_session import real_session, session_processes, wait_for
+from tests.real_session import real_session, session_processes, wait_for
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
@@ -33,9 +33,8 @@ SETTLE_TIMEOUT_S = 15.0
 
 
 @pytest.fixture
-def session(tmp_path):
-    with real_session(tmp_path / "session") as started:
-        yield started
+def session(real_desktop):
+    return real_desktop
 
 
 @pytest.fixture

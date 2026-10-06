@@ -24,6 +24,7 @@ from typing import Callable
 
 import pytest
 
+from tests.real_session import real_desktop  # noqa: F401 - fixture: a RealSession
 from votype import daemon, settings
 from votype.config import ConfigRoot
 

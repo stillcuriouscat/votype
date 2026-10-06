@@ -1,7 +1,10 @@
 """A private desktop session made of the real tools votype talks to, for black-box tests.
 
-    with real_session(tmp_path / "session") as session:
-        subprocess.run([...votype...], env=session.env)
+    def test_x(real_desktop):          # the shared fixture: one RealSession per test
+        subprocess.run([...votype...], env=real_desktop.env)
+
+    with real_session(tmp_path / "session") as session:   # or started by hand
+        ...
 
 One session is:
   - Xvfb (a private X display) with metacity (for _NET_ACTIVE_WINDOW), so the real xdotool, xclip
@@ -25,6 +28,8 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import pytest
 
 STARTUP_TIMEOUT_S = 10.0
 MIC_SOURCE = "votype-test-mic"  # the default source: what votype records
@@ -216,3 +221,10 @@ def real_session(home: Path):
     finally:
         for process in reversed(session.processes):
             stop_process_group(process)
+
+
+@pytest.fixture
+def real_desktop(tmp_path):
+    """A RealSession for this test, under tmp_path/session; stopped afterwards."""
+    with real_session(tmp_path / "session") as session:
+        yield session

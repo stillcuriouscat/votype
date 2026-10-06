@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.real_session import session_processes, stop_process_group, wait_for, x
+from tests.real_session import session_processes, stop_process_group, wait_for, x
 from votype.desktop import TERMINAL_WM_CLASSES, TypingError, XdotoolTyper
 
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
