@@ -286,3 +286,39 @@ def test_slow_model_list_does_not_block_the_daemon(fake_service, tmp_path):
     finally:
         harness.terminate()
         harness.wait(timeout=10)
+
+
+# --- the timeouts (R9; the fields in a real browser: tests/features/settings_page.feature) ----------
+
+
+TIMEOUT_DEFAULTS = {"asr-timeout-s": "30", "asr-timeout-s-per-audio-s": "0.3", "polish-timeout-s": "30",
+                    "long-polish-base-s": "60", "long-polish-s-per-char": "0.03"}
+
+
+def test_settings_show_the_stored_timeouts_and_the_defaults(page, services, root):
+    store(root, replace(services, polish_timeout_s=12.5))
+
+    reply = json.loads(request(page, "GET", "/api/settings")[2])
+
+    assert reply["rows"]["polish-timeout-s"] == "12.5"
+    assert not (set(TIMEOUT_DEFAULTS) - {"polish-timeout-s"}) & set(reply["rows"])  # not stored: no row
+    assert reply["timeout_defaults"] == TIMEOUT_DEFAULTS
+
+
+def test_save_stores_timeouts_and_an_empty_one_has_no_row(page, services, root):
+    store(root, replace(services, polish_timeout_s=12.5))
+    rows = services.as_rows() | {"asr-timeout-s": "5", "long-polish-s-per-char": "0", "polish-timeout-s": ""}
+
+    reply = post_json(page, "/api/save", {"rows": rows})
+
+    assert reply["ok"], reply
+    assert reply["rows"] == services.as_rows() | {"asr-timeout-s": "5", "long-polish-s-per-char": "0"}
+    assert settings.load(root) == replace(services, asr_timeout_s=5.0, long_polish_s_per_char=0.0)
+
+
+def test_save_rejects_an_invalid_timeout(page, services, root):
+    reply = post_json(page, "/api/save", {"rows": services.as_rows() | {"long-polish-base-s": "0"}})
+
+    assert reply == {"ok": False,
+                     "errors": ["invalid long-polish-base-s '0' (expected a number of seconds greater than 0)"]}
+    assert settings.load(root) == services

@@ -501,6 +501,11 @@ def choose_secondary(world):
     world.page.select_option("#single-asr", settings.SECONDARY_ASR)
 
 
+@when(parsers.parse('用户在 "{field}" 一栏填 {value}'))
+def fill_field(world, field, value):
+    world.page.fill(f"#{field}", value)
+
+
 @when('用户在 "主语音识别服务" 一栏填上正常工作的主语音识别服务地址')
 def fill_primary(world):
     world.page.fill("#primary-asr", world.fakes[settings.PRIMARY_ASR].url)
@@ -638,6 +643,13 @@ def form_rows(page) -> dict:
 @then("网页上显示的设置和设置库里的一模一样")
 def page_matches_db(world):
     assert form_rows(world.page) == stored_rows(world)
+
+
+@then("超时的格子都是空的，灰字写着:")
+def timeout_placeholders(world, datatable):
+    for field, placeholder in table_rows(datatable):
+        expect(world.page.locator(f"#{field}")).to_have_value("")
+        expect(world.page.locator(f"#{field}")).to_have_attribute("placeholder", placeholder)
 
 
 @then("网页上显示三个服务的地址，开关都是打开的")

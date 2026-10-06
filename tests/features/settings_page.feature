@@ -145,3 +145,24 @@
     而且 用户点 "Save"
     那么 网页上的提示是 "Saved. Polish is off: the next Recording uses only primary-asr."
     而且 命令 votype settings show 显示 "polish = off"
+
+  场景: 超时没设过时格子是空的，灰字写着默认值；填一个新值并保存，设置库里就是新值
+    当 用户用浏览器打开设置网页
+    那么 超时的格子都是空的，灰字写着:
+      | 格子                      | 灰字           |
+      | asr-timeout-s             | 30 (default)   |
+      | asr-timeout-s-per-audio-s | 0.3 (default)  |
+      | polish-timeout-s          | 30 (default)   |
+      | long-polish-base-s        | 60 (default)   |
+      | long-polish-s-per-char    | 0.03 (default) |
+    当 用户在 "polish-timeout-s" 一栏填 45
+    而且 用户点 "Save"
+    那么 网页上的提示是 "Saved. The next Recording is polished with gpt-5.6-terra."
+    而且 命令 votype settings show 显示 "polish-timeout-s = 45"
+
+  场景: 超时填了不合法的值，什么都不保存，并写明原因
+    当 用户用浏览器打开设置网页
+    而且 用户在 "asr-timeout-s" 一栏填 0
+    而且 用户点 "Save"
+    那么 网页上的提示以 "Error:" 开头，并提到 "invalid asr-timeout-s '0' (expected a number of seconds greater than 0)"
+    而且 设置库没有变化

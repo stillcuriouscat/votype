@@ -103,6 +103,33 @@
     <p class="hint">When the Polishing endpoint is off, each Recording goes only to this ASR service.</p>
   </fieldset>
 
+  <fieldset>
+    <legend>Timeouts</legend>
+    <div class="service">
+      <div class="name"><label for="asr-timeout-s">ASR timeout (s)</label></div>
+      <input type="text" inputmode="decimal" id="asr-timeout-s" name="asr-timeout-s">
+    </div>
+    <div class="service">
+      <div class="name"><label for="asr-timeout-s-per-audio-s">ASR, per second of audio (s)</label></div>
+      <input type="text" inputmode="decimal" id="asr-timeout-s-per-audio-s" name="asr-timeout-s-per-audio-s">
+    </div>
+    <div class="service">
+      <div class="name"><label for="polish-timeout-s">Polish timeout (s)</label></div>
+      <input type="text" inputmode="decimal" id="polish-timeout-s" name="polish-timeout-s">
+    </div>
+    <div class="service">
+      <div class="name"><label for="long-polish-base-s">Long Recording Polish, base (s)</label></div>
+      <input type="text" inputmode="decimal" id="long-polish-base-s" name="long-polish-base-s">
+    </div>
+    <div class="service">
+      <div class="name"><label for="long-polish-s-per-char">Long Recording Polish, per character (s)</label></div>
+      <input type="text" inputmode="decimal" id="long-polish-s-per-char" name="long-polish-s-per-char">
+    </div>
+    <p class="hint">Empty = the default. An ASR or Phoneme service request waits the ASR timeout, or per second
+      of audio &times; the audio's length if that is longer. A Recording that was cut into pieces is polished
+      with base + per character &times; the length of its primary ASR text; any other with the Polish timeout.</p>
+  </fieldset>
+
   <div class="footer">
     <div class="actions">
       <button type="button" class="primary" id="save">Save</button>
@@ -114,7 +141,10 @@
 <script nonce="{{NONCE}}">
 "use strict";
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
-const TEXT_KEYS = ["primary-asr", "secondary-asr", "polishing-endpoint", "api-key-file", "phoneme-service"];
+const TIMEOUT_KEYS = ["asr-timeout-s", "asr-timeout-s-per-audio-s", "polish-timeout-s", "long-polish-base-s",
+                      "long-polish-s-per-char"];
+const TEXT_KEYS = ["primary-asr", "secondary-asr", "polishing-endpoint", "api-key-file", "phoneme-service",
+                   ...TIMEOUT_KEYS];
 const SWITCH_KEYS = ["secondary-asr-state", "polish", "phoneme-service-state"];
 const SERVICE_OF_SWITCH = { "secondary-asr-state": "secondary-asr", "polish": "polishing-endpoint",
                             "phoneme-service-state": "phoneme-service" };
@@ -276,6 +306,7 @@ async function start() {
   refreshState();
   try {
     const reply = await api("/api/settings");
+    for (const key of TIMEOUT_KEYS) $(key).placeholder = `${reply.timeout_defaults[key]} (default)`;
     show(reply.rows);
     say(reply.loading_message, "");
     await Promise.all([loadModels(), loadAsrChoices()]);
