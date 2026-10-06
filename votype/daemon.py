@@ -6,7 +6,7 @@ socket server and state machine run and are tested without a display.
 Single instance: the daemon binds an abstract Unix socket whose name derives from
 the config root. A second daemon on the same root fails to bind; the kernel drops
 the name the moment the daemon dies (even by SIGKILL), so it can restart at once.
-Different roots (Production, Development, each test) get different names.
+Different roots (the default root, a Candidate's, each test's) get different names.
 """
 
 import errno
@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Protocol
 
 from votype import __version__, pipeline, recordings, settings
-from votype.config import PACKAGE_DIR, PRODUCTION_CONFIG_ROOT, ConfigRoot
+from votype.config import DEFAULT_CONFIG_ROOT, PACKAGE_DIR, ConfigRoot
 from votype.recorder import RecorderError
 from votype.reporting import Reporter
 
@@ -45,6 +45,8 @@ ACCEPT_POLL_S = 0.2
 MAX_RECORDING_BYTES = 10 * 1024 ** 3
 MIN_WAV_BYTES = 44  # a WAV header with no audio
 SYSTEMD_UNIT = "votype"
+SYSTEMD_SERVICE = f"{SYSTEMD_UNIT}.service"
+PROC_DIR = Path("/proc")
 DAEMON_START_TIMEOUT_S = 30.0  # the old version's toggle waited as long for its daemon
 DAEMON_START_POLL_S = 0.2
 DAEMON_LOG_NAME = "daemon.log"
@@ -149,25 +151,53 @@ def pipeline_transcriber(root: ConfigRoot, api_key_file: Path | str | None, noti
 
 # --- starting a daemon (the hotkey with no daemon, or a hung one) -------------------
 
-def runs_under_systemd(root: ConfigRoot) -> bool:
-    """Whether this root's daemon is the systemd user unit: only the installed package's Production root."""
-    production = os.path.realpath(PRODUCTION_CONFIG_ROOT.expanduser())
-    return root.installed and os.path.realpath(root.path) == production
+# systemd and the daemon. The installed package's votype.service runs `votype daemon` on the default root.
+#   - A running (or hung) daemon is systemd's when its process is in votype.service's cgroup
+#     (managed_by_systemd); then `votype kill` stops the unit first and a hung one is restarted
+#     through the unit, so Restart= never fights us. Any other daemon gets SIGTERM / SIGKILL.
+#   - With no daemon running, systemd starts the daemon (and `votype kill` stops the unit, which may be
+#     about to restart a crashed one) when the root is the default root and votype.service is installed
+#     (systemd_starts). Otherwise the hotkey runs `votype --root ROOT daemon` itself.
+
+def managed_by_systemd(pid: int) -> bool:
+    """Whether the process runs in votype.service's cgroup, where systemd keeps the unit's processes.
+
+    /proc/PID/cgroup has one "ID:CONTROLLERS:PATH" line per hierarchy; for the unit's process the path ends
+    in the unit (cgroup v2: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/votype.service").
+    Not INVOCATION_ID: processes started from a unit's children (a terminal, its shells) inherit it.
+    """
+    try:
+        lines = (PROC_DIR / str(pid) / "cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    return any(line.split(":", 2)[-1].rsplit("/", 1)[-1] == SYSTEMD_SERVICE for line in lines)
+
+
+def systemd_starts(root: ConfigRoot) -> bool:
+    """Whether systemd starts this root's daemon: the default root, and votype.service is installed."""
+    if os.path.realpath(root.path) != os.path.realpath(DEFAULT_CONFIG_ROOT.expanduser()):
+        return False
+    try:
+        found = subprocess.run(["systemctl", "--user", "cat", SYSTEMD_SERVICE], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=CLIENT_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return found.returncode == 0
 
 
 def start_command(root: ConfigRoot) -> list[str]:
-    """How to start the daemon for this root: the systemd user unit for the installed package's Production
-    root (so systemd keeps managing it), `votype daemon` on the root for anything else."""
-    if runs_under_systemd(root):
+    """How to start the daemon for this root: the systemd user unit when systemd starts it (so systemd keeps
+    managing it), `votype daemon` on the root otherwise."""
+    if systemd_starts(root):
         return ["systemctl", "--user", "start", SYSTEMD_UNIT]
     return [sys.executable, "-m", "votype", "--root", str(root.path), "daemon"]
 
 
-def restart_commands(root: ConfigRoot) -> list[list[str]] | None:
-    """How to replace a daemon that does not answer. The systemd unit: kill its processes first (a hung daemon
-    may never finish a SIGTERM shutdown, and systemd would wait TimeoutStopSec, 90 s), then restart it.
-    None: kill the process holding the socket ourselves, then start_command."""
-    if not runs_under_systemd(root):
+def restart_commands(hung_pid: int | None) -> list[list[str]] | None:
+    """How to replace a daemon that does not answer. systemd's daemon: kill the unit's processes first (a hung
+    daemon may never finish a SIGTERM shutdown, and systemd would wait TimeoutStopSec, 90 s), then restart
+    the unit. None: kill the process holding the socket ourselves, then start_command."""
+    if hung_pid is None or not managed_by_systemd(hung_pid):
         return None
     return [["systemctl", "--user", "kill", "--signal=SIGKILL", SYSTEMD_UNIT],
             ["systemctl", "--user", "restart", SYSTEMD_UNIT]]
@@ -178,7 +208,7 @@ def restart_in_background(root: ConfigRoot, hung_pid: int | None, timeout_s: flo
 
     Raises DaemonStartFailed.
     """
-    commands = restart_commands(root)
+    commands = restart_commands(hung_pid)
     if commands is not None:
         kill, restart = commands
         subprocess.run(kill, stdin=subprocess.DEVNULL, capture_output=True, timeout=CLIENT_TIMEOUT_S, check=False)
@@ -211,7 +241,7 @@ def start_in_background(root: ConfigRoot, timeout_s: float = DAEMON_START_TIMEOU
     """
     argv = argv or start_command(root)
     log_path = root.path / DAEMON_LOG_NAME
-    where = f"`journalctl --user -u {SYSTEMD_UNIT}`" if runs_under_systemd(root) else str(log_path)
+    where = f"`journalctl --user -u {SYSTEMD_UNIT}`" if argv[0] == "systemctl" else str(log_path)
     # The package the hotkey's votype runs from, whatever the current directory.
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(
         filter(None, (str(PACKAGE_DIR.parent), os.environ.get("PYTHONPATH"))))}
@@ -404,7 +434,7 @@ class Daemon:
             "recorder_pid": active.pid if active else None,
             "polishing_model": model,
             "root": str(self.root.path),
-            "channel": self.root.channel,
+            "systemd_managed": managed_by_systemd(os.getpid()),
         }
 
     def settings_page(self) -> dict:
@@ -627,8 +657,7 @@ def serve(listener: socket.socket, core: Daemon, main_loop: Callable[[], None]) 
     stopping = threading.Event()
     server = threading.Thread(target=_accept_loop, args=(listener, core, stopping), name="server", daemon=True)
     server.start()
-    log.info("daemon ready: root=%s channel=%s socket=%s",
-             core.root.path, core.root.channel, printable_socket_name(core.root.path))
+    log.info("daemon ready: root=%s socket=%s", core.root.path, printable_socket_name(core.root.path))
     try:
         main_loop()
     finally:

@@ -124,7 +124,7 @@ The installed package the user runs daily through the hotkey, together with its 
 _Avoid_: live, prod daemon, deployed copy
 
 **Development**:
-The source checkout and anything run from it. Never touches Production.
+The source checkout and anything run from it. It runs exactly as the installed package does, on the same default config root (`~/.config/voice-input`); no code rule keeps it off Production. Tests stay off Production by running in the Docker sandbox or the gate container, or on a root of their own (`--root`, `$VOTYPE_ROOT`) (user decision 2026-10-06).
 _Avoid_: dev environment, workspace
 
 **Candidate**:

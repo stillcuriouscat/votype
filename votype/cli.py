@@ -143,7 +143,7 @@ def _add_daemon(subparsers: argparse._SubParsersAction) -> None:
         handler=_run_toggle)
     subparsers.add_parser("start", help="start a Recording").set_defaults(handler=_run_command)
     subparsers.add_parser("stop", help="stop the Recording and type the text").set_defaults(handler=_run_command)
-    subparsers.add_parser("kill", help="stop the daemon (the installed one through its systemd user service)"
+    subparsers.add_parser("kill", help="stop the daemon (systemd's: stops votype.service first)"
                           ).set_defaults(handler=_run_kill)
     subparsers.add_parser("status", help="show the daemon state and the Polishing model").set_defaults(
         handler=_run_status)
@@ -157,15 +157,14 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
     except daemon.DaemonAlreadyRunning as exc:
         print(f"votype: {exc}", file=sys.stderr)
         return 1
-    if config_root.installed:  # the hotkey runs /usr/bin/votype, so only the installed daemon may add it
-        logging.info(hotkey.ensure_toggle_hotkey())
+    logging.info(hotkey.ensure_toggle_hotkey())
     try:  # the daemon starts anyway: Super+R then says what is wrong
         if settings.load(config_root) is None:
             logging.warning(settings.SETUP_HINT)
     except sqlite3.Error as exc:
         logging.error("%s", exc)
     page = SettingsPage(config_root).start()
-    notifier = NotifySendNotifier(config_root.display_name)
+    notifier = NotifySendNotifier(config.PRODUCT_NAME)
     components = daemon.Components(
         recorder=SubprocessRecorder(),
         transcriber=daemon.pipeline_transcriber(config_root, args.api_key_file, notifier),
@@ -216,18 +215,21 @@ def _daemon_pid(config_root: config.ConfigRoot) -> int | None:
 
 
 def _run_kill(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    was_running = _daemon_pid(config_root) is not None
-    if daemon.runs_under_systemd(config_root):  # stop the unit first, or systemd may start the daemon again
+    """Stop systemd's unit first, or systemd may start the daemon again (see daemon.managed_by_systemd);
+    then SIGTERM whatever still holds the socket."""
+    pid = _daemon_pid(config_root)
+    stop_unit = daemon.managed_by_systemd(pid) if pid is not None else daemon.systemd_starts(config_root)
+    if stop_unit:
         subprocess.run(["systemctl", "--user", "stop", daemon.SYSTEMD_UNIT], check=False)
-    pid = _daemon_pid(config_root)  # still there: not installed, or started by hand
-    if pid is not None:
-        daemon.terminate(config_root.path, pid)
-    print("Daemon stopped" if was_running else "Daemon is not running")
+    still_running = _daemon_pid(config_root)  # started by hand, or the unit did not stop it
+    if still_running is not None:
+        daemon.terminate(config_root.path, still_running)
+    print("Daemon is not running" if pid is None else "Daemon stopped")
     return 0
 
 
 def _start_daemon_for_hotkey(config_root: config.ConfigRoot, hung: daemon.DaemonNotResponding | None = None) -> int:
-    notifier = NotifySendNotifier(config_root.display_name)
+    notifier = NotifySendNotifier(config.PRODUCT_NAME)
     try:
         if hung is None:
             notifier.notify("Starting service, please wait...\nRecording unavailable until startup completes")
@@ -247,8 +249,7 @@ def _start_daemon_for_hotkey(config_root: config.ConfigRoot, hung: daemon.Daemon
 
 
 def _run_status(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
-    print(f"root={config_root.path} channel={config_root.channel} "
-          f"socket={daemon.printable_socket_name(config_root.path)}")
+    print(f"root={config_root.path} socket={daemon.printable_socket_name(config_root.path)}")
     try:
         reply = daemon.send_command(config_root.path, "status")
     except daemon.DaemonNotRunning:
@@ -277,9 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="votype", description="Global voice typing for Linux.")
     parser.add_argument("--version", action="version", version=f"votype {__version__}")
     parser.add_argument("--root", type=Path, default=None,
-                        help=f"config root (default: ${config.CONFIG_ROOT_ENV}, else {config.PRODUCTION_CONFIG_ROOT} "
-                             f"when installed and {config.DEVELOPMENT_CONFIG_ROOT} otherwise; "
-                             f"a run that is not installed refuses the Production root)")
+                        help=f"config root (default: ${config.CONFIG_ROOT_ENV}, else {config.DEFAULT_CONFIG_ROOT})")
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_transcribe(subparsers)
     _add_setup(subparsers)
@@ -291,7 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        config_root = config.select_config_root(args.root)
+        config_root = config.ConfigRoot(config.resolve_config_root(args.root))
         return args.handler(args, config_root)
     except (ServiceError, OSError, ValueError, wave.Error, sqlite3.Error, daemon.DaemonNotRunning,
             daemon.DaemonNotResponding) as exc:

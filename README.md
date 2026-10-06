@@ -52,8 +52,8 @@ python -m votype daemon            # tray icon + daemon (one per config root); -
 python -m votype toggle            # start a Recording, or stop it and type the text
 python -m votype start             # start a Recording (refused while one runs)
 python -m votype stop              # stop the Recording and type the text
-python -m votype kill              # stop the daemon (installed: stops votype.service first)
-python -m votype status            # config root, channel, daemon state, Polishing model
+python -m votype kill              # stop the daemon (systemd's: stops votype.service first)
+python -m votype status            # config root, daemon state, Polishing model
 
 python -m votype transcribe recording.wav    # run the pipeline on a WAV file and print the text
 python -m votype settings show
@@ -67,7 +67,7 @@ python -m votype settings set single-asr secondary-asr
 python -m votype settings asr      # list the ASR services by the model they report (* = Single ASR)
 ```
 
-The installed daemon binds Super+R to `toggle` itself (see [Install and upgrade](#install-and-upgrade)); a daemon run from the source checkout binds no key. Until Setup has stored the primary ASR service, the daemon still runs but the hotkey only shows the notification "Votype is not set up: run `votype setup` first." and records nothing.
+The daemon binds Super+R to `/usr/bin/votype toggle` itself on every start (see [Install and upgrade](#install-and-upgrade)), wherever its code lives. Until Setup has stored the primary ASR service, the daemon still runs but the hotkey only shows the notification "Votype is not set up: run `votype setup` first." and records nothing.
 
 Setting keys are `primary-asr`, `secondary-asr`, `secondary-asr-state`, `polishing-endpoint`, `polish` (the Polishing endpoint's `on`/`off`), `polishing-model`, `api-key-file`, `phoneme-service`, `phoneme-service-state` and `single-asr`; changes apply to the next Recording without restarting the daemon.
 
@@ -77,14 +77,9 @@ Setting keys are `primary-asr`, `secondary-asr`, `secondary-asr-state`, `polishi
 
 Everything Votype writes lives under one config root: `settings.db`, `errors.log`, and the Training data (`recording_YYYYMMDD_HHMMSS.wav` files, kept until they exceed 10 GiB in total, and one row per Recording in `transcriptions.csv`, including how many seconds the primary ASR, the secondary ASR, Polish and typing took: `primary_asr_s`, `secondary_asr_s`, `polish_s`, `typing_s`, empty for a step that did not run).
 
-The root is `--root DIR`, else `$VOTYPE_ROOT`, else the channel's default:
+The root is `--root DIR`, else `$VOTYPE_ROOT`, else `~/.config/voice-input`. Votype runs the same way wherever its code lives (installed, an extracted Candidate, or the source checkout), so a source run without `--root` uses the installed package's root; the tests isolate themselves (Docker sandbox, gate container, or a root of their own). Daemons on different roots use different sockets and can run side by side. The first line of `votype status` shows `root=... socket=...`.
 
-| Channel | What runs | Default root |
-|---|---|---|
-| `production` | the installed package (code under `/usr/share/votype`) | `~/.config/voice-input` |
-| `development` | the source checkout, or an extracted Candidate | `~/.config/votype-dev` |
-
-A development run refuses to start when its root is the Production root (or inside it), even when given explicitly. Daemons on different roots use different sockets and can run side by side. The first line of `votype status` shows `root=... channel=... socket=...`.
+systemd runs the daemon of the default root (`votype.service`). With no daemon running, the hotkey starts it through the unit when the root is the default root and the unit is installed (`systemctl --user cat votype.service`), and runs `votype --root ROOT daemon` otherwise. `votype kill` and the replacement of a hung daemon go through the unit when the daemon's process is in `votype.service`'s cgroup; the daemon's status reply says so (`systemd_managed`).
 
 ## Packaging
 
@@ -112,7 +107,7 @@ The package's maintainer scripts are debhelper's own code for systemd user units
 - upgrade: reloads every running user manager and restarts the running daemons, so they run the new code;
 - `dpkg -r`: stops the daemons; `dpkg -P`: also removes the enable links.
 
-A user manager that cannot be reached never fails the package. On start, the installed daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
+A user manager that cannot be reached never fails the package. On start, the daemon binds Super+R to `/usr/bin/votype toggle` (a GNOME custom keybinding) only if the user has no keybinding for votype yet and Super+R is free; it never changes an existing binding. `votype status` shows the version the running daemon loaded and flags a daemon that still runs older code.
 
 ### Pre-release check
 
@@ -134,7 +129,7 @@ Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gat
 
 **Gate container** (`tests/gate/`): Ubuntu 24.04 with systemd as PID 1, Xvfb + `gnome-shell --x11` + the ubuntu-appindicators extension + `gsd-media-keys`, Kitty, Google Chrome and Midscene. The desktop series checks:
 
-- the packaged unit, status (`channel=production`) and restart;
+- the packaged unit, status (`root=~/.config/voice-input`, the daemon reports that systemd runs it) and restart;
 - the tray icon and its Settings... item;
 - Super+R pressed on the virtual display, which records one real Recording (the fixture is played through the speakers and heard by the microphone) and types its text into Kitty, where it must match the fixture's reference text (character error rate at most 0.5; `VOTYPE_GATE_FIXTURE`, `VOTYPE_GATE_REPLAY`);
 - `votype setup` driven through a pty (`tests/drivers/setup_driver.py`) before the hotkey checks;

@@ -100,7 +100,7 @@ def current_message(current: settings.Settings) -> str:
 def current_rows(root: ConfigRoot) -> dict:
     current = settings.load(root)
     return {"configured": current is not None, "rows": EMPTY_ROWS if current is None else current.as_rows(),
-            "display_name": root.display_name, "loading_message": LOADING_MESSAGE,
+            "loading_message": LOADING_MESSAGE,
             "current_message": "" if current is None else current_message(current)}
 
 

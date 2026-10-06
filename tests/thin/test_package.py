@@ -2,6 +2,7 @@
 
 import ast
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -209,12 +210,13 @@ def test_extracted_package_reports_the_stamped_version(extracted, tmp_path):
     assert result.stdout.strip() == f"votype {VERSION}"
 
 
-def test_extracted_package_is_a_development_channel_on_its_explicit_root(extracted, tmp_path):
+def test_extracted_package_runs_on_its_explicit_root(extracted, tmp_path):
     root = tmp_path / "candidate-config"
 
     result = run_extracted(extracted, tmp_path, "--root", str(root), "status")
 
-    assert result.stdout.splitlines()[0].startswith(f"root={root} channel=development ")
+    assert re.fullmatch(rf"root={re.escape(str(root))} socket=@votype-[0-9a-f]{{16}}",
+                        result.stdout.splitlines()[0]), result.stdout
 
 
 def test_status_shows_the_version_the_running_daemon_loaded(extracted, tmp_path):
@@ -241,16 +243,6 @@ def test_status_shows_the_version_the_running_daemon_loaded(extracted, tmp_path)
 
     assert status.returncode == 0, status.stdout + status.stderr
     assert f"Daemon version: {VERSION} (this votype is {__version__}; restart the daemon)" in status.stdout
-
-
-def test_extracted_package_refuses_production_root(extracted, tmp_path):
-    production = tmp_path / ".config" / "voice-input"
-
-    result = run_extracted(extracted, tmp_path, "--root", str(production), "status")
-
-    assert result.returncode == 1
-    assert "Production" in result.stderr
-    assert not production.exists()
 
 
 def test_rejects_an_invalid_version(tmp_path):
