@@ -6,130 +6,34 @@ Run them in the Docker sandbox:
 """
 
 import array
-import email
-import email.policy
-import json
 import math
 import os
-import socket
 import subprocess
 import sys
-import threading
 import time
 import wave
-from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import replace
 from pathlib import Path
-from typing import Callable
 
 import pytest
 
+from tests.fake_http import (  # noqa: F401 - re-exported: fixtures and helpers the tests import from here
+    FakeService,
+    RecordedRequest,
+    asr_reply,
+    closed_port_url,
+    fake_service,
+    held_service,
+    models_reply,
+    openai_endpoint,
+    polish_reply,
+)
 from tests.real_session import real_desktop  # noqa: F401 - fixture: a RealSession
 from votype import daemon, settings
 from votype.config import ConfigRoot
 
 SAMPLE_RATE = 16000
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
-
-
-@dataclass
-class RecordedRequest:
-    path: str
-    headers: dict
-    body: bytes
-    method: str = "POST"
-
-    def json(self) -> dict:
-        return json.loads(self.body)
-
-    def multipart_fields(self) -> dict:
-        """Parse a multipart/form-data body into {name: bytes}."""
-        content_type = self.headers["Content-Type"]
-        raw = f"Content-Type: {content_type}\r\n\r\n".encode() + self.body
-        message = email.message_from_bytes(raw, policy=email.policy.HTTP)
-        return {
-            part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
-            for part in message.iter_parts()
-        }
-
-
-@dataclass
-class FakeService:
-    """A fake HTTP service on a random local port that records every request."""
-
-    respond: Callable[[RecordedRequest], tuple]
-    delay_s: float = 0.0
-    requests: list = field(default_factory=list)
-    server: ThreadingHTTPServer | None = None
-
-    @property
-    def base_url(self) -> str:
-        host, port = self.server.server_address
-        return f"http://{host}:{port}/v1"
-
-
-def _make_handler(service: FakeService):
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 - http.server naming
-            self._handle("GET")
-
-        def do_POST(self):  # noqa: N802 - http.server naming
-            self._handle("POST")
-
-        def _handle(self, method):
-            length = int(self.headers.get("Content-Length", 0))
-            request = RecordedRequest(self.path, dict(self.headers), self.rfile.read(length), method)
-            service.requests.append(request)
-            time.sleep(service.delay_s)
-            status, payload = service.respond(request)
-            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    return Handler
-
-
-@pytest.fixture
-def fake_service():
-    """Factory: fake_service(respond, delay_s=0) -> running FakeService."""
-    started = []
-
-    def start(respond, delay_s=0.0):
-        service = FakeService(respond=respond, delay_s=delay_s)
-        service.server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(service))
-        threading.Thread(target=service.server.serve_forever, args=(0.05,), daemon=True).start()
-        started.append(service)
-        return service
-
-    yield start
-    for service in started:
-        service.server.shutdown()
-        service.server.server_close()
-
-
-def asr_reply(text):
-    return lambda _request: (200, {"text": text})
-
-
-def polish_reply(text, finish_reason="stop"):
-    choice = {"message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}
-    return lambda _request: (200, {"choices": [choice]})
-
-
-def models_reply(model_ids):
-    return lambda _request: (200, {"object": "list", "data": [{"id": m, "object": "model"} for m in model_ids]})
-
-
-def openai_endpoint(polished_text, model_ids):
-    """One fake Polishing endpoint serving both GET /v1/models and POST /v1/chat/completions."""
-    models, chat = models_reply(model_ids), polish_reply(polished_text)
-    return lambda request: models(request) if request.method == "GET" else chat(request)
 
 
 def write_wav(path: Path, samples: list[int]) -> Path:
@@ -184,15 +88,6 @@ def no_session_bus(monkeypatch):
     and GLib creates $HOME/.cache. Tests that want notifications start a real bus (real_session.py).
     """
     monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/votype-test-no-session-bus")
-
-
-@pytest.fixture
-def closed_port_url() -> str:
-    """Base URL of a local port nobody listens on (connection refused)."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    return f"http://127.0.0.1:{port}/v1"
 
 
 HUNG_DAEMON_CODE = (
