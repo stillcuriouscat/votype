@@ -150,3 +150,8 @@ one does too (user, 2026-10-05: "重构只是技术重构，它只是实现重�
 
 - Decided by: the user, 2026-10-05.
 - Status: **met** for the items above.
+
+- 2026-10-06: after installing, the user turned the Phoneme service off again ("算了吧，那我就把音素关闭了"):
+  with phonemes, Polish of an 11.6 s Recording took 21.7 s once and passed the 30 s timeout once (falling back
+  to the unpolished primary text), against 7.4 s without phonemes, and the Polish without phonemes already
+  fixed the term in that Recording. The feature stays in Votype, off by default.
