@@ -3,6 +3,8 @@
 #
 # Usage: docker-sandbox/run-tests.sh [pytest-args...]
 #   VOTYPE_TEST_PATH  test path relative to the repo root (default: the testpaths in pytest.ini)
+#   VOTYPE_CMD        the votype command line the black-box tests run, as seen inside the sandbox
+#                     (default: /usr/bin/python3 -m votype, from /workspace)
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -25,6 +27,9 @@ git -C "$REPO_ROOT" ls-files -s -z \
     | git -C "$REPO_ROOT" cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' > "$git_files"
 chmod 0644 "$git_files"  # read by the sandbox user
 
+# The votype the black-box tests run (tests/votype_cmd.py): by default the package under the system Python,
+# as the .deb runs it (python3-gi, so also with its tray).
 sandbox_run "$image" \
-    --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files -- \
+    --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files \
+    --env VOTYPE_CMD="${VOTYPE_CMD:-/usr/bin/python3 -m votype}" -- \
     python -m pytest -p no:cacheprovider "${test_paths[@]}" "$@"

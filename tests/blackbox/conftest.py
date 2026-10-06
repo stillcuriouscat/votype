@@ -3,7 +3,15 @@ imports votype (tests/blackbox/test_no_votype_import.py)."""
 
 import pytest
 
+from tests import votype_cmd
 from tests.fake_http import closed_port_url, fake_service, held_service  # noqa: F401 - fixtures
+
+
+@pytest.fixture(scope="session", autouse=True)
+def votype_starts():
+    """The votype under test runs at all: `votype --version` exits 0."""
+    result = votype_cmd.run("--version")
+    assert result.returncode == 0 and result.stdout.startswith("votype "), (result.stdout, result.stderr)
 
 
 @pytest.fixture(autouse=True)
