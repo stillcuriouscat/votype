@@ -111,22 +111,30 @@ def settings_from(user_settings: Settings, api_key_file: Path | str | None = Non
 
     The API key comes from `api_key_file` when given (`--api-key-file`), else from the stored key file,
     and is read only when Polish is on. A key file that cannot be used makes every Polish attempt
-    fail with the reason (the primary text is typed).
+    fail with the reason (the primary text is typed). The ASR timeouts apply to every ASR service and
+    the Phoneme service; a timeout with no row stays None (the module default).
     """
     key_file = api_key_file or user_settings.api_key_file
     api_key, api_key_error = (config.read_api_key_for_polish(key_file) if user_settings.polish_enabled
                               else ("", ""))
+
+    def asr_service(key: str, url: str, model: str) -> AsrService:
+        return AsrService(SERVICE_NAMES[key], url, model, user_settings.asr_timeout_s,
+                          user_settings.asr_timeout_s_per_audio_s)
+
     secondary = None
     if user_settings.secondary_asr_on:
-        secondary = AsrService(SERVICE_NAMES[SECONDARY_ASR], user_settings.secondary_asr, SECONDARY_MODEL)
+        secondary = asr_service(SECONDARY_ASR, user_settings.secondary_asr, SECONDARY_MODEL)
     phoneme = None
     if user_settings.phoneme_service_on:
-        phoneme = AsrService(SERVICE_NAMES[PHONEME_SERVICE], user_settings.phoneme_service, PHONEME_MODEL)
+        phoneme = asr_service(PHONEME_SERVICE, user_settings.phoneme_service, PHONEME_MODEL)
     return PipelineSettings(
-        primary=AsrService(SERVICE_NAMES[PRIMARY_ASR], user_settings.primary_asr, PRIMARY_MODEL),
+        primary=asr_service(PRIMARY_ASR, user_settings.primary_asr, PRIMARY_MODEL),
         secondary=secondary,
         polishing=PolishingSettings(user_settings.polishing_endpoint, user_settings.polishing_model, api_key,
-                                    api_key_error),
+                                    api_key_error, timeout_s=user_settings.polish_timeout_s,
+                                    long_base_s=user_settings.long_polish_base_s,
+                                    long_s_per_char=user_settings.long_polish_s_per_char),
         system_prompt=default_system_prompt(),
         polish_enabled=user_settings.polish_enabled,
         single_asr=user_settings.single_asr,
@@ -458,7 +466,10 @@ def run(recording: Path, settings: PipelineSettings, config_root: ConfigRoot,
     elif primary_text is not None and not silence:
         if on_polishing is not None:
             on_polishing()
-        timeout_s = None if len(pieces) == 1 else long_polish_timeout_s(transcript)  # None: the normal timeout
+        timeout_s = None  # a Recording of one piece: the normal Polish timeout
+        if len(pieces) > 1:
+            timeout_s = long_polish_timeout_s(transcript, settings.polishing.long_base_s,
+                                              settings.polishing.long_s_per_char)
         started = time.monotonic()
         final_text, polish_error = _polish_or_primary(settings, transcript, timeout_s)
         polish_s = time.monotonic() - started

@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import SAMPLE_RATE, store_services
+from tests.thin.conftest import SAMPLE_RATE, all_on, store, store_services
 from votype import asr, chinese, cli, pipeline, polish, settings
 from votype.config import ConfigRoot
 
@@ -590,6 +590,39 @@ def test_recording_of_one_piece_keeps_the_normal_polish_timeout(services, long_r
     assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
 
     assert capsys.readouterr().out == whole(range(50)) + "\n"
+    assert len(notifications) == 1 and "no response within 0.5 s" in notifications[0][1]
+
+
+def run_cli_with_stored_timeouts(recording, config_root, api_key_file, primary, secondary, polishing,
+                                 **timeouts) -> int:
+    """`votype transcribe` with only the stored Settings, timeouts included (R9)."""
+    store(config_root, all_on(primary[1].base_url, secondary[1].base_url, polishing[1].base_url, api_key_file,
+                              **timeouts))
+    return cli.main(["--root", str(config_root), "transcribe", str(recording)])
+
+
+def test_long_recording_polish_timeout_comes_from_the_stored_settings(services, long_recording, config_root,
+                                                                     api_key_file, notifications, capsys):
+    recording = long_recording(sentences(60))  # 2 pieces, 960 primary characters: 0.5 + 1.92 s
+    primary, secondary, polishing = services(polishing=FakePolish(delay_s=1.5))
+
+    assert run_cli_with_stored_timeouts(recording, config_root, api_key_file, primary, secondary, polishing,
+                                        polish_timeout_s=0.5, long_polish_base_s=0.5,
+                                        long_polish_s_per_char=0.002) == 0
+
+    assert capsys.readouterr().out == f"【{whole(range(60))}】\n"
+    assert notifications == []
+
+
+def test_long_recording_polish_times_out_by_the_stored_settings(services, long_recording, config_root,
+                                                                api_key_file, notifications, capsys):
+    recording = long_recording(sentences(60))  # 2 pieces
+    primary, secondary, polishing = services(polishing=FakePolish(delay_s=1.5))
+
+    assert run_cli_with_stored_timeouts(recording, config_root, api_key_file, primary, secondary, polishing,
+                                        long_polish_base_s=0.5, long_polish_s_per_char=0.0) == 0
+
+    assert capsys.readouterr().out == whole(range(60)) + "\n"
     assert len(notifications) == 1 and "no response within 0.5 s" in notifications[0][1]
 
 
