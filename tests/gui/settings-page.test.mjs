@@ -50,7 +50,7 @@ async function run() {
   agent = await agentForComputer({ headless: false, generateReport: true });
 
   await step('page shows the Polishing endpoint switch on, a selected model and the service URLs', () => agent.aiAssert(
-    'The page "Votype (dev) Settings" has a row "Polishing endpoint" with a ticked checkbox; a "Polishing model" ' +
+    'The page "Votype Settings" has a row "Polishing endpoint" with a ticked checkbox; a "Polishing model" ' +
     'dropdown whose shown value is a model name starting with "gpt-", not empty; and rows "Primary ASR service", ' +
     '"Secondary ASR service" and "Polishing endpoint" that each show a URL starting with "http://"'));
 
