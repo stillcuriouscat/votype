@@ -37,6 +37,7 @@ sandbox_image() {
 
 # Run a command in the sandbox:
 #   sandbox_run <image> [extra-docker-run-args...] -- <cmd...>
+# Limits: SANDBOX_CPUS (default 2), SANDBOX_MEMORY (2g), SANDBOX_PIDS (256: processes plus threads).
 sandbox_run() {
     local image="$1"
     shift
@@ -54,9 +55,9 @@ sandbox_run() {
         --security-opt=no-new-privileges:true \
         --read-only \
         --tmpfs /tmp:rw,noexec,nosuid,size=256m \
-        --memory=2g \
-        --cpus=2 \
-        --pids-limit=256 \
+        --memory="${SANDBOX_MEMORY:-2g}" \
+        --cpus="${SANDBOX_CPUS:-2}" \
+        --pids-limit="${SANDBOX_PIDS:-256}" \
         --env PYTHONDONTWRITEBYTECODE=1 \
         --volume "$REPO_ROOT":/workspace:ro \
         --workdir /workspace \

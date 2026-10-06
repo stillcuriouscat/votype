@@ -306,6 +306,7 @@ def session_processes() -> dict[int, str]:
     return processes
 
 
+@pytest.mark.alone  # it looks at every process in the sandbox
 def test_private_desktop_leaves_no_process_behind(tmp_path):
     """Regression (2026-10-05): each private desktop left its session bus services (dbus-daemon,
     dconf-service, xfconfd) running and its children as zombies (pytest is PID 1 in the sandbox and

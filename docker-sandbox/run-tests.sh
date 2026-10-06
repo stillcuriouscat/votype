@@ -2,7 +2,9 @@
 # Run the test suite inside the Docker sandbox (see lib.sh for the guarantees).
 #
 # Usage: docker-sandbox/run-tests.sh [pytest-args...]
-#   VOTYPE_TEST_PATH  test path relative to the repo root (default: the testpaths in pytest.ini)
+#   VOTYPE_TEST_PATH     test path relative to the repo root (default: the testpaths in pytest.ini)
+#   VOTYPE_TEST_WORKERS  pytest-xdist worker processes (default: 8, at most one per CPU);
+#                        0 runs every test in the one pytest process, in order (for debugging)
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -10,6 +12,21 @@ test_paths=()
 if [ -n "${VOTYPE_TEST_PATH:-}" ]; then
     [ -e "$REPO_ROOT/$VOTYPE_TEST_PATH" ] || sandbox_die "test path not found: $VOTYPE_TEST_PATH"
     test_paths=("$VOTYPE_TEST_PATH")
+fi
+
+# Measured 2026-10-06 (542 tests, 16-CPU host): 1 worker 225 s, 4 workers 67 s, 6 51 s, 8 43 s, 12 42 s.
+# From 8 workers on, the one worker that runs the Setup scenarios (fixed ports, tests/features/test_setup.py)
+# sets the time. Each worker gets one CPU, 512 MiB and 160 processes plus threads (peak per worker
+# about 450 MiB and 110, most of it the worker's headless Chromium).
+cpus="$(nproc)"
+workers="${VOTYPE_TEST_WORKERS:-$(( cpus < 8 ? cpus : 8 ))}"
+[[ "$workers" =~ ^[0-9]+$ ]] || sandbox_die "VOTYPE_TEST_WORKERS must be a number, got: $workers"
+parallel=(-n 0)
+if [ "$workers" -gt 0 ]; then
+    parallel=(-n "$workers" --dist loadgroup)
+    export SANDBOX_CPUS="$(( workers < cpus ? workers : cpus ))"
+    export SANDBOX_MEMORY="$(( 1024 + 512 * workers ))m"
+    export SANDBOX_PIDS="$(( 256 + 160 * workers ))"
 fi
 
 sandbox_check_docker
@@ -27,4 +44,4 @@ chmod 0644 "$git_files"  # read by the sandbox user
 
 sandbox_run "$image" \
     --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files -- \
-    python -m pytest -p no:cacheprovider "${test_paths[@]}" "$@"
+    python -m pytest -p no:cacheprovider "${parallel[@]}" "${test_paths[@]}" "$@"
