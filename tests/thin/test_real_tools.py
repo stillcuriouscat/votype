@@ -175,7 +175,7 @@ def test_killed_recorder_is_reported_with_a_desktop_notification(session, votype
 
     notifications = wait_for(session.notifications, timeout_s=5.0)
     first = notifications[0]
-    assert (first.app_name, first.summary, first.urgency) == ("Votype (dev)", "Votype (dev)", "critical")
+    assert (first.app_name, first.summary, first.urgency) == ("Votype", "Votype", "critical")
     assert first.body.startswith("Recording interrupted: pw-record stopped while recording (exit code -9)")
     assert first.body in (app.root / "errors.log").read_text(encoding="utf-8")
 
