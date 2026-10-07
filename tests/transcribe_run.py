@@ -47,8 +47,11 @@ def run_transcribe(session: RealSession | None, root: Path, recording: Path | st
 
 
 def csv_records(root: Path) -> list[dict]:
-    """The rows of <root>/transcriptions.csv as dicts (csv.DictReader)."""
-    with open(Path(root) / CSV_NAME, newline="", encoding="utf-8") as f:
+    """The rows of <root>/transcriptions.csv as dicts (csv.DictReader); [] before votype wrote it."""
+    path = Path(root) / CSV_NAME
+    if not path.exists():
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 
 

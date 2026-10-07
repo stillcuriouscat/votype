@@ -30,10 +30,11 @@ from pathlib import Path
 import pytest
 
 from tests import daemon_protocol, settings_db, votype_cmd
-from tests.blackbox_daemon import RECORDER_NAMES, daemons, wait_until  # noqa: F401 - daemons: fixture
+from tests.blackbox_daemon import RECORDER_NAMES, comm, daemons, wait_until  # noqa: F401 - daemons: fixture
 from tests.exec_trace import ExecTrace
 from tests.fake_http import asr_reply, polish_reply
-from tests.real_session import tone_wav
+from tests.real_session import tone_power, tone_wav
+from tests.session_daemon import is_alive, live_recorders, path_of_tools, systemctl_calls
 from tests.thin.legacy_daemon_fixture import start_daemon  # noqa: F401 - fixture of the test left as it was
 from votype import cli, daemon
 
@@ -100,37 +101,6 @@ def assert_typed_once(mirror: Path, text: str = POLISHED) -> None:
 def idle_then_settle(under_test) -> None:
     under_test.wait_status("idle", timeout_s=30)
     time.sleep(SETTLE_S)
-
-
-def comm(pid: int) -> str:
-    try:
-        return Path(f"/proc/{pid}/comm").read_text().strip()
-    except OSError:
-        return ""
-
-
-def is_alive(pid: int) -> bool:
-    """The process exists and is not a zombie."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return False
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
-
-
-def live_recorders(root: Path) -> list[int]:
-    """PIDs of live recorders (pw-record, arecord) whose command line names this config root (their output)."""
-    pids = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
-        except OSError:
-            continue
-        if comm(int(entry.name)) in RECORDER_NAMES and str(root) in cmdline and is_alive(int(entry.name)):
-            pids.append(int(entry.name))
-    return sorted(pids)
 
 
 # --- start / stop ------------------------------------------------------------------------
@@ -296,10 +266,6 @@ def test_kill_reports_a_daemon_that_does_not_stop(tmp_path):
         assert hung.process.poll() is None
 
 
-def systemctl_calls(log: Path) -> list:
-    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-
-
 def by_hand_env(session_env: dict, home: Path, systemctl_log: Path, **extra: str) -> dict:
     """The session's environment with HOME=home, no VOTYPE_ROOT, and the systemctl stand-in first on PATH
     (it records its calls in systemctl_log; the repository holds it because /tmp is noexec)."""
@@ -345,25 +311,6 @@ def test_kill_with_no_daemon_stops_the_unit_systemd_would_start(tmp_path):
 
 # --- the recorder ------------------------------------------------------------------------
 
-def path_of_real_tools(directory: Path, *names: str) -> Path:
-    """A PATH directory holding only symbolic links to these real tools."""
-    directory.mkdir()
-    for name in names:
-        found = shutil.which(name)
-        assert found, f"{name} is not installed"
-        (directory / name).symlink_to(found)
-    return directory
-
-
-def tone_energy(samples: list[int], rate: int, hz: float) -> float:
-    """Energy of one frequency in the samples (Goertzel)."""
-    coefficient = 2 * math.cos(2 * math.pi * hz / rate)
-    previous = before = 0.0
-    for sample in samples:
-        previous, before = sample + coefficient * previous - before, previous
-    return previous ** 2 + before ** 2 - coefficient * previous * before
-
-
 def voiced_seconds(samples: list[int], rate: int, window_s: float = 0.01, rms_threshold: float = 1000) -> float:
     """How long the recording holds sound: the 10 ms windows whose RMS is above the threshold."""
     size = int(rate * window_s)
@@ -387,7 +334,7 @@ def test_daemon_on_a_machine_without_pipewire_records_with_arecord(real_desktop,
                                                                    paste_target, tmp_path):
     """The real recorder choice inside a real daemon: only arecord on PATH (old fallback). arecord records the
     virtual microphone through PipeWire's ALSA plugin."""
-    path = path_of_real_tools(tmp_path / "bin", "arecord", "notify-send", "xdotool", "xclip", "xprop")
+    path = path_of_tools(tmp_path / "bin", "arecord", "notify-send", "xdotool", "xclip", "xprop")
     env = {**real_desktop.env, "PATH": str(path)}
     trace = ExecTrace(tmp_path / "exec.log", detach=True)
     under_test = daemons(dictation_root(), env=env, fault=trace)
@@ -409,7 +356,7 @@ def test_daemon_on_a_machine_without_pipewire_records_with_arecord(real_desktop,
     [recording] = sorted(under_test.root.glob("recording_*.wav"))
     samples, rate = read_wav(recording)
     assert abs(voiced_seconds(samples, rate) - 1.0) <= 0.1, voiced_seconds(samples, rate)
-    assert tone_energy(samples, rate, 440) > 100 * tone_energy(samples, rate, 1000)
+    assert tone_power(samples, 440, rate) > 100 * tone_power(samples, 1000, rate)
 
 
 def test_daemon_pid_is_read_from_the_kernel(real_desktop, daemons, dictation_root):

@@ -21,9 +21,9 @@ import pytest
 
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
-from tests.fake_http import start_service, stop_service
-from tests.real_session import wait_for
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, models_reply, openai_endpoint, tone, write_wav
+from tests.fake_http import LONG_PRIMARY, asr_reply, models_reply, openai_endpoint, start_service, stop_service
+from tests.real_session import tone, wait_for, write_wav
+from tests.transcribe_run import csv_records
 
 POLISH_OFF_COLUMNS = ["polish", "asr_service", "asr_model"]
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
@@ -101,11 +101,6 @@ def converted(log: Path) -> list[str]:
 
 def posts(service):
     return [r for r in service.requests if r.method == "POST"]
-
-
-def read_records(root) -> list[dict]:
-    with open(root / "transcriptions.csv", newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
 
 
 # --- settings -----------------------------------------------------------------------------
@@ -240,7 +235,7 @@ def test_chosen_asr_failure_reports_and_types_nothing(root, fake_service, record
     assert result.stdout == ""
     assert "primary ASR service failed" in result.stderr and "Nothing was typed." in result.stderr
     assert secondary.requests == [] and polishing.requests == []
-    assert read_records(root)[0]["failed_step"] == "single_asr"
+    assert csv_records(root)[0]["failed_step"] == "single_asr"
     [notification] = real_desktop.notifications_before_barrier()  # notify-send ran to its end before votype exited
     assert (notification.app_name, notification.summary, notification.urgency) == ("Votype", "Votype error", "normal")
     assert notification.body in (root / "errors.log").read_text(encoding="utf-8")
@@ -270,7 +265,7 @@ def test_polish_off_csv_row_records_the_service_model_and_polish_off(root, servi
 
     transcribe(root, recording, api_key_file)
 
-    record = read_records(root)[0]
+    record = csv_records(root)[0]
     assert list(record)[7:10] == POLISH_OFF_COLUMNS  # then the step times (tests/thin/test_step_times.py)
     assert record["primary_asr"] == "" and record["secondary_asr"] == "這個軟體"
     assert record["polished"] == "这个软体" and record["post_processor"] == ""
@@ -308,7 +303,7 @@ def test_polish_on_behaves_as_before(root, services, recording, api_key_file, tm
     assert len(posts(primary)) == 1 and len(posts(secondary)) == 1
     assert [r.path for r in polishing.requests] == ["/v1/chat/completions"]
     assert converted(log) == []
-    record = read_records(root)[0]
+    record = csv_records(root)[0]
     assert (record["polish"], record["asr_service"], record["asr_model"]) == ("on", "", "")
 
 
@@ -432,4 +427,4 @@ def test_polish_off_joins_segment_lines_so_no_enter_is_typed(root, fake_service,
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == "这个软体 我们说\n"
-    assert read_records(root)[0]["secondary_asr"] == "這個軟體\n我們說"
+    assert csv_records(root)[0]["secondary_asr"] == "這個軟體\n我們說"

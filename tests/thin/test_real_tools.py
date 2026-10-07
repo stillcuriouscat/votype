@@ -19,8 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply, tone, write_wav
-from tests.real_session import real_session, session_processes, wait_for
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.real_session import real_session, session_processes, tone, tone_power, wait_for, write_wav
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
@@ -127,14 +127,6 @@ def samples_of(wav_path: Path) -> list[int]:
         return list(array.array("h", wav.readframes(wav.getnframes())))
 
 
-def goertzel_power(samples: list[int], hz: float, rate: int = 16000) -> float:
-    coefficient = 2 * math.cos(2 * math.pi * hz / rate)
-    previous = before = 0.0
-    for sample in samples:
-        previous, before = sample + coefficient * previous - before, previous
-    return previous * previous + before * before - coefficient * previous * before
-
-
 def sounding_seconds(samples: list[int], threshold: int = 1000, window: int = 160) -> float:
     """Seconds of 10 ms windows whose peak is above `threshold`."""
     windows = [samples[i:i + window] for i in range(0, len(samples), window)]
@@ -205,7 +197,7 @@ def test_the_recording_holds_the_microphone_audio(session, votype, fixture_wav, 
     [recording] = sorted(app.root.glob("recording_*.wav"))
     samples = samples_of(recording)
     assert abs(sounding_seconds(samples) - FIXTURE_S) <= 0.1, sounding_seconds(samples)
-    assert goertzel_power(samples, FIXTURE_HZ) > 100 * goertzel_power(samples, 1000)
+    assert tone_power(samples, FIXTURE_HZ) > 100 * tone_power(samples, 1000)
     assert session.notifications() == []
 
 

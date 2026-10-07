@@ -11,7 +11,7 @@ votype runs as a process (`votype transcribe`) in a RealSession (tests/transcrib
 import pytest
 
 from tests import settings_db
-from tests.thin.conftest import asr_reply, polish_reply
+from tests.fake_http import asr_reply, polish_reply
 from tests.transcribe_run import csv_records, run_transcribe, service_flags
 
 POLISHED = "润色后的文本。"

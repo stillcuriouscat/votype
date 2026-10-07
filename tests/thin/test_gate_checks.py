@@ -171,15 +171,6 @@ def votype_notifications_sent(session: RealSession) -> list:
     return [n for n in session.notifications_before_barrier() if n.app_name == "Votype"]
 
 
-def wait_until(predicate, timeout_s: float = 10) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.05)
-    return predicate()
-
-
 @pytest.fixture
 def session_bus(real_desktop, monkeypatch) -> RealSession:
     """The RealSession, with this process's notify-send (relay_once runs here) on its bus."""
@@ -195,11 +186,11 @@ def test_the_gate_asks_the_user_once_on_their_desktop_to_pause_audio(tmp_path, r
     try:
         desktop_gate.tell_host("speaker-needed", events)
         desktop_gate.tell_host("speaker-needed", events)  # shown once
-        assert wait_until(lambda: len(votype_notifications(real_desktop)) == 1)
+        assert wait_for(lambda: len(votype_notifications(real_desktop)) == 1)
         time.sleep(1)
         assert len(votype_notifications(real_desktop)) == 1
         desktop_gate.tell_host("speaker-done", events)
-        assert wait_until(lambda: len(votype_notifications(real_desktop)) == 2)
+        assert wait_for(lambda: len(votype_notifications(real_desktop)) == 2)
     finally:
         stop_process_group(relay)
 
@@ -323,7 +314,7 @@ def test_the_host_keeps_a_volume_the_user_changed_before_the_smoke(speaker, even
     speaker.set_volume(USER_VOLUME)  # the user turned it down while the check ran
 
     with desktop_gate.speaker_at_full_volume(events):
-        assert wait_until(lambda: speaker.volume() == FULL, 2)
+        assert wait_for(lambda: speaker.volume() == FULL, 2)
     host_restore(speaker.session, events)
 
     assert after_restore(speaker) == USER_VOLUME
@@ -333,7 +324,7 @@ def test_the_host_restores_the_speaker_when_the_gate_died_while_it_was_raised(sp
     speaker.set_volume(USER_VOLUME)
     raised = desktop_gate.speaker_at_full_volume(events)
     raised.__enter__()  # the container is gone before its own restore
-    assert wait_until(lambda: speaker.volume() == FULL, 2)
+    assert wait_for(lambda: speaker.volume() == FULL, 2)
 
     host_restore(speaker.session, events)
 
@@ -405,8 +396,8 @@ def test_a_speaker_that_was_not_muted_is_raised_to_full_volume_and_restored(spea
     speaker.set_volume(USER_VOLUME)
 
     with desktop_gate.fixture_volume(muted_when_needed=False, events=events):
-        assert wait_until(lambda: speaker.volume() == FULL, 2)
-    assert wait_until(lambda: speaker.volume() == USER_VOLUME, 2)
+        assert wait_for(lambda: speaker.volume() == FULL, 2)
+    assert wait_for(lambda: speaker.volume() == USER_VOLUME, 2)
 
 
 def test_the_user_is_asked_once_to_unmute_the_speaker(tmp_path, session_bus):

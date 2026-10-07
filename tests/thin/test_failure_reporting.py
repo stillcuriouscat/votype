@@ -25,9 +25,9 @@ from pathlib import Path
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.fake_http import asr_reply, polish_reply
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
 from tests.real_session import BARRIER_APP, wait_for
-from tests.thin.conftest import LONG_PRIMARY
+from tests.transcribe_run import csv_rows
 
 API_KEY = "test-secret-key"
 SHORT_TIMEOUT_S = 1.0  # generous: a busy host must not turn a quick fake reply into a timeout
@@ -109,11 +109,6 @@ def run_cli(session, recording, config_root, api_key_file):
     return run
 
 
-def read_rows(csv_path: Path) -> list[list[str]]:
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        return list(csv.reader(f))
-
-
 def log_text(config_root: Path) -> str:
     return (config_root / "errors.log").read_text(encoding="utf-8")
 
@@ -143,7 +138,7 @@ def test_polish_failure_outputs_primary_text(kind, session, fake_service, broken
     assert result.stdout.strip() == LONG_PRIMARY
     assert_reported_once(session.notifications_before_barrier(), config_root, "Polishing endpoint",
                          EXPECTED_REASON[kind])
-    rows = read_rows(config_root / "transcriptions.csv")
+    rows = csv_rows(config_root)
     assert rows[0] == CSV_HEADER
     assert rows[1][2:10] == [LONG_PRIMARY, "secondary text", LONG_PRIMARY, "gpt-x", "polish", *POLISH_ON_TAIL]
     assert len(primary.requests) == 1 and len(secondary.requests) == 1
@@ -202,7 +197,7 @@ def test_length_guard_outputs_primary_text(session, fake_service, run_cli, confi
     assert result.returncode == 0
     assert result.stdout.strip() == LONG_PRIMARY
     assert_reported_once(session.notifications_before_barrier(), config_root, "Polishing endpoint", "length guard")
-    assert read_rows(config_root / "transcriptions.csv")[1][4:7] == [LONG_PRIMARY, "test-model", "polish"]
+    assert csv_rows(config_root)[1][4:7] == [LONG_PRIMARY, "test-model", "polish"]
     assert len(polishing.requests) == 1
 
 
@@ -220,7 +215,7 @@ def test_output_cut_by_the_model_outputs_primary_text(session, fake_service, run
     assert result.returncode == 0
     assert result.stdout.strip() == primary_text
     assert_reported_once(session.notifications_before_barrier(), config_root, "Polishing endpoint", "cut off")
-    assert read_rows(config_root / "transcriptions.csv")[1][4:7] == [primary_text, "test-model", "polish"]
+    assert csv_rows(config_root)[1][4:7] == [primary_text, "test-model", "polish"]
     assert len(polishing.requests) == 1
 
 
@@ -236,7 +231,7 @@ def test_empty_polish_output_outputs_primary_text(empty, session, fake_service, 
     assert result.returncode == 0
     assert result.stdout.strip() == LONG_PRIMARY
     assert_reported_once(session.notifications_before_barrier(), config_root, "Polishing endpoint", "empty output")
-    rows = read_rows(config_root / "transcriptions.csv")
+    rows = csv_rows(config_root)
     assert rows[1][2:10] == [LONG_PRIMARY, "secondary text", LONG_PRIMARY, "gpt-x", "polish", *POLISH_ON_TAIL]
     assert len(polishing.requests) == 1
 
@@ -260,7 +255,7 @@ def test_primary_failure_outputs_nothing(kind, session, fake_service, broken_ser
     assert len(secondary.requests) == 1
     if primary is not None:
         assert len(primary.requests) == 1
-    rows = read_rows(config_root / "transcriptions.csv")
+    rows = csv_rows(config_root)
     assert rows[1][2:10] == ["", "secondary text", "", "test-model", "primary_asr", *POLISH_ON_TAIL]
     assert recording.exists()
 
@@ -299,7 +294,7 @@ def test_secondary_failure_polishes_primary_alone(kind, session, fake_service, b
     assert len(primary.requests) == 1
     if secondary is not None:
         assert len(secondary.requests) == 1
-    rows = read_rows(config_root / "transcriptions.csv")
+    rows = csv_rows(config_root)
     assert rows[1][2:10] == ["我用派森写代码，顺便测试一下润色", "", "我用 Python 写代码。", "gpt-x", "secondary_asr", *POLISH_ON_TAIL]
 
 
@@ -319,7 +314,7 @@ def test_secondary_and_polish_fail_outputs_primary(session, fake_service, run_cl
     log = log_text(config_root)
     assert all(body in log for body in bodies)
     assert len(secondary.requests) == 1 and len(polishing.requests) == 1
-    assert read_rows(config_root / "transcriptions.csv")[1][5:7] == ["test-model", "secondary_asr+polish"]
+    assert csv_rows(config_root)[1][5:7] == ["test-model", "secondary_asr+polish"]
 
 
 @pytest.mark.parametrize("silence", ["", "  \n"])
@@ -335,7 +330,7 @@ def test_silent_recording_types_nothing_and_reports_nothing(silence, session, fa
     assert session.notifications_before_barrier() == []
     assert not (config_root / "errors.log").exists()
     assert polishing.requests == []
-    assert read_rows(config_root / "transcriptions.csv")[1][4:8] == ["", "", "", "on"]  # no Polish request
+    assert csv_rows(config_root)[1][4:8] == ["", "", "", "on"]  # no Polish request
 
 
 # --- success, secrets, log, CSV compatibility --------------------------------------------------
@@ -349,7 +344,7 @@ def test_success_sends_no_notification(session, fake_service, run_cli, config_ro
 
     assert session.notifications_before_barrier() == []
     assert not (config_root / "errors.log").exists()
-    assert read_rows(config_root / "transcriptions.csv")[1][6] == ""
+    assert csv_rows(config_root)[1][6] == ""
 
 
 def test_api_key_echoed_by_endpoint_is_redacted(session, fake_service, run_cli, config_root):
@@ -401,7 +396,7 @@ def test_legacy_csv_without_failed_step_gets_column_appended(fake_service, run_c
 
     run_cli(primary.base_url, secondary.base_url, polishing.base_url)
 
-    rows = read_rows(config_root / "transcriptions.csv")
+    rows = csv_rows(config_root)
     assert rows[0] == CSV_HEADER
     assert rows[1] == legacy_row
     assert rows[2][6] == "polish"
@@ -424,7 +419,7 @@ def assert_polish_failure_handled(result, config_root):
     assert result.returncode == 0
     assert result.stdout == LONG_PRIMARY + "\n"
     assert any("Polishing endpoint failed: HTTP 500" in line for line in log_text(config_root).splitlines())
-    assert read_rows(config_root / "transcriptions.csv")[1][6] == "polish"
+    assert csv_rows(config_root)[1][6] == "polish"
 
 
 def test_notify_send_invokes_notify_send_command(session, polish_fails, run_cli, config_root):
@@ -596,5 +591,5 @@ def test_unreadable_api_key_file_outputs_primary_text(session, fake_service, run
     assert body in (config_root / "errors.log").read_text(encoding="utf-8")
     assert polishing.requests == []
     assert len(primary.requests) == 1 and len(secondary.requests) == 1
-    row = read_rows(config_root / "transcriptions.csv")[1]
+    row = csv_rows(config_root)[1]
     assert (row[2], row[4], row[6]) == (LONG_PRIMARY, LONG_PRIMARY, "polish")

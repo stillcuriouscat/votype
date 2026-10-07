@@ -5,16 +5,15 @@ votype runs as a process (tests/votype_cmd.py: every run is checked for a crash)
 and read with plain sqlite3 (tests/settings_db.py).
 """
 
-import csv
 import io
 import wave
-from pathlib import Path
 
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, openai_endpoint
 
+from tests.fake_http import LONG_PRIMARY, asr_reply, openai_endpoint
+from tests.transcribe_run import csv_rows
 SECRET = "test-secret-key"
 MODELS = ("gpt-5.6-terra", "gpt-6-mini", "gpt-5.5")
 
@@ -31,11 +30,6 @@ def show(config_root) -> dict:
 
 def set_setting(config_root, key, value, *extra):
     return votype(config_root, "settings", "set", key, value, *extra)
-
-
-def read_csv(csv_path: Path) -> list[list[str]]:
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        return list(csv.reader(f))
 
 
 def posts(service):
@@ -314,7 +308,7 @@ def test_transcribe_uses_stored_urls_model_and_key_file(services, config_root, r
     chat = posts(polishing)
     assert chat[0].json()["model"] == "gpt-6-mini"
     assert chat[0].headers["Authorization"] == f"Bearer {SECRET}"
-    assert read_csv(config_root / "transcriptions.csv")[1][5] == "gpt-6-mini"
+    assert csv_rows(config_root)[1][5] == "gpt-6-mini"
 
 
 def test_setting_change_applies_to_next_transcription(services, fake_service, config_root, recording):
@@ -329,7 +323,7 @@ def test_setting_change_applies_to_next_transcription(services, fake_service, co
 
     assert len(posts(primary)) == 1 and len(posts(new_primary)) == 1
     assert [r.json()["model"] for r in posts(polishing)] == ["gpt-5.6-terra", "gpt-5.5"]
-    assert [row[5] for row in read_csv(config_root / "transcriptions.csv")[1:]] == ["gpt-5.6-terra", "gpt-5.5"]
+    assert [row[5] for row in csv_rows(config_root)[1:]] == ["gpt-5.6-terra", "gpt-5.5"]
 
 
 def test_api_key_file_flag_overrides_the_stored_key_file_for_one_command(services, config_root, tmp_path):

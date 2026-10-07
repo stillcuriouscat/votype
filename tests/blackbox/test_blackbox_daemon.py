@@ -1,31 +1,19 @@
 """tests/blackbox_daemon.py: the real `votype daemon` as a subprocess, alone and inside a RealSession."""
 
-import array
-import math
 import time
-import wave
 from pathlib import Path
 
 import pytest
 
 from tests import blackbox_daemon, daemon_protocol, settings_db, votype_cmd
 from tests.fake_http import asr_reply, polish_reply
+from tests.real_session import tone_wav
 from tests.votype_cmd import REPO_ROOT
 
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: long enough to be polished
 PASTE_TARGET = REPO_ROOT / "tests" / "thin" / "paste_target.py"  # a GTK text box mirrored into a file
 SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject
 KILL_TIMEOUT_S = 5.0  # `votype kill` waits this long after SIGTERM before it reports a daemon that did not stop
-
-
-def tone_wav(path, seconds=1.0, hz=440, amplitude=8000):
-    with wave.open(str(path), "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(16000)
-        wav.writeframes(array.array("h", (int(amplitude * math.sin(2 * math.pi * hz * i / 16000))
-                                          for i in range(int(seconds * 16000)))).tobytes())
-    return path
 
 
 def test_the_daemon_starts_answers_and_stops(daemons, tmp_path):

@@ -20,6 +20,8 @@ from tests.session_daemon import (
     focus_window,
     open_gtk_target,
     rc_gate_kitty,
+    remote_calls,
+    send_texts,
     start_kitty,
 )
 from tests.exec_trace import ExecTrace
@@ -28,14 +30,6 @@ from tests.real_session import wait_for
 TEXT = "口述的文字：发给聚焦的窗口。"
 SETTLE_S = 0.5  # after the text arrived: time for any stray byte to reach another window
 NO_REMOTE_CONTROL = ("allow_remote_control=no", "listen_on=none", "paste_actions=quote-urls-at-prompt")
-
-
-def remote_calls(execs) -> list[tuple[str, ...]]:
-    return [call.argv for call in execs if call.argv[:2] == ("kitty", "@")]
-
-
-def send_texts(execs) -> list[tuple[str, ...]]:
-    return [argv for argv in remote_calls(execs) if "send-text" in argv]
 
 
 def key_presses(execs) -> list[tuple[str, ...]]:

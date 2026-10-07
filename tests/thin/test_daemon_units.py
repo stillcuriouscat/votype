@@ -37,10 +37,10 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     read_jsonl,
     recording_path,
     sparse_recording,
-    training_rows,
     wait_gone,
 )
 from tests.real_session import wait_for
+from tests.transcribe_run import csv_records
 from tests.votype_cmd import ExitTrace, Fault
 from votype import daemon, desktop
 
@@ -189,7 +189,7 @@ def test_new_recording_path_is_timestamped_and_unique(dictation):
     assert re.fullmatch(r"recording_\d{8}_\d{6}_\d+\.wav", first.name), first.name  # the same-second path
     assert first.with_name(first.name.rsplit("_", 1)[0] + ".wav") in taken
     assert {path: path.read_bytes() for path in taken} == taken  # none overwritten
-    assert [Path(row["audio_path"]) for row in training_rows(app.root)] == [first.resolve(), second.resolve()]
+    assert [Path(row["audio_path"]) for row in csv_records(app.root)] == [first.resolve(), second.resolve()]
 
 
 def hold_until_resized(app, resize) -> Path:

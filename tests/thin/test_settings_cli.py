@@ -4,14 +4,13 @@ votype runs as a process (tests/votype_cmd.py: every run is checked for a crash)
 and read with plain sqlite3 (tests/settings_db.py).
 """
 
-import csv
-from pathlib import Path
 
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, openai_endpoint
 
+from tests.fake_http import LONG_PRIMARY, asr_reply, openai_endpoint
+from tests.transcribe_run import csv_rows
 SECRET = "test-secret-key"
 
 
@@ -27,11 +26,6 @@ def show(config_root) -> dict:
 
 def set_setting(config_root, key, value, *extra):
     return votype(config_root, "settings", "set", key, value, *extra)
-
-
-def read_csv(csv_path: Path) -> list[list[str]]:
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        return list(csv.reader(f))
 
 
 # --- show / defaults -------------------------------------------------------
@@ -156,7 +150,7 @@ def test_flags_override_stored_settings_for_one_run(stored_services, fake_servic
 
     assert primary.requests == [] and len(other_primary.requests) == 1
     assert chat_requests(polishing)[0].json()["model"] == "gpt-override"
-    assert read_csv(config_root / "transcriptions.csv")[1][5] == "gpt-override"
+    assert csv_rows(config_root)[1][5] == "gpt-override"
     stored = show(config_root)
     assert stored["primary-asr"] == primary.base_url
     assert stored["polishing-model"] == "gpt-5.6-terra"

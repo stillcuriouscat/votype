@@ -48,6 +48,11 @@ def proc_stat(pid: int) -> tuple[str, str, int] | None:
     return name, rest[0], int(rest[1])
 
 
+def comm(pid: int) -> str:
+    """The process's command name (/proc/PID/comm), "" when it is gone."""
+    return (proc_stat(pid) or ("",))[0]
+
+
 def ancestors(pid: int) -> list[int]:
     """Parent, grandparent, ... of a process, up to init."""
     found = []
@@ -116,7 +121,7 @@ class DaemonProcess:
 
     def recorder_pids(self) -> list[int]:
         """PIDs of the daemon's child processes that run a recorder (pw-record, arecord)."""
-        return [pid for pid in children(self.pid) if (proc_stat(pid) or ("",))[0] in RECORDER_NAMES]
+        return [pid for pid in children(self.pid) if comm(pid) in RECORDER_NAMES]
 
     def running(self) -> bool:
         return self.process.poll() is None

@@ -232,6 +232,20 @@ def tone(seconds: float, amplitude: int = 8000, hz: float = 440, rate: int = SAM
     return [int(amplitude * math.sin(2 * math.pi * hz * i / rate)) for i in range(int(seconds * rate))]
 
 
+def square(seconds: float, amplitude: int, rate: int = SAMPLE_RATE) -> list[int]:
+    """The samples of a square wave of 1 kHz (8 samples high, 8 low at 16 kHz)."""
+    return [amplitude if (i // 8) % 2 == 0 else -amplitude for i in range(int(seconds * rate))]
+
+
+def tone_power(samples: list[int], hz: float, rate: int = SAMPLE_RATE) -> float:
+    """The power of one frequency in the samples (Goertzel)."""
+    coefficient = 2 * math.cos(2 * math.pi * hz / rate)
+    previous = before = 0.0
+    for sample in samples:
+        previous, before = sample + coefficient * previous - before, previous
+    return previous * previous + before * before - coefficient * previous * before
+
+
 def write_wav(path: Path, samples: list[int], rate: int = SAMPLE_RATE) -> Path:
     """A mono 16-bit WAV of these samples."""
     with wave.open(str(path), "wb") as wav:

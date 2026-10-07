@@ -3,13 +3,12 @@
 The notification barrier is tested in test_real_session.py."""
 
 import array
-import math
 import signal
 import subprocess
 import time
 import wave
 
-from tests.real_session import MIC_SOURCE, RealSession, tone, wait_for, write_wav
+from tests.real_session import MIC_SOURCE, RealSession, tone, tone_power, wait_for, write_wav
 from tests.session_daemon import open_paste_target, paste_target_argv, read_jsonl
 
 
@@ -35,14 +34,6 @@ def test_one_paste_is_one_record_of_the_paste_target(real_desktop: RealSession, 
     assert (tmp_path / "typed.txt").read_text(encoding="utf-8") == first + second  # the mirror of the box
 
 
-def goertzel_power(samples, hz: float, rate: int = 16000) -> float:
-    coefficient = 2 * math.cos(2 * math.pi * hz / rate)
-    previous = before = 0.0
-    for sample in samples:
-        previous, before = sample + coefficient * previous - before, previous
-    return previous * previous + before * before - coefficient * previous * before
-
-
 def record_while_playing(session: RealSession, fixture, output) -> list[int]:
     recorder = subprocess.Popen(["pw-record", "--format=s16", "--rate=16000", "--channels=1", str(output)],
                                 env=session.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -63,4 +54,4 @@ def test_restart_audio_brings_the_microphone_back_after_pipewire_was_killed(real
     assert f'node.name = "{MIC_SOURCE}"' in real_desktop.run("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@")
     samples = record_while_playing(real_desktop, fixture, tmp_path / "recorded.wav")
     assert max(map(abs, samples)) > 1000  # the tone arrived
-    assert goertzel_power(samples, 440) > 100 * goertzel_power(samples, 660)  # at its pitch
+    assert tone_power(samples, 440) > 100 * tone_power(samples, 660)  # at its pitch

@@ -18,18 +18,11 @@ scenarios("daemon.feature")
 RECORDERS = ("pw-record", "arecord")
 
 
-def comm(pid: int) -> str:
-    try:
-        return Path(f"/proc/{pid}/comm").read_text().strip()
-    except OSError:
-        return ""
-
-
 def recorders_under(pid: int) -> list[int]:
     """Live recorder processes whose chain of parents reaches `pid` (only this test's process tree: the
     tests on the other xdist workers may run a recorder of their own)."""
     return [int(entry.name) for entry in Path("/proc").iterdir()
-            if entry.name.isdigit() and comm(int(entry.name)) in RECORDERS
+            if entry.name.isdigit() and blackbox_daemon.comm(int(entry.name)) in RECORDERS
             and pid in blackbox_daemon.ancestors(int(entry.name))]
 
 

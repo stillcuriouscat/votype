@@ -25,11 +25,11 @@ key file lies outside the root. say() changes what the next dictation produces. 
 to a file outside the root.
 """
 
-import csv
 import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import time
@@ -41,10 +41,10 @@ import pytest
 from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import RECORDER_NAMES, DaemonProcess, daemons, proc_stat  # noqa: F401 - fixture
 from tests.exec_trace import ExecCall, ExecTrace
-from tests.fake_http import FakeService, asr_reply, polish_reply, start_service, stop_service
+from tests.fake_http import LONG_PRIMARY, FakeService, asr_reply, polish_reply, start_service, stop_service
 from tests.real_session import Notification, RealSession, real_desktop, tone_wav, wait_for  # noqa: F401
+from tests.transcribe_run import csv_records
 
-LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
 SECONDARY_TEXT = "secondary text"
 POLISHED = "打好的字。"
 MODEL = "test-model"
@@ -141,6 +141,21 @@ def path_without(env: dict, bin_dir: Path, *missing: str) -> dict:
     return {**env, "PATH": str(bin_dir)}
 
 
+def path_of_tools(directory: Path, *names: str) -> Path:
+    """A PATH directory holding only symbolic links to these real tools."""
+    directory.mkdir()
+    for name in names:
+        found = shutil.which(name)
+        assert found, f"{name} is not installed"
+        (directory / name).symlink_to(found)
+    return directory
+
+
+def systemctl_calls(log: Path) -> list:
+    """The calls the systemctl stand-in (tests/thin/fake_bin/systemd) wrote to its log, in order."""
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
 def execve_delay(trace_file: Path, xdotool_delay_us: int) -> votype_cmd.Fault:
     """strace delaying every execve of /usr/bin/xdotool by `xdotool_delay_us` (strace starts the daemon)."""
     xdotool = Path("/usr/bin/xdotool")
@@ -150,15 +165,6 @@ def execve_delay(trace_file: Path, xdotool_delay_us: int) -> votype_cmd.Fault:
 
 
 # --- files -------------------------------------------------------------------------------------------------
-
-def training_rows(root: Path) -> list[dict]:
-    """The rows of <root>/transcriptions.csv ([] before the first one)."""
-    path = root / "transcriptions.csv"
-    if not path.exists():
-        return []
-    with open(path, newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
-
 
 def read_jsonl(path: Path) -> list:
     if not path.exists():
@@ -293,7 +299,7 @@ class SessionDaemon:
         """
         if text is not None:
             self.say(text)
-        rows_before = len(training_rows(self.root))
+        rows_before = len(csv_records(self.root))
         recording = self.start_recording()
         # the recorder streams from the microphone (its file grows past the WAV header) before the tone plays
         wait_for(lambda: recording.exists() and recording.stat().st_size > WAV_HEADER_BYTES, timeout_s=10)
@@ -305,7 +311,7 @@ class SessionDaemon:
         idle = False
         while True:
             now = time.monotonic()
-            if t_row is None and len(training_rows(self.root)) > rows_before:
+            if t_row is None and len(csv_records(self.root)) > rows_before:
                 t_row = now
             if arrived is not None and t_arrived is None and arrived():
                 t_arrived = now
@@ -314,10 +320,10 @@ class SessionDaemon:
                 break
             if now > deadline:
                 raise AssertionError(f"not idle with a new row within {idle_timeout_s} s (status {self.status()}, "
-                                     f"rows {len(training_rows(self.root))} of {rows_before + 1})\n"
+                                     f"rows {len(csv_records(self.root))} of {rows_before + 1})\n"
                                      f"{self.daemon.stderr()[-3000:]}")
             time.sleep(POLL_S)
-        row = training_rows(self.root)[rows_before]
+        row = csv_records(self.root)[rows_before]
         assert row["audio_path"] == str(recording), row
         return Dictation(recording, row, self.trace.execs(since=mark) if self.trace else [], t_row, t_arrived)
 
@@ -563,6 +569,16 @@ def open_terminal_target(session: RealSession, tmp_path: Path, title: str = "vot
     assert "kitty" not in wm_class and any(name in wm_class for name in TERMINAL_WM_CLASSES), wm_class
     wait_for(target.exists)  # cat is reading
     return TextTarget(window, target)
+
+
+def remote_calls(execs: list[ExecCall]) -> list[tuple[str, ...]]:
+    """The argv of every `kitty @ ...` call."""
+    return [call.argv for call in execs if call.argv[:2] == ("kitty", "@")]
+
+
+def send_texts(execs: list[ExecCall]) -> list[tuple[str, ...]]:
+    """The argv of every `kitty @ ... send-text ...` call."""
+    return [argv for argv in remote_calls(execs) if "send-text" in argv]
 
 
 def split_pastes(received: bytes) -> tuple[list[bytes], bytes]:

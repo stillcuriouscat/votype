@@ -21,6 +21,7 @@ from tests.session_daemon import (
     clipboard,
     dictation,  # noqa: F401 - fixture
     rc_gate_kitty,
+    send_texts,
     split_pastes,
     start_kitty,
 )
@@ -79,10 +80,6 @@ def assert_valid_pieces(text: str, pieces: list[bytes]) -> None:
     for piece in pieces:
         assert 0 < len(piece) <= 1024
         piece.decode("utf-8")  # strict: every piece is whole characters
-
-
-def send_texts(execs) -> list[tuple[str, ...]]:
-    return [call.argv for call in execs if call.argv[:2] == ("kitty", "@") and "send-text" in call.argv]
 
 
 def new_pastes(window: KittyWindow, start: int, text: str) -> list[bytes]:

@@ -18,7 +18,8 @@ import random
 import pytest
 
 from tests import settings_db
-from tests.thin.conftest import LONG_PRIMARY, SAMPLE_RATE, asr_reply, polish_reply, write_wav
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.real_session import SAMPLE_RATE, write_wav
 from tests.transcribe_run import ERRORS_LOG, csv_records, run_transcribe, service_flags
 
 NO_SIGNAL_MESSAGE = "Microphone delivered no signal"

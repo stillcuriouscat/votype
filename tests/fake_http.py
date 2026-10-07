@@ -21,6 +21,7 @@ from typing import Callable
 import pytest
 
 HOLD_LIMIT_S = 300.0  # a held request is answered after this long even if the test never releases it
+LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: a primary text that is polished (not Short)
 
 
 @dataclass

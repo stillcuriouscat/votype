@@ -21,12 +21,12 @@ import pytest
 
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
-from tests.fake_http import asr_reply, polish_reply
-from tests.real_session import wait_for
-from tests.thin.conftest import LONG_PRIMARY, tone, write_wav
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.real_session import tone, wait_for, write_wav
 from tests.thin.test_long_recordings import (FakeAsr, FakePolish, long_recording,  # noqa: F401 - fixture
-                                             ONE_PIECE_RETRIES_RUN_S, TWO_PIECES_RETRIES_RUN_S, records, run_limit,
+                                             ONE_PIECE_RETRIES_RUN_S, TWO_PIECES_RETRIES_RUN_S, run_limit,
                                              secondary_asr, sentences, user_message, whole)
+from tests.transcribe_run import csv_records
 
 IPA = "ʈʂɤikɤnixaɪjɑʊtsaɪkeɪwɔtɕjɛ"
 # The system prompt note of A/B option C (stage2.py PHONEME_NOTE), word for word.
@@ -221,7 +221,7 @@ def test_failed_phonemes_are_named_in_the_training_data(services, transcribe, co
 
     transcribe(config_root, recording)
 
-    (row,) = records(config_root)
+    (row,) = csv_records(config_root)
     assert (row["polished"], row["post_processor"], row["failed_step"]) == ("打好的字。", "test-model", "phonemes")
 
 

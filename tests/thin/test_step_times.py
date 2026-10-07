@@ -30,8 +30,8 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     dictation,
     execve_delay,
     fixture_wav,
-    training_rows,
 )
+from tests.transcribe_run import csv_records
 
 PREVIOUS_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
                    "failed_step", "polish", "asr_service", "asr_model"]  # 2026-10-02..05
@@ -98,7 +98,7 @@ def test_each_asr_service_and_polish_are_timed(fake_service, recording, config_r
     result = run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
 
     assert result.returncode == 0, result
-    [row] = training_rows(config_root)
+    [row] = csv_records(config_root)
     assert_took(row["primary_asr_s"], 0.3)
     assert_took(row["secondary_asr_s"], 0.8)
     assert_took(row["polish_s"], 0.5)
@@ -113,7 +113,7 @@ def test_failed_polish_is_timed_until_it_failed(fake_service, recording, config_
     result = run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
 
     assert result.returncode == 0, result
-    [row] = training_rows(config_root)
+    [row] = csv_records(config_root)
     assert row["failed_step"] == "polish"
     assert_took(row["polish_s"], 0.4)
 
@@ -126,7 +126,7 @@ def test_short_transcript_has_no_polish_time(fake_service, recording, config_roo
     result = run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
 
     assert result.returncode == 0, result
-    [row] = training_rows(config_root)
+    [row] = csv_records(config_root)
     assert row["polish"] == "short"
     assert seconds(row["primary_asr_s"]) >= 0 and seconds(row["secondary_asr_s"]) >= 0
     assert row["polish_s"] == ""
@@ -146,7 +146,7 @@ def test_polish_off_times_only_the_single_asr(fake_service, recording, config_ro
     result = votype_cmd.run("--root", config_root, "transcribe", recording)
 
     assert result.returncode == 0, result
-    [row] = training_rows(config_root)
+    [row] = csv_records(config_root)
     assert_took(row[timed], 0.3)
     assert row[untimed] == "" and row["polish_s"] == "" and row["typing_s"] == ""
 
@@ -160,7 +160,7 @@ def test_daemon_times_typing_and_writes_the_row_after_it(dictation, tmp_path):
     app.toggle_round()
 
     assert app.wait_typed([POLISHED])
-    [row] = training_rows(app.root)
+    [row] = csv_records(app.root)
     assert_took(row["polish_s"], 0.3)
     assert_took(row["typing_s"], 0.6)
 
@@ -171,7 +171,7 @@ def test_daemon_that_typed_nothing_has_no_typing_time(dictation):
     app.toggle_round()
 
     app.nothing_typed()
-    [row] = training_rows(app.root)
+    [row] = csv_records(app.root)
     assert row["typing_s"] == "" and row["polish_s"] == ""
 
 
@@ -191,7 +191,7 @@ def test_csv_with_the_previous_header_gets_the_time_columns(fake_service, record
     content = (config_root / "transcriptions.csv").read_bytes()
     assert content.split(b"\r\n", 1)[0].decode() == ",".join(HEADER)
     assert old_row_bytes in content
-    old, new = training_rows(config_root)
+    old, new = csv_records(config_root)
     assert [old[column] for column in PREVIOUS_HEADER] == old_row
     assert all(old[column] in (None, "") for column in TIME_COLUMNS)
     assert seconds(new["polish_s"]) >= 0

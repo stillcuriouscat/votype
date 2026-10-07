@@ -38,9 +38,9 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     proc_stat,
     recording_path,
     sparse_recording,
-    training_rows,
     wait_gone,
 )
+from tests.transcribe_run import csv_records
 
 
 def numbered_text(sentence: str, length: int) -> str:
@@ -256,7 +256,7 @@ def test_status_returns_to_idle_only_after_typing(dictation, tmp_path):
     wait_for(lambda: app.status() == "idle", timeout_s=20)
 
     assert app.typed() == [POLISHED]  # read at once: typing ended before idle
-    assert float(training_rows(app.root)[0]["typing_s"]) >= 1.0  # guard: the delay was in effect
+    assert float(csv_records(app.root)[0]["typing_s"]) >= 1.0  # guard: the delay was in effect
 
 
 def test_rapid_concurrent_toggles_settle_without_orphans(dictation, tmp_path):
@@ -391,7 +391,7 @@ def test_short_transcript_types_primary_without_polish(dictation):
 
     assert app.wait_typed(["好的，可以。"])
     app.nothing_reported()
-    row = training_rows(app.root)[0]
+    row = csv_records(app.root)[0]
     assert (row["secondary_asr"], row["post_processor"], row["polish"]) == ("Okay, that works for me.", "", "short")
 
 
@@ -439,7 +439,7 @@ def test_recorder_dying_mid_recording_reports_its_error(dictation):
     message = app.only_report()
     assert "stopped while recording" in message and "code 1" in message and "Broken pipe" in message
     assert "Recording interrupted" in message
-    assert [row["polished"] for row in training_rows(app.root)] == [POLISHED]
+    assert [row["polished"] for row in csv_records(app.root)] == [POLISHED]
     app.session.restart_audio()
     dictation(paste_target=False).toggle_round()  # an unrelated daemon still works: nothing global was left behind
 
@@ -458,7 +458,7 @@ def test_typing_failure_reports_the_full_text_and_the_next_recording_works(dicta
     message = app.only_report()
     assert "Could not type the text" in message and polished in message
     assert "xdotool getactivewindow failed: XGetWindowProperty[_NET_ACTIVE_WINDOW] failed" in message
-    assert [row["polished"] for row in training_rows(app.root)] == [polished]
+    assert [row["polished"] for row in csv_records(app.root)] == [polished]
     app.open_paste_target()
     app.toggle_round()
     assert app.wait_typed([polished])
@@ -542,7 +542,7 @@ def test_long_text_is_polished_typed_and_stored_in_full(dictation):
     user = app.polishing.requests[0].json()["messages"][1]["content"]
     assert user == f"Chinese ASR: {primary}\nEnglish ASR: {secondary.strip()}"
     assert app.wait_typed([polished])
-    row = training_rows(app.root)[0]
+    row = csv_records(app.root)[0]
     assert (row["primary_asr"], row["secondary_asr"], row["polished"]) == (primary, secondary.strip(), polished)
     app.nothing_reported()
 
@@ -647,7 +647,7 @@ def test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed(dictation,
     assert "stopped while recording" in message and "code -9" in message and line in message
     assert "Recording interrupted" in message
     assert message in app.errors_log()
-    assert [row["polished"] for row in training_rows(app.root)] == [POLISHED]  # processed and kept
+    assert [row["polished"] for row in csv_records(app.root)] == [POLISHED]  # processed and kept
 
 
 # --- retention ------------------------------------------------------------------
@@ -806,7 +806,7 @@ def test_missing_api_key_file_is_a_polish_failure(dictation):
     assert "Polishing endpoint" in message and str(app.key_file) in message
     assert "Using the primary ASR text unpolished." in message
     assert app.polishing.requests == []
-    row = training_rows(app.root)[0]
+    row = csv_records(app.root)[0]
     assert (row["primary_asr"], row["polished"], row["failed_step"]) == (LONG_PRIMARY, LONG_PRIMARY, "polish")
 
 

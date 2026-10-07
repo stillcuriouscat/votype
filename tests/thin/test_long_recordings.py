@@ -20,7 +20,6 @@ the real ones (1 + 2 + 4 s); short timeouts are settings rows.
 
 import array
 import collections
-import csv
 import io
 import re
 import threading
@@ -31,8 +30,9 @@ from pathlib import Path
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.thin.conftest import SAMPLE_RATE
 
+from tests.real_session import SAMPLE_RATE
+from tests.transcribe_run import csv_records
 PIECE_MAX_S = 290.0
 SERVICE_LIMIT_S = 300.0  # sensevoice.service --max-audio-seconds 300
 TRIES_PER_PIECE = 4  # the first request and three retries (user decision 2026-10-05)
@@ -286,11 +286,6 @@ def numbers_in(text: str) -> list[int]:
     return [int(n) for n in re.findall(r"第(\d+)句", text)]
 
 
-def records(config_root) -> list[dict]:
-    with open(config_root / "transcriptions.csv", newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
-
-
 def spans(message: str) -> list[tuple[int, int]]:
     def seconds(h, m, s):
         return int(h or 0) * 3600 + int(m) * 60 + int(s)
@@ -425,7 +420,7 @@ def test_english_words_at_a_cut_are_kept_apart(services, long_recording, run_cli
 
     run_cli(recording, primary, secondary, polishing)
 
-    assert re.search(r"word\d+ word\d+", records(config_root)[0]["primary_asr"])  # a space at the cut
+    assert re.search(r"word\d+ word\d+", csv_records(config_root)[0]["primary_asr"])  # a space at the cut
 
 
 @run_limit(HOUR_RUN_S)
@@ -441,7 +436,7 @@ def test_one_hour_recording_is_typed_in_full(session, services, long_recording, 
     assert len(primary[0].durations) >= 13
     assert all(d <= PIECE_MAX_S for d in primary[0].durations)
     assert len(polishing[1].requests) == 1
-    assert len(records(config_root)) == 1
+    assert len(csv_records(config_root)) == 1
 
 
 def test_one_piece_in_flight_per_asr_service_both_services_at_once(services, long_recording, run_cli):
@@ -497,7 +492,7 @@ def test_primary_failing_for_one_piece_after_its_retries(session, services, long
     numbers = numbers_in(result.stdout)
     assert 60 not in numbers and numbers == sorted(numbers) and numbers[0] == 0 and numbers[-1] == 109
     assert len(polishing[1].requests) == 1
-    assert records(config_root)[0]["failed_step"] == "primary_asr_pieces"
+    assert csv_records(config_root)[0]["failed_step"] == "primary_asr_pieces"
 
 
 @run_limit(TWO_PIECES_RETRIES_RUN_S)
@@ -515,7 +510,7 @@ def test_primary_failing_for_every_piece_types_nothing(session, services, long_r
     assert len(reported) == 1
     assert "failed for 2 of 2 pieces (each tried 4 times): HTTP 500" in reported[0]
     assert "(all pieces)" in reported[0] and "Nothing was typed." in reported[0]
-    assert records(config_root)[0]["failed_step"] == "primary_asr"
+    assert csv_records(config_root)[0]["failed_step"] == "primary_asr"
 
 
 @run_limit(ONE_PIECE_RETRIES_RUN_S)
@@ -570,7 +565,7 @@ def test_polish_failing_types_the_whole_primary_text(session, services, long_rec
     reported = bodies(session)
     assert len(reported) == 1
     assert reported[0].startswith("Polishing endpoint failed: HTTP 500")
-    assert records(config_root)[0]["failed_step"] == "polish"
+    assert csv_records(config_root)[0]["failed_step"] == "polish"
 
 
 @run_limit(TWO_PIECES_RETRIES_RUN_S)
@@ -639,7 +634,7 @@ def test_long_recording_polish_timeout_reads_the_per_character_setting(session, 
     assert result.stdout == whole(range(60)) + "\n"
     reported = bodies(session)
     assert len(reported) == 1 and "no response within" in reported[0]
-    assert records(config_root)[0]["failed_step"] == "polish"
+    assert csv_records(config_root)[0]["failed_step"] == "polish"
 
 
 def test_recording_of_one_piece_keeps_the_normal_polish_timeout(session, services, long_recording, run_cli):
@@ -686,7 +681,7 @@ def test_one_csv_row_per_recording_with_the_joined_texts(services, long_recordin
 
     result = run_cli(recording, primary, secondary, polishing)
 
-    rows = records(config_root)
+    rows = csv_records(config_root)
     assert len(rows) == 1
     row = rows[0]
     assert row["audio_path"] == str(recording.resolve())
@@ -706,7 +701,7 @@ def test_long_recording_with_a_short_primary_text_is_a_short_transcript(services
     assert result.returncode == 0
     assert result.stdout == "好好\n"
     assert polishing[1].requests == []
-    assert records(config_root)[0]["polish"] == "short"
+    assert csv_records(config_root)[0]["polish"] == "short"
 
 
 def test_silent_piece_adds_nothing_to_either_text(services, long_recording, run_cli, config_root):
@@ -719,7 +714,7 @@ def test_silent_piece_adds_nothing_to_either_text(services, long_recording, run_
     assert result.returncode == 0
     assert len(primary[0].durations) == 3
     assert result.stdout == f"【{whole(range(20))}】\n"  # no "。" from the pause
-    assert HALLUCINATION not in records(config_root)[0]["secondary_asr"]  # Whisper's pause sentence is dropped
+    assert HALLUCINATION not in csv_records(config_root)[0]["secondary_asr"]  # Whisper's pause sentence is dropped
 
 
 def test_short_piece_inside_a_long_recording_is_polished_with_the_rest(services, long_recording, run_cli):
@@ -780,4 +775,4 @@ def test_polish_off_single_asr_failing_for_one_piece(session, fake_service, poli
     assert len(reported) == 1 and "failed for 1 of 2 pieces (each tried 4 times)" in reported[0]
     numbers = numbers_in(result.stdout)
     assert numbers and 3 not in numbers and numbers[-1] == 59
-    assert records(config_root)[0]["failed_step"] == "single_asr_pieces"
+    assert csv_records(config_root)[0]["failed_step"] == "single_asr_pieces"

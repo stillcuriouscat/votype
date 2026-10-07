@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.thin.conftest import LONG_PRIMARY, asr_reply, polish_reply, square, tone, write_wav
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.real_session import square, tone, write_wav
 from tests.transcribe_run import csv_rows, run_transcribe, service_flags
 
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",

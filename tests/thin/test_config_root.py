@@ -10,8 +10,8 @@ import re
 import pytest
 
 from tests import daemon_protocol, settings_db, votype_cmd
-from tests.fake_http import asr_reply, polish_reply
-from tests.thin.conftest import LONG_PRIMARY, tone, write_wav
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.real_session import tone, write_wav
 
 PRODUCTION_DIR_NAME = ".config/voice-input"
 

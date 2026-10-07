@@ -31,6 +31,7 @@ from tests.blackbox_daemon import status_of
 from tests.exec_trace import ExecCall, ExecTrace
 from tests.fake_http import asr_reply, polish_reply
 from tests.real_session import RealSession, wait_for
+from tests.session_daemon import path_of_tools, systemctl_calls
 from votype import daemon
 from votype.config import DEFAULT_CONFIG_ROOT, ConfigRoot
 
@@ -203,20 +204,6 @@ def test_hung_daemon_is_replaced_and_says_so(real_desktop, dictation_root, tmp_p
     assert status_of(root, real_desktop.env) == "idle"
 
 
-def systemctl_calls(log: Path) -> list:
-    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-
-
-def path_of_real_tools(directory: Path, *names: str) -> Path:
-    """A PATH directory holding only symbolic links to these real tools."""
-    directory.mkdir()
-    for name in names:
-        found = shutil.which(name)
-        assert found, f"{name} is not installed"
-        (directory / name).symlink_to(found)
-    return directory
-
-
 @pytest.mark.parametrize("case", ["other-root", "default-root-unit-not-installed", "default-root-no-systemctl"])
 def test_any_other_case_runs_votype_daemon_on_the_root(real_desktop, dictation_root, tmp_path, case):
     """Not systemd's case: toggle runs this build's own command (VOTYPE_DAEMON_ARGV) with `--root R daemon`."""
@@ -225,7 +212,7 @@ def test_any_other_case_runs_votype_daemon_on_the_root(real_desktop, dictation_r
     env = {key: value for key, value in real_desktop.env.items() if key != "VOTYPE_ROOT"}
     env.update(HOME=str(home), VOTYPE_FAKE_SYSTEMCTL_LOG=str(systemctl_log))
     if case == "default-root-no-systemctl":
-        env["PATH"] = str(path_of_real_tools(tmp_path / "bin", "notify-send", "xdotool", "xclip", "xprop",
+        env["PATH"] = str(path_of_tools(tmp_path / "bin", "notify-send", "xdotool", "xclip", "xprop",
                                              "pw-record"))
     else:  # the systemctl stand-in (in the repository: /tmp is noexec)
         env["PATH"] = f"{FAKE_BIN / 'systemd'}{os.pathsep}{env['PATH']}"
