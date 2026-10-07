@@ -20,7 +20,6 @@ STILL_IMPORTING = {
     "thin/conftest.py",
     "thin/daemon_harness.py",
     "thin/test_cli_commands.py",
-    "thin/test_config_root.py",
     "thin/test_daemon.py",
     "thin/test_daemon_start.py",
     "thin/test_daemon_units.py",
