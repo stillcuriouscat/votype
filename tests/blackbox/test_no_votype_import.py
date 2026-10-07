@@ -21,11 +21,7 @@ STILL_IMPORTING = {
     "thin/test_cli_commands.py",
     "thin/test_daemon_start.py",
     "thin/test_daemon_units.py",
-    "thin/test_desktop.py",
-    "thin/test_kitty_chunks.py",
     "thin/test_package.py",
-    "thin/test_paste_typing.py",
-    "thin/test_recorder_fallback.py",
 }
 
 
