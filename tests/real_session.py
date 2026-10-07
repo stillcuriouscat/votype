@@ -205,6 +205,22 @@ def _start_audio(session: RealSession) -> None:
     wait_for(lambda: f'node.name = "{MIC_SOURCE}"' in session.run("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"))
 
 
+def start_pulse(session: RealSession) -> str:
+    """Start pipewire-pulse (PipeWire's PulseAudio server) in the session, so the real pactl works there;
+    returns its PULSE_SERVER address. Not part of every session: votype itself does not use it."""
+    native = Path(session.env["XDG_RUNTIME_DIR"], "pulse", "native")
+    session.start(["pipewire-pulse"])
+    wait_for(native.is_socket)
+    return f"unix:{native}"
+
+
+def notify_fence(session: RealSession) -> None:
+    """Send a notification of the app "probe" and wait until dbus-monitor logged it: every Notify call
+    made before has been logged too."""
+    subprocess.run(["notify-send", "--app-name=probe", "probe", "fence"], env=session.env, check=True, timeout=10)
+    wait_for(lambda: any(n.app_name == "probe" for n in session.notifications()))
+
+
 @contextmanager
 def real_session(home: Path):
     """Start a RealSession under `home` (a new directory); everything it started is stopped afterwards."""
