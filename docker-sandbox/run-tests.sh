@@ -7,8 +7,28 @@
 #                        0 runs every test in the one pytest process, in order (for debugging)
 #   VOTYPE_CMD           the votype command line the black-box tests run, as seen inside the sandbox
 #                        (default: /usr/bin/python3 -m votype, from /workspace)
+#   VOTYPE_CMD_FILE      a votype executable on the host (a Rust Candidate's /usr/bin/votype, extracted
+#                        by scripts/pre-release-check): mounted read-only into the sandbox and run as
+#                        VOTYPE_CMD (VOTYPE_CMD must then be unset)
+#   VOTYPE_RUST=1        build the Rust votype of this checkout first (lib.sh sandbox_build_rust, no network) and
+#                        run the tests on it (as VOTYPE_CMD_FILE; its version is votype/__init__.py's)
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+if [ "${VOTYPE_RUST:-}" = 1 ]; then
+    [ -z "${VOTYPE_CMD:-}${VOTYPE_CMD_FILE:-}" ] || sandbox_die "VOTYPE_RUST=1 builds the binary: unset VOTYPE_CMD and VOTYPE_CMD_FILE"
+    sandbox_check_docker
+    VOTYPE_CMD_FILE="$(sandbox_build_rust)"
+    VOTYPE_EXPECTED_VERSION="${VOTYPE_EXPECTED_VERSION:-$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' "$REPO_ROOT/votype/__init__.py")}"
+fi
+votype_cmd="${VOTYPE_CMD:-/usr/bin/python3 -m votype}"
+votype_mount=()
+if [ -n "${VOTYPE_CMD_FILE:-}" ]; then
+    [ -z "${VOTYPE_CMD:-}" ] || sandbox_die "set VOTYPE_CMD or VOTYPE_CMD_FILE, not both"
+    [ -f "$VOTYPE_CMD_FILE" ] && [ -x "$VOTYPE_CMD_FILE" ] || sandbox_die "not an executable file: $VOTYPE_CMD_FILE"
+    votype_cmd=/opt/votype-under-test/votype
+    votype_mount=(--volume "$(realpath "$VOTYPE_CMD_FILE")":"$votype_cmd":ro)
+fi
 
 test_paths=()
 if [ -n "${VOTYPE_TEST_PATH:-}" ]; then
@@ -48,7 +68,7 @@ chmod 0644 "$git_files"  # read by the sandbox user
 # For the default VOTYPE_CMD (this checkout) it is __version__ in votype/__init__.py, read as scripts/build-deb.sh
 # reads it; with another VOTYPE_CMD (an extracted .deb, a Rust binary) set VOTYPE_EXPECTED_VERSION as well.
 expected_version="${VOTYPE_EXPECTED_VERSION:-}"
-if [ -z "$expected_version" ] && [ -z "${VOTYPE_CMD:-}" ]; then
+if [ -z "$expected_version" ] && [ -z "${VOTYPE_CMD:-}${VOTYPE_CMD_FILE:-}" ]; then
     expected_version="$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' "$REPO_ROOT/votype/__init__.py")"
 fi
 
@@ -59,5 +79,5 @@ sandbox_run "$image" \
     --tmpfs /exec:rw,exec,nosuid,nodev,size=64m,mode=1777 --env VOTYPE_TEST_EXEC_DIR=/exec \
     --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files \
     --env VOTYPE_EXPECTED_VERSION="$expected_version" \
-    --env VOTYPE_CMD="${VOTYPE_CMD:-/usr/bin/python3 -m votype}" -- \
+    "${votype_mount[@]}" --env VOTYPE_CMD="$votype_cmd" -- \
     python -m pytest -p no:cacheprovider "${parallel[@]}" "${test_paths[@]}" "$@"
