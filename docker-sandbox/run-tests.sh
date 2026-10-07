@@ -68,7 +68,7 @@ chmod 0644 "$git_files"  # read by the sandbox user
 # For the default VOTYPE_CMD (this checkout) it is __version__ in votype/__init__.py, read as scripts/build-deb.sh
 # reads it; with another VOTYPE_CMD (an extracted .deb, a Rust binary) set VOTYPE_EXPECTED_VERSION as well.
 expected_version="${VOTYPE_EXPECTED_VERSION:-}"
-if [ -z "$expected_version" ] && [ -z "${VOTYPE_CMD:-}${VOTYPE_CMD_FILE:-}" ]; then
+if [ -z "$expected_version" ] && [ -z "${VOTYPE_CMD:-}" ] && [ -z "${VOTYPE_CMD_FILE:-}" ]; then
     expected_version="$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' "$REPO_ROOT/votype/__init__.py")"
 fi
 

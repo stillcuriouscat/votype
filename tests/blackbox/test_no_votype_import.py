@@ -11,11 +11,6 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
 STILL_IMPORTING = {
-    "real/asr_contract.py",
-    "real/long_recordings.py",
-    "real/phoneme_polish.py",
-    "real/polish_contract.py",
-    "real/services.py",
     "thin/daemon_harness.py",
     "thin/test_cli_commands.py",
     "thin/test_daemon_start.py",

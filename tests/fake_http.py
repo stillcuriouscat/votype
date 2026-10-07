@@ -14,6 +14,8 @@ import json
 import socket
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
@@ -179,15 +181,22 @@ def openai_endpoint(polished_text, model_ids):
     return lambda request: models(request) if request.method == "GET" else chat(request)
 
 
-def free_port_url() -> str:
-    """Base URL of a local port nobody listens on (connection refused)."""
+@contextmanager
+def closed_port() -> Iterator[str]:
+    """Base URL of a local port nobody listens on (connection refused), held while the block runs.
+
+    The socket is bound but never listens: a connection to the port is refused, and no other socket can take
+    the port meanwhile. A port that was only free for a moment can be handed to the next socket bound to
+    port 0, such as another test's fake service, which then answers (2026-10-07: a "connection refused" test
+    got HTTP 500 from a fake service of a test on another worker).
+    """
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    return f"http://127.0.0.1:{port}/v1"
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
 
 
 @pytest.fixture
-def closed_port_url() -> str:
-    """Base URL of a local port nobody listens on (connection refused)."""
-    return free_port_url()
+def closed_port_url():
+    """Base URL of a local port nobody listens on (connection refused), held for the test (closed_port)."""
+    with closed_port() as url:
+        yield url

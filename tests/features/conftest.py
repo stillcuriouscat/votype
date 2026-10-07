@@ -15,10 +15,10 @@ import json
 import os
 import re
 import shutil
-import socket
 import threading
 import time
 import wave
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,7 +32,7 @@ from pytest_bdd import given, parsers, step, then, when
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import kill_process_group, start_daemon
 from tests.drivers.setup_driver import CLEAR, CTRL_C, ENTER, drive, votype_command
-from tests.fake_http import RecordedRequest
+from tests.fake_http import RecordedRequest, closed_port
 from tests.settings_page_client import page_url
 
 CHROMIUM = shutil.which("chromium") or "/usr/bin/chromium"
@@ -153,10 +153,9 @@ def start_fake(kind: str, port: int = 0, models=()) -> Fake:
     return fake
 
 
-def unused_port_url() -> str:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
+def unused_port_url(world) -> str:
+    """A local port nobody listens on, held until the scenario ends (tests/fake_http.py closed_port)."""
+    return world.held_ports.enter_context(closed_port())
 
 
 # --- the world of one scenario ----------------------------------------------------------------
@@ -202,9 +201,10 @@ def world(tmp_path, chromium):
     state = SimpleNamespace(
         home=home, root=tmp_path / "root", out_dir=tmp_path / "daemon", fakes={},
         other=None, result=None, before=None, command=None, daemon=None, page_url=None,
-        chromium=chromium, context=None, page=None, pending_routes=[],
+        chromium=chromium, context=None, page=None, pending_routes=[], held_ports=ExitStack(),
     )
     yield state
+    state.held_ports.close()
     for fake in list(state.fakes.values()) + ([state.other] if state.other else []):
         fake.stop()
     if state.context is not None:
@@ -421,7 +421,7 @@ def run_setup(world, datatable):
 @when(parsers.parse("用户运行 votype settings set {key} {value}"))
 def run_settings_set(world, key, value):
     value = value.replace("<另一个地址>", world.other.url if world.other else "")
-    value = value.replace("<没有服务的地址>", unused_port_url())
+    value = value.replace("<没有服务的地址>", unused_port_url(world))
     world.command = votype_cli(world, "settings", "set", key, value)
 
 
@@ -484,12 +484,12 @@ def switch_on(world, service):
 @when(parsers.parse('用户打开 "音素服务" 的开关，地址填一个没有服务的端口'))
 def phoneme_on_dead(world):
     world.page.check("#phoneme-service-state")
-    world.page.fill("#phoneme-service", unused_port_url())
+    world.page.fill("#phoneme-service", unused_port_url(world))
 
 
 @when('用户把 "润色服务" 的地址改成一个没有服务的端口，并点 "Load models"')
 def endpoint_to_dead_port(world):
-    world.page.fill("#polishing-endpoint", unused_port_url())
+    world.page.fill("#polishing-endpoint", unused_port_url(world))
     world.page.click("#reload-models")
 
 
