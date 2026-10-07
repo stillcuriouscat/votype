@@ -25,6 +25,7 @@ import re
 import signal
 import subprocess
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +51,8 @@ NOTIFY_CALL = re.compile(
     re.MULTILINE)
 URGENCY_HINT = re.compile(r'string "urgency"\n\s+variant\s+byte (\d)')
 URGENCY_NAMES = {0: "low", 1: "normal", 2: "critical"}
+BARRIER_APP = "votype-test-barrier"  # the app name of the notifications_before_barrier() marker
+BARRIER_TIMEOUT_S = 10.0
 
 
 def wait_for(predicate, timeout_s: float = STARTUP_TIMEOUT_S, interval_s: float = 0.05):
@@ -149,6 +152,33 @@ class RealSession:
 
     def notifications(self) -> list[Notification]:
         return parse_notifications(self.notify_log.read_text(encoding="utf-8", errors="replace"))
+
+    def notifications_before_barrier(self, timeout_s: float = BARRIER_TIMEOUT_S) -> list[Notification]:
+        """Every notification sent before this call (earlier barriers left out), once all of them are surely
+        in the log.
+
+        Sends a barrier notification with the real notify-send and waits until dbus-monitor has recorded
+        it: the bus delivers messages in order, so every Notify call that was sent before (e.g. by a
+        votype process that has exited) is in the log above it. Checks that the parser found every
+        Notify call above the barrier (a call it skipped would make an `== []` check pass for nothing).
+        """
+        marker = f"{BARRIER_APP} {uuid.uuid4().hex}"
+        subprocess.run(["notify-send", "-a", BARRIER_APP, BARRIER_APP, marker], env=self.env, check=True,
+                       timeout=timeout_s, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        def barrier_call():
+            log = self.notify_log.read_text(encoding="utf-8", errors="replace")
+            for call in NOTIFY_CALL.finditer(log):
+                if call["body"] == marker:
+                    return log[:call.start()]
+            return None
+
+        before = wait_for(barrier_call, timeout_s=timeout_s)
+        found = parse_notifications(before)
+        raw_calls = sum(1 for line in before.splitlines() if "member=Notify" in line)
+        assert raw_calls == len(found), (
+            f"{raw_calls} Notify calls in the dbus-monitor log, but {len(found)} parsed:\n{before}")
+        return [notification for notification in found if notification.app_name != BARRIER_APP]
 
 
 def session_env(home: Path) -> dict:
