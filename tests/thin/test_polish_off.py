@@ -343,7 +343,7 @@ def test_daemon_transcriber_reads_polish_off_per_recording(root, services, real_
         """One Recording through the hotkey command; the status changes it caused."""
         start = len(daemon.stderr())
         assert daemon.votype("toggle").returncode == 0
-        real_desktop.play(sound)
+        real_desktop.play(sound, into=daemon.recording())
         assert daemon.votype("toggle").returncode == 0
         daemon.wait_status("idle")
         wait_for(lambda: typed() == expected, timeout_s=10.0)

@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from tests import daemon_protocol, votype_cmd
+from tests.real_session import recorder_output
 
 READY_TIMEOUT_S = 30.0
 STOP_TIMEOUT_S = 10.0
@@ -122,6 +123,11 @@ class DaemonProcess:
     def recorder_pids(self) -> list[int]:
         """PIDs of the daemon's child processes that run a recorder (pw-record, arecord)."""
         return [pid for pid in children(self.pid) if comm(pid) in RECORDER_NAMES]
+
+    def recording(self) -> Path:
+        """The file the daemon's one recorder is writing (what RealSession.play() waits for)."""
+        [recorder] = self.recorder_pids()
+        return recorder_output(recorder)
 
     def running(self) -> bool:
         return self.process.poll() is None

@@ -106,7 +106,7 @@ def test_start_then_stop_types_the_text(real_desktop, daemons, dictation_root, p
 
     started = cli_run(under_test, "start")
     status_while_recording = under_test.status()
-    real_desktop.play(tone_wav(tmp_path / "tone.wav"))
+    real_desktop.play(tone_wav(tmp_path / "tone.wav"), into=under_test.recording())
     stopped = cli_run(under_test, "stop")
     idle_then_settle(under_test)
 
@@ -122,7 +122,7 @@ def test_start_while_recording_is_refused_and_keeps_the_recording(real_desktop, 
     under_test = daemons(dictation_root(), env=real_desktop.env)
     mirror = paste_target()
     assert cli_run(under_test, "start")[0] == 0
-    real_desktop.play(tone_wav(tmp_path / "tone.wav"))
+    real_desktop.play(tone_wav(tmp_path / "tone.wav"), into=under_test.recording())
     recorders_before = under_test.recorder_pids()
 
     exit_code, output = cli_run(under_test, "start")
@@ -161,7 +161,7 @@ def test_start_while_processing_is_refused(real_desktop, daemons, dictation_root
     mirror = paste_target()
     try:
         assert cli_run(under_test, "start")[0] == 0
-        real_desktop.play(tone_wav(tmp_path / "tone.wav"))
+        real_desktop.play(tone_wav(tmp_path / "tone.wav"), into=under_test.recording())
         assert cli_run(under_test, "stop")[0] == 0
         wait_until(lambda: under_test.status() in ("processing", "polishing"), 15, "processing or polishing")
 
@@ -296,7 +296,7 @@ def test_daemon_on_a_machine_without_pipewire_records_with_arecord(real_desktop,
     assert cli_run(under_test, "toggle")[0] == 0
     recorders = under_test.recorder_pids()
     recorder_names = [comm(pid) for pid in recorders]
-    real_desktop.play(tone_wav(tmp_path / "tone.wav"))
+    real_desktop.play(tone_wav(tmp_path / "tone.wav"), into=under_test.recording())
     assert cli_run(under_test, "toggle")[0] == 0
     idle_then_settle(under_test)
 

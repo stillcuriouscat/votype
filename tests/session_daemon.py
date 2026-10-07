@@ -42,7 +42,8 @@ from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import RECORDER_NAMES, DaemonProcess, daemons, proc_stat  # noqa: F401 - fixture
 from tests.exec_trace import ExecCall, ExecTrace
 from tests.fake_http import LONG_PRIMARY, FakeService, asr_reply, polish_reply, start_service, stop_service
-from tests.real_session import Notification, RealSession, real_desktop, tone_wav, wait_for  # noqa: F401
+from tests.real_session import (Notification, RealSession, real_desktop, recorder_output,  # noqa: F401
+                                tone_wav, wait_for)
 from tests.transcribe_run import csv_records
 
 SECONDARY_TEXT = "secondary text"
@@ -253,7 +254,8 @@ class SessionDaemon:
         return votype_cmd.run("--root", self.root, *args, **run_args)
 
     def play(self) -> None:
-        self.session.play(self.fixture)
+        """The fixture into the microphone; returns once the Recording holds all of it."""
+        self.session.play(self.fixture, into=recorder_output(self.recorder_pid()))
 
     def say(self, text: str, primary: str | None = None) -> None:
         """What the next dictation produces: the Polish output `text`, from the primary ASR text `primary`

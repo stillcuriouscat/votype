@@ -229,7 +229,7 @@ class Run:
             raise RuntimeError(f"`votype {start}` did not start a Recording: {started.stdout!r} {started.stderr!r}")
         recording = Path(found[1])
         self.wait(lambda: recording.exists() and recording.stat().st_size > WAV_HEADER_BYTES, 10, "recorder streams")
-        self.session.play(self.tone_for_microphone())
+        self.session.play(self.tone_for_microphone(), into=recording)
         self.votype(stop)
         self.wait(lambda: self.status() == "idle" and (not row or self.csv_rows() > rows), SETTLE_S, "idle")
 
