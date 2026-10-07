@@ -9,19 +9,24 @@ and the pieces' phonemes are joined like the Transcript.
 
 The Phoneme service is off unless the user turns it on in Settings. When it is off, nothing is sent
 to it; when it fails, Polish runs without phonemes and the failure is reported once.
+
+Black-box: votype runs as a process (tests/votype_cmd.py) inside a RealSession; notifications are read
+back from the session bus, the daemon records the virtual microphone and types into a GTK window.
 """
 
 import time
-from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, all_on, asr_reply, polish_reply, store
-from tests.thin.test_daemon import start_daemon, toggle_round  # noqa: F401 - start_daemon is a fixture
-from tests.thin.test_long_recordings import (FakeAsr, FakePolish, long_recording, no_retry_delay,  # noqa: F401
-                                             records, secondary_asr, sentences, user_message, whole)
-from votype import cli, polish, settings
-from votype.config import ConfigRoot
+from tests import settings_db, votype_cmd
+from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
+from tests.fake_http import asr_reply, polish_reply
+from tests.real_session import wait_for
+from tests.thin.conftest import LONG_PRIMARY, tone, write_wav
+from tests.thin.test_long_recordings import (FakeAsr, FakePolish, long_recording,  # noqa: F401 - fixture
+                                             ONE_PIECE_RETRIES_RUN_S, TWO_PIECES_RETRIES_RUN_S, records, run_limit,
+                                             secondary_asr, sentences, user_message, whole)
 
 IPA = "ʈʂɤikɤnixaɪjɑʊtsaɪkeɪwɔtɕjɛ"
 # The system prompt note of A/B option C (stage2.py PHONEME_NOTE), word for word.
@@ -29,6 +34,18 @@ PHONEME_NOTE = ("The user message may end with a line \"Phonemes (IPA):\" — wh
                 "without tones and without word boundaries. Use it only as evidence of how the words were pronounced "
                 "(especially English terms); never copy IPA into the output.")
 PHONEME_MODEL = "zipa-small-crctc-ns-700k"
+RESOURCES = votype_cmd.REPO_ROOT / "votype" / "resources"
+PASTE_TARGET = Path(__file__).with_name("paste_target.py")  # a GTK text box mirrored into a file
+SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject
+TARGET_TITLE = "votype-paste-target"
+SETTLE_TIMEOUT_S = 15.0
+
+
+def resource_system_prompt() -> str:
+    """The system prompt without phonemes: the merge prompt and the Term list from votype's resource files."""
+    prompt = (RESOURCES / "polish-system.txt").read_text(encoding="utf-8").strip()
+    terms = (RESOURCES / "terms.txt").read_text(encoding="utf-8").strip()
+    return f"{prompt}\n\n术语表（出现时按此拼写）：\n{terms}\n"
 
 
 def system_prompt(request) -> str:
@@ -37,6 +54,15 @@ def system_prompt(request) -> str:
 
 def polish_posts(polishing) -> list:
     return [request for request in polishing.requests if request.method == "POST"]
+
+
+@pytest.fixture
+def session(real_desktop):
+    return real_desktop
+
+
+def on_off(on: bool) -> str:
+    return settings_db.ON if on else settings_db.OFF
 
 
 @pytest.fixture
@@ -50,37 +76,53 @@ def services(fake_service):
         secondary = fake_service(asr_reply("secondary text"), delay_s=asr_delay_s)
         polishing = fake_service(polish_reply("打好的字。"))
         phoneme = fake_service(phoneme_reply or asr_reply(IPA), delay_s=phoneme_delay_s)
-        store(config_root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file,
-                                  phoneme_service=phoneme_url or phoneme.base_url, phoneme_service_on=phoneme_on,
-                                  polish_enabled=polish_enabled))
+        settings_db.write_rows(config_root, settings_db.all_on_rows(
+            primary.base_url, secondary.base_url, polishing.base_url, api_key_file,
+            phoneme_service=phoneme_url or phoneme.base_url, phoneme_service_state=on_off(phoneme_on),
+            polish=on_off(polish_enabled)))
         return primary, secondary, polishing, phoneme
 
     return start
 
 
-def transcribe(config_root, recording) -> int:
-    return cli.main(["--root", str(config_root), "transcribe", str(recording)])
+@pytest.fixture
+def transcribe(session):
+    """Factory: transcribe(config_root, recording, *args, timeout=30) -> CompletedProcess of
+    `votype --root R transcribe WAV ARGS...` (the stored Settings, no service flags) in the RealSession."""
+
+    def run(config_root, recording, *args, timeout=votype_cmd.DEFAULT_TIMEOUT_S):
+        return votype_cmd.run("--root", config_root, "transcribe", recording, *args, env=session.env,
+                              timeout=timeout)
+
+    return run
+
+
+def notifications_and_log(session, config_root) -> tuple[list, bool]:
+    """(the notification bodies on the session bus so far, whether errors.log exists)."""
+    return [n.body for n in session.notifications_before_barrier()], (config_root / "errors.log").exists()
 
 
 # --- option C in the Polish request -------------------------------------------------
 
-def test_phonemes_go_into_the_polish_request_as_option_c(services, config_root, api_key_file, recording, capsys):
+def test_phonemes_go_into_the_polish_request_as_option_c(services, transcribe, config_root, api_key_file,
+                                                         recording):
     _primary, _secondary, polishing, _phoneme = services(config_root, api_key_file)
 
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording)
 
-    assert capsys.readouterr().out == "打好的字。\n"
+    assert result.returncode == 0
+    assert result.stdout == "打好的字。\n"
     (request,) = polish_posts(polishing)
     assert user_message(request) == (f"Chinese ASR: {LONG_PRIMARY}\nEnglish ASR: secondary text\n"
                                      f"Phonemes (IPA): {IPA}")
-    assert system_prompt(request) == polish.default_system_prompt() + "\n\n" + PHONEME_NOTE
+    assert system_prompt(request) == resource_system_prompt() + "\n\n" + PHONEME_NOTE
 
 
-def test_phoneme_request_is_the_asr_request_for_the_same_audio(services, config_root, api_key_file, recording,
-                                                              capsys):
+def test_phoneme_request_is_the_asr_request_for_the_same_audio(services, transcribe, config_root, api_key_file,
+                                                              recording):
     primary, _secondary, _polishing, phoneme = services(config_root, api_key_file)
 
-    assert transcribe(config_root, recording) == 0
+    assert transcribe(config_root, recording).returncode == 0
 
     (request,) = phoneme.requests
     assert (request.method, request.path) == ("POST", "/v1/audio/transcriptions")
@@ -89,86 +131,92 @@ def test_phoneme_request_is_the_asr_request_for_the_same_audio(services, config_
     assert fields["file"] == primary.requests[0].multipart_fields()["file"]  # the trimmed Recording, as sent to ASR
 
 
-def test_phoneme_service_is_asked_at_the_same_time_as_the_asr_services(services, config_root, api_key_file,
-                                                                      recording, capsys):
-    services(config_root, api_key_file, asr_delay_s=1.0, phoneme_delay_s=1.0)
+def test_phoneme_service_is_asked_at_the_same_time_as_the_asr_services(services, transcribe, config_root,
+                                                                      api_key_file, recording):
+    primary, secondary, _polishing, phoneme = services(config_root, api_key_file, asr_delay_s=1.0,
+                                                       phoneme_delay_s=1.0)
 
     started = time.monotonic()
-    assert transcribe(config_root, recording) == 0
+    assert transcribe(config_root, recording).returncode == 0
 
     assert time.monotonic() - started < 1.8  # one second of waiting, not two
+    arrivals = [service.requests[0].received_at for service in (primary, secondary, phoneme)]
+    assert max(arrivals) < min(arrivals) + 1.0  # all three asked before the first delay was over
 
 
-def test_secondary_off_keeps_the_phonemes(services, config_root, api_key_file, recording, capsys):
+def test_secondary_off_keeps_the_phonemes(services, transcribe, config_root, api_key_file, recording):
     _primary, _secondary, polishing, _phoneme = services(config_root, api_key_file)
-    store(config_root, replace(settings.load(ConfigRoot(config_root)), secondary_asr_on=False))
+    settings_db.update_rows(config_root, {settings_db.SECONDARY_ASR_STATE: settings_db.OFF})
 
-    assert transcribe(config_root, recording) == 0
+    assert transcribe(config_root, recording).returncode == 0
 
     (request,) = polish_posts(polishing)
     assert user_message(request) == f"Chinese ASR: {LONG_PRIMARY}\nPhonemes (IPA): {IPA}"
 
 
 @pytest.mark.parametrize("reply", ["", "  \n"])
-def test_empty_phonemes_add_nothing(services, config_root, api_key_file, recording, reply, notifications, capsys):
+def test_empty_phonemes_add_nothing(session, services, transcribe, config_root, api_key_file, recording, reply):
     _primary, _secondary, polishing, _phoneme = services(config_root, api_key_file, phoneme_reply=asr_reply(reply))
 
-    assert transcribe(config_root, recording) == 0
+    assert transcribe(config_root, recording).returncode == 0
 
     (request,) = polish_posts(polishing)
     assert user_message(request) == f"Chinese ASR: {LONG_PRIMARY}\nEnglish ASR: secondary text"
-    assert system_prompt(request) == polish.default_system_prompt()
-    assert notifications == []
+    assert system_prompt(request) == resource_system_prompt()
+    assert notifications_and_log(session, config_root) == ([], False)
 
 
 # --- off -----------------------------------------------------------------------------
 
-def test_phoneme_service_off_gets_no_request_and_polish_has_no_phonemes(services, config_root, api_key_file,
-                                                                       recording, notifications, capsys):
+def test_phoneme_service_off_gets_no_request_and_polish_has_no_phonemes(session, services, transcribe, config_root,
+                                                                       api_key_file, recording):
     _primary, _secondary, polishing, phoneme = services(config_root, api_key_file, phoneme_on=False)
 
-    assert transcribe(config_root, recording) == 0
+    assert transcribe(config_root, recording).returncode == 0
 
     assert phoneme.requests == []
     (request,) = polish_posts(polishing)
     assert user_message(request) == f"Chinese ASR: {LONG_PRIMARY}\nEnglish ASR: secondary text"
-    assert system_prompt(request) == polish.default_system_prompt()
-    assert notifications == []
+    assert system_prompt(request) == resource_system_prompt()
+    assert notifications_and_log(session, config_root) == ([], False)
 
 
-def test_polish_off_does_not_ask_the_phoneme_service(services, config_root, api_key_file, recording, capsys):
-    _primary, _secondary, polishing, phoneme = services(config_root, api_key_file, polish_enabled=False)
+def test_polish_off_does_not_ask_the_phoneme_service(services, transcribe, config_root, api_key_file, recording):
+    primary, _secondary, polishing, phoneme = services(config_root, api_key_file, polish_enabled=False)
 
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording)
 
+    assert result.returncode == 0
     assert phoneme.requests == []
     assert polishing.requests == []
+    assert len(primary.requests) == 1 and result.stdout == LONG_PRIMARY + "\n"  # the Polish-off path ran
 
 
 # --- failure: Polish without phonemes, reported once ----------------------------------
 
 @pytest.mark.parametrize("failure", ["http_500", "no_text", "unreachable"])
 def test_failing_phoneme_service_polishes_without_phonemes_reported_once(
-        services, config_root, api_key_file, recording, closed_port_url, failure, notifications, capsys):
+        session, services, transcribe, config_root, api_key_file, recording, closed_port_url, failure):
     replies = {"http_500": lambda _request: (500, {"error": "zipa boom"}),
                "no_text": lambda _request: (200, {"phonemes": IPA})}
     _primary, _secondary, polishing, _phoneme = services(
         config_root, api_key_file, phoneme_reply=replies.get(failure),
         phoneme_url=closed_port_url if failure == "unreachable" else None)
 
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording)
 
-    assert capsys.readouterr().out == "打好的字。\n"
+    assert result.returncode == 0
+    assert result.stdout == "打好的字。\n"
     (request,) = polish_posts(polishing)
     assert user_message(request) == f"Chinese ASR: {LONG_PRIMARY}\nEnglish ASR: secondary text"
-    assert system_prompt(request) == polish.default_system_prompt()
-    assert len(notifications) == 1
-    assert notifications[0][1].startswith("Phoneme service failed: ")
-    assert notifications[0][1].endswith("Polishing without phonemes.")
+    assert system_prompt(request) == resource_system_prompt()
+    (body,) = [n.body for n in session.notifications_before_barrier()]
+    assert body.startswith("Phoneme service failed: ")
+    assert body.endswith("Polishing without phonemes.")
 
 
-def test_failed_phonemes_are_named_in_the_training_data(services, config_root, api_key_file, recording,
-                                                       capsys):
+def test_failed_phonemes_are_named_in_the_training_data(services, transcribe, config_root, api_key_file,
+                                                       recording):
     services(config_root, api_key_file, phoneme_reply=lambda _request: (500, {"error": "zipa boom"}))
 
     transcribe(config_root, recording)
@@ -177,32 +225,34 @@ def test_failed_phonemes_are_named_in_the_training_data(services, config_root, a
     assert (row["polished"], row["post_processor"], row["failed_step"]) == ("打好的字。", "test-model", "phonemes")
 
 
-def test_failing_phoneme_service_with_a_short_transcript_types_it_as_is(services, config_root, api_key_file,
-                                                                        recording, notifications, capsys):
+def test_failing_phoneme_service_with_a_short_transcript_types_it_as_is(session, services, transcribe, config_root,
+                                                                        api_key_file, recording):
     _primary, _secondary, polishing, _phoneme = services(
         config_root, api_key_file, primary_reply=asr_reply("好的"),
         phoneme_reply=lambda _request: (500, {"error": "zipa boom"}))
 
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording)
 
-    assert capsys.readouterr().out == "好的\n"
+    assert result.returncode == 0
+    assert result.stdout == "好的\n"
     assert polishing.requests == []
-    assert len(notifications) == 1
-    assert notifications[0][1].endswith("Typing the short primary ASR text as is.")
+    (body,) = [n.body for n in session.notifications_before_barrier()]
+    assert body.endswith("Typing the short primary ASR text as is.")
 
 
-def test_slow_phoneme_service_does_not_delay_a_recording_beyond_its_timeout(services, config_root, api_key_file,
-                                                                           recording, monkeypatch, notifications,
-                                                                           capsys):
-    monkeypatch.setattr("votype.asr.ASR_TIMEOUT_S", 0.5)
+def test_slow_phoneme_service_does_not_delay_a_recording_beyond_its_timeout(session, services, transcribe,
+                                                                           config_root, api_key_file, recording):
     services(config_root, api_key_file, phoneme_delay_s=3.0)
+    settings_db.update_rows(config_root, {"asr-timeout-s": "0.5"})
 
     started = time.monotonic()
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording)
 
     assert time.monotonic() - started < 2.5
-    assert capsys.readouterr().out == "打好的字。\n"
-    assert len(notifications) == 1 and "Phoneme service failed" in notifications[0][1]
+    assert result.returncode == 0
+    assert result.stdout == "打好的字。\n"
+    (body,) = [n.body for n in session.notifications_before_barrier()]
+    assert "Phoneme service failed" in body
 
 
 # --- long Recordings: per piece, joined like the Transcript ------------------------------
@@ -218,8 +268,9 @@ def long_services(fake_service, config_root, api_key_file):
     def start(phoneme=None, primary=None):
         fakes = [primary or FakeAsr(), secondary_asr(), FakePolish(), phoneme or FakeAsr(text=ipa_of, silence="a")]
         primary_s, secondary_s, polishing_s, phoneme_s = (fake_service(fake) for fake in fakes)
-        store(config_root, all_on(primary_s.base_url, secondary_s.base_url, polishing_s.base_url, api_key_file,
-                                  phoneme_service=phoneme_s.base_url, phoneme_service_on=True))
+        settings_db.write_rows(config_root, settings_db.all_on_rows(
+            primary_s.base_url, secondary_s.base_url, polishing_s.base_url, api_key_file,
+            phoneme_service=phoneme_s.base_url, phoneme_service_state=settings_db.ON))
         return (fakes[0], primary_s), (fakes[2], polishing_s), (fakes[3], phoneme_s)
 
     return start
@@ -232,90 +283,114 @@ def phoneme_line(polishing) -> str:
     return lines[-1].removeprefix("Phonemes (IPA): ")
 
 
-def test_long_recording_sends_each_piece_and_joins_the_phonemes_in_order(long_services, long_recording,
-                                                                        config_root, notifications, capsys):
+def test_long_recording_sends_each_piece_and_joins_the_phonemes_in_order(session, long_services, long_recording,
+                                                                        transcribe, config_root):
     recording = long_recording(sentences(110))  # 617 s: 3 pieces
     primary, polishing, phoneme = long_services()
 
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording)
 
-    assert capsys.readouterr().out == f"【{whole(range(110))}】\n"
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(110))}】\n"
     assert len(phoneme[0].durations) == 3 and max(phoneme[0].durations) <= 290.0
     assert phoneme[0].durations == primary[0].durations  # the same pieces
     assert phoneme_line(polishing) == "".join(ipa_of(k) for k in range(110))
-    assert notifications == []
+    assert notifications_and_log(session, config_root) == ([], False)
 
 
-def test_silent_piece_adds_no_phonemes(long_services, long_recording, config_root, capsys):
+def test_silent_piece_adds_no_phonemes(long_services, long_recording, transcribe, config_root):
     """In a pause ZIPA may answer "a" (asr-services README, known behaviour): a piece whose primary text
     is silence adds nothing, as for the secondary text."""
     recording = long_recording(sentences(10) + [("pause", 600.0)] + sentences(10, first=10))
     _primary, polishing, phoneme = long_services()
 
-    assert transcribe(config_root, recording) == 0
+    assert transcribe(config_root, recording).returncode == 0
 
     assert len(phoneme[0].durations) == 3
     assert phoneme_line(polishing) == "".join(ipa_of(k) for k in range(20))
 
 
-def test_phonemes_failing_for_one_piece_polishes_with_the_others(long_services, long_recording, config_root,
-                                                                 notifications, capsys):
+@run_limit(ONE_PIECE_RETRIES_RUN_S)
+def test_phonemes_failing_for_one_piece_polishes_with_the_others(session, long_services, long_recording,
+                                                                 transcribe, config_root):
     recording = long_recording(sentences(60))  # 2 pieces
     _primary, polishing, phoneme = long_services(phoneme=FakeAsr(text=ipa_of, fail_for={55}))
 
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording, timeout=ONE_PIECE_RETRIES_RUN_S)  # real retry delays: +7 s
 
-    assert capsys.readouterr().out == f"【{whole(range(60))}】\n"
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(60))}】\n"
     line = phoneme_line(polishing)
     assert line.startswith(ipa_of(0)) and ipa_of(55) not in line
     assert phoneme[0].tries_of(55) == 4  # retried like an ASR request for a piece
-    assert len(notifications) == 1
-    assert "Phoneme service failed for 1 of 2 pieces" in notifications[0][1]
-    assert notifications[0][1].endswith("Polishing without the phonemes of those pieces.")
+    (body,) = [n.body for n in session.notifications_before_barrier()]
+    assert "Phoneme service failed for 1 of 2 pieces" in body
+    assert body.endswith("Polishing without the phonemes of those pieces.")
 
 
-def test_phonemes_failing_for_every_piece_polishes_without_phonemes(long_services, long_recording, config_root,
-                                                                    notifications, capsys):
+@run_limit(TWO_PIECES_RETRIES_RUN_S)
+def test_phonemes_failing_for_every_piece_polishes_without_phonemes(session, long_services, long_recording,
+                                                                    transcribe, config_root):
     recording = long_recording(sentences(60))
     _primary, polishing, _phoneme = long_services(phoneme=FakeAsr(text=ipa_of, fail_for=set(range(60))))
 
-    assert transcribe(config_root, recording) == 0
+    result = transcribe(config_root, recording, timeout=TWO_PIECES_RETRIES_RUN_S)  # real retry delays: +14 s
 
+    assert result.returncode == 0
     (request,) = polishing[1].requests
     assert "Phonemes (IPA)" not in user_message(request)
-    assert system_prompt(request) == polish.default_system_prompt()
-    assert len(notifications) == 1
-    assert notifications[0][1].endswith("Polishing without phonemes.")
+    assert system_prompt(request) == resource_system_prompt()
+    (body,) = [n.body for n in session.notifications_before_barrier()]
+    assert body.endswith("Polishing without phonemes.")
 
 
 # --- the daemon: a change in Settings applies to the next Recording ------------------------
 
-def test_turning_the_phoneme_service_on_applies_to_the_next_recording(start_daemon, fake_service):  # noqa: F811
-    under_test = start_daemon()
-    phoneme = fake_service(asr_reply(IPA))
-    toggle_round(under_test)
-    root = ConfigRoot(under_test.root)
-    store(root, replace(settings.load(root), phoneme_service=phoneme.base_url, phoneme_service_on=True))
+def test_turning_the_phoneme_service_on_applies_to_the_next_recording(session, daemons, fake_service, config_root,
+                                                                     api_key_file, tmp_path):
+    """The real daemon records the virtual microphone with the real pw-record and types into a GTK window
+    with the real xdotool/xclip; it reads the changed Settings row for the next Recording."""
+    typed_file = tmp_path / "typed.txt"
+    session.open_focused([SYSTEM_PYTHON, str(PASTE_TARGET), TARGET_TITLE, str(typed_file)], TARGET_TITLE)
+    primary, secondary = fake_service(asr_reply(LONG_PRIMARY)), fake_service(asr_reply("secondary text"))
+    polishing, phoneme = fake_service(polish_reply("打好的字。")), fake_service(asr_reply(IPA))
+    settings_db.write_rows(config_root, settings_db.all_on_rows(primary.base_url, secondary.base_url,
+                                                                polishing.base_url, api_key_file))
+    daemon = daemons(config_root, env=session.env)
+    speech = write_wav(tmp_path / "speech.wav", tone(1.0, 8000))  # 1 s of 440 Hz
 
-    toggle_round(under_test)
+    def toggle_round(typed_after: str) -> None:
+        assert daemon.votype("toggle").returncode == 0
+        daemon.wait_status("recording")
+        session.play(speech)
+        assert daemon.votype("toggle").returncode == 0
+        daemon.wait_status("idle", timeout_s=SETTLE_TIMEOUT_S)
+        wait_for(lambda: typed_file.exists() and typed_file.read_text(encoding="utf-8") == typed_after,
+                 timeout_s=5.0)
 
-    first, second = polish_posts(under_test.polishing)
+    toggle_round("打好的字。")
+    settings_db.update_rows(config_root, {settings_db.PHONEME_SERVICE: phoneme.base_url,
+                                          settings_db.PHONEME_SERVICE_STATE: settings_db.ON})
+    toggle_round("打好的字。打好的字。")
+
+    first, second = polish_posts(polishing)
     assert "Phonemes (IPA)" not in user_message(first)
     assert user_message(second).endswith(f"\nPhonemes (IPA): {IPA}")
     assert len(phoneme.requests) == 1
-    assert under_test.typed == ["打好的字。", "打好的字。"]
+    assert notifications_and_log(session, config_root) == ([], False)
 
 
 # --- the transcribe command -----------------------------------------------------------------
 
-def test_transcribe_phoneme_service_flag_turns_it_on_for_one_run(services, config_root, api_key_file, recording,
-                                                                fake_service, capsys):
+def test_transcribe_phoneme_service_flag_turns_it_on_for_one_run(services, transcribe, config_root, api_key_file,
+                                                                recording, fake_service):
     _primary, _secondary, polishing, stored_phoneme = services(config_root, api_key_file, phoneme_on=False)
     flagged = fake_service(asr_reply(IPA))
+    stored = settings_db.read_rows(config_root)
 
-    assert cli.main(["--root", str(config_root), "transcribe", str(recording),
-                     "--phoneme-service", flagged.base_url]) == 0
+    assert transcribe(config_root, recording, "--phoneme-service", flagged.base_url).returncode == 0
 
     assert len(flagged.requests) == 1 and stored_phoneme.requests == []
     assert user_message(polish_posts(polishing)[0]).endswith(f"\nPhonemes (IPA): {IPA}")
-    assert settings.load(ConfigRoot(config_root)).phoneme_service_on is False  # stored Settings unchanged
+    assert settings_db.read_rows(config_root)[settings_db.PHONEME_SERVICE_STATE] == settings_db.OFF
+    assert settings_db.read_rows(config_root) == stored  # the stored Settings unchanged
