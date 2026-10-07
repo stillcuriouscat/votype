@@ -21,8 +21,9 @@ import pytest
 from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
 from tests.fake_http import RawReply, asr_reply
-from tests.real_session import tone, wait_for, write_wav
+from tests.real_session import samples_of, sounding_seconds, tone, tone_power, wait_for, write_wav
 from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are fixtures
+    FIXTURE_S,
     GIB,
     LONG_PRIMARY,
     MODEL,
@@ -308,6 +309,45 @@ def test_back_to_back_rounds(dictation):
     assert app.wait_typed([POLISHED] * 3)
     assert len(app.recordings()) == 3
     assert live_recorders(app.root) == []
+
+
+# --- the start of a Recording ---------------------------------------------------
+
+RECORDER_START_DELAY_US = 1_000_000  # a recorder that needs 1 s to start, as on a starved CPU
+# Opened by pw-record, and by arecord through PipeWire's ALSA plugin, once, after exec and before they connect
+# to PipeWire; by nothing else the daemon runs.
+PIPEWIRE_CLIENT_CONF = "/usr/share/pipewire/client.conf"
+
+
+@pytest.mark.parametrize("recorder", ["pw-record", "arecord"])
+def test_what_is_said_as_soon_as_recording_shows_is_recorded_in_full(dictation, tmp_path, recorder):
+    """Regression (bd voice_input-e4n, 2026-10-07): the daemon said "recording" (the tray icon turned red,
+    `votype start` returned) once the recorder had lived 0.3 s, not once it captured. In the sandbox at
+    2 CPUs with 16 busy processes, pw-record's first audio reached the file up to 0.19 s after "recording":
+    the user's first words would be lost. Here the recorder's start is slow on purpose: strace holds its
+    open of PipeWire's client configuration 1 s (between its exec and its connection to PipeWire, where a
+    starved recorder loses its time). A 1 s tone is played the moment the hotkey answers "recording"; all of
+    it must be in the Recording."""
+    fault = votype_cmd.Fault("openat", None, tmp_path / "recorder.strace", when=1, path=PIPEWIRE_CLIENT_CONF,
+                             delay_enter_us=RECORDER_START_DELAY_US, seccomp_bpf=True)
+    extra_env = None
+    if recorder == "arecord":
+        extra_env = {"PATH": path_without(os.environ, tmp_path / "bin", "pw-record")["PATH"]}
+    app = dictation(fault=fault, extra_env=extra_env)
+
+    reply = app.send("toggle")
+    assert reply["status"] == "recording", reply
+    app.play()
+    stopped = app.send("toggle")
+    assert stopped["ok"], stopped
+    app.wait_idle()
+
+    assert fault.injected() == 1  # the recorder really started late
+    samples = samples_of(recording_path(reply))
+    assert abs(sounding_seconds(samples) - FIXTURE_S) <= 0.1, sounding_seconds(samples)
+    assert tone_power(samples, 440) > 100 * tone_power(samples, 1000)
+    assert app.wait_typed([POLISHED])
+    app.nothing_reported()
 
 
 # --- failures -------------------------------------------------------------------

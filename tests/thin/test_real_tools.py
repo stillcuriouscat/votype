@@ -5,7 +5,6 @@ recording PipeWire's virtual microphone, typing is the real xdotool/xclip into a
 notifications are the real notify-send to dunst, read back from the session bus.
 """
 
-import array
 import math
 import os
 import shutil
@@ -13,14 +12,14 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import wave
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
-from tests.real_session import real_session, session_processes, tone, tone_power, wait_for, write_wav
+from tests.real_session import (real_session, samples_of, session_processes, sounding_seconds, tone, tone_power,
+                                wait_for, write_wav)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
@@ -119,18 +118,6 @@ def votype(session, fake_service, tmp_path):
         return Votype(session, root, env)
 
     return make
-
-
-def samples_of(wav_path: Path) -> list[int]:
-    with wave.open(str(wav_path)) as wav:
-        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 16000)
-        return list(array.array("h", wav.readframes(wav.getnframes())))
-
-
-def sounding_seconds(samples: list[int], threshold: int = 1000, window: int = 160) -> float:
-    """Seconds of 10 ms windows whose peak is above `threshold`."""
-    windows = [samples[i:i + window] for i in range(0, len(samples), window)]
-    return sum(1 for w in windows if max(map(abs, w)) > threshold) * window / 16000
 
 
 def test_dictation_is_typed_into_a_gtk_window(session, votype, fixture_wav, tmp_path):
