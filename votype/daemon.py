@@ -32,7 +32,7 @@ from typing import NoReturn, Protocol
 
 from votype import __version__, pipeline, recordings, settings
 from votype.config import DEFAULT_CONFIG_ROOT, PACKAGE_DIR, ConfigRoot
-from votype.recorder import RecorderError
+from votype.recorder import WAV_HEADER_BYTES, RecorderError
 from votype.reporting import Reporter
 
 SOCKET_PREFIX = "votype-"
@@ -43,7 +43,6 @@ KILL_POLL_S = 0.05
 MAX_REQUEST_BYTES = 4096
 ACCEPT_POLL_S = 0.2
 MAX_RECORDING_BYTES = 10 * 1024 ** 3
-MIN_WAV_BYTES = 44  # a WAV header with no audio
 SYSTEMD_UNIT = "votype"
 SYSTEMD_SERVICE = f"{SYSTEMD_UNIT}.service"
 PROC_DIR = Path("/proc")
@@ -120,7 +119,7 @@ class Components:
 
 def holds_audio(path: Path) -> bool:
     """True if the Recording file exists and has more than a WAV header."""
-    return path.exists() and path.stat().st_size > MIN_WAV_BYTES
+    return path.exists() and path.stat().st_size > WAV_HEADER_BYTES
 
 
 def failure_reporter(root: ConfigRoot, notifier: Notifier, secrets: tuple[str, ...] = ()) -> Reporter:

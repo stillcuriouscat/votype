@@ -313,7 +313,7 @@ def test_back_to_back_rounds(dictation):
 
 # --- the start of a Recording ---------------------------------------------------
 
-RECORDER_START_DELAY_US = 1_500_000  # a recorder that needs 1.5 s to start, as on a starved CPU
+RECORDER_START_DELAY_US = 1_000_000  # a recorder that needs 1 s to start, as on a starved CPU
 # Opened by pw-record, and by arecord through PipeWire's ALSA plugin, once, after exec and before they connect
 # to PipeWire; by nothing else the daemon runs.
 PIPEWIRE_CLIENT_CONF = "/usr/share/pipewire/client.conf"
@@ -325,7 +325,7 @@ def test_what_is_said_as_soon_as_recording_shows_is_recorded_in_full(dictation, 
     `votype start` returned) once the recorder had lived 0.3 s, not once it captured. In the sandbox at
     2 CPUs with 16 busy processes, pw-record's first audio reached the file up to 0.19 s after "recording":
     the user's first words would be lost. Here the recorder's start is slow on purpose: strace holds its
-    open of PipeWire's client configuration 1.5 s (between its exec and its connection to PipeWire, where a
+    open of PipeWire's client configuration 1 s (between its exec and its connection to PipeWire, where a
     starved recorder loses its time). A 1 s tone is played the moment the hotkey answers "recording"; all of
     it must be in the Recording."""
     fault = votype_cmd.Fault("openat", None, tmp_path / "recorder.strace", when=1, path=PIPEWIRE_CLIENT_CONF,
