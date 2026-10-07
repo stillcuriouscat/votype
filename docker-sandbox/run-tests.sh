@@ -7,6 +7,9 @@
 #                        0 runs every test in the one pytest process, in order (for debugging)
 #   VOTYPE_CMD           the votype command line the black-box tests run, as seen inside the sandbox
 #                        (default: /usr/bin/python3 -m votype, from /workspace)
+#   VOTYPE_CMD_A, VOTYPE_CMD_B  the two builds the differential harness compares (tests/diff; default VOTYPE_CMD);
+#                        VOTYPE_DIFF_FULL=1, VOTYPE_DIFF_EXAMPLES, VOTYPE_DIFF_MUTANTS, VOTYPE_DIFF_CORPUS_DIR,
+#                        VOTYPE_DIFF_CORPUS_LIMIT: see tests/diff/conftest.py
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -52,10 +55,25 @@ if [ -z "$expected_version" ] && [ -z "${VOTYPE_CMD:-}" ]; then
     expected_version="$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' "$REPO_ROOT/votype/__init__.py")"
 fi
 
+# The differential harness (tests/diff/conftest.py): its two builds and options, passed on when set.
+diff_args=()
+for name in VOTYPE_CMD_A VOTYPE_CMD_B VOTYPE_DIFF_FULL VOTYPE_DIFF_EXAMPLES VOTYPE_DIFF_MUTANTS VOTYPE_DIFF_CORPUS_LIMIT; do
+    [ -n "${!name:-}" ] && diff_args+=(--env "$name=${!name}")
+done
+# Opt-in only: real Recordings as inputs. VOTYPE_DIFF_CORPUS_DIR names a host directory holding
+# transcriptions.csv and the Recordings it lists (the Training data, ~/.config/voice-input). It is mounted
+# read-only at /corpus: the one exception to "no host home/config mounts" (lib.sh), and only when asked for.
+# The harness reads the CSV and the WAVs it lists, never prints a transcript, and has no network.
+if [ -n "${VOTYPE_DIFF_CORPUS_DIR:-}" ]; then
+    [ -f "$VOTYPE_DIFF_CORPUS_DIR/transcriptions.csv" ] \
+        || sandbox_die "VOTYPE_DIFF_CORPUS_DIR has no transcriptions.csv: $VOTYPE_DIFF_CORPUS_DIR"
+    diff_args+=(--volume "$(cd "$VOTYPE_DIFF_CORPUS_DIR" && pwd)":/corpus:ro --env VOTYPE_DIFF_CORPUS=/corpus)
+fi
+
 # The votype the black-box tests run (tests/votype_cmd.py): by default the package under the system Python,
 # as the .deb runs it (python3-gi, so also with its tray).
 # /tmp is noexec: an extracted .deb runs from a second tmpfs that allows exec (tests/thin/test_package.py).
-sandbox_run "$image" \
+sandbox_run "$image" "${diff_args[@]}" \
     --tmpfs /exec:rw,exec,nosuid,nodev,size=64m,mode=1777 --env VOTYPE_TEST_EXEC_DIR=/exec \
     --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files \
     --env VOTYPE_EXPECTED_VERSION="$expected_version" \
