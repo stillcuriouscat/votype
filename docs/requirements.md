@@ -147,7 +147,11 @@ one does too (user, 2026-10-05: "重构只是技术重构，它只是实现重�
 - `votype start` / `stop` start and stop a Recording; `votype kill` stops the daemon (through
   `systemctl --user stop votype` first when systemd runs it, or would start it on the default root;
   SIGTERM for a daemon started by hand).
-  Proven by: `tests/thin/test_cli_commands.py`.
+  On SIGTERM or SIGINT the daemon exits at once in every status (recording, processing, polishing); the
+  Recording in progress is dropped: nothing is typed and no Training data row is written (its WAV file
+  stays), and no recorder is left (user, 2026-10-07, bd voice_input-8xp).
+  Proven by: `tests/thin/test_cli_commands.py`,
+  `tests/blackbox/test_blackbox_daemon.py::test_votype_kill_stops_the_daemon_at_once_and_drops_the_recording`.
 - Without PipeWire, Votype records with arecord; the recorder is chosen at each Recording.
   Proven by: `tests/thin/test_recorder_fallback.py`, `test_cli_commands.py` (a daemon with only arecord).
 - Each Recording's step times (primary ASR, secondary ASR, Polish, typing) are kept, now as four CSV
