@@ -22,7 +22,6 @@ STILL_IMPORTING = {
     "thin/test_cli_commands.py",
     "thin/test_config_root.py",
     "thin/test_daemon.py",
-    "thin/test_daemon_signals.py",
     "thin/test_daemon_start.py",
     "thin/test_daemon_units.py",
     "thin/test_desktop.py",
