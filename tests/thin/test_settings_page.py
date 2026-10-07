@@ -35,8 +35,13 @@ def services(fake_service, root, api_key_file) -> dict:
     primary = fake_service(asr_reply(""))
     secondary = fake_service(asr_reply(""))
     polishing = fake_service(openai_endpoint("x", ["gpt-a", "gpt-b"]))
-    return settings_db.write_rows(root, settings_db.all_on_rows(
-        primary.base_url, secondary.base_url, polishing.base_url, api_key_file, "gpt-a"))
+    return shown(settings_db.write_rows(root, settings_db.all_on_rows(
+        primary.base_url, secondary.base_url, polishing.base_url, api_key_file, "gpt-a")))
+
+
+def shown(rows: dict) -> dict:
+    """The rows as the page shows and saves them: the ten settings; a timeout only when it is set."""
+    return {key: value for key, value in rows.items() if key not in settings_db.TIMEOUT_KEYS or value}
 
 
 def stored(rows: dict) -> dict:
@@ -99,6 +104,12 @@ def test_settings_shows_exactly_the_stored_rows(page, services):
     reply = json.loads(body)
     assert status == 200 and reply["configured"]
     assert reply["rows"] == services
+    assert list(services) == ["primary-asr", "secondary-asr", "secondary-asr-state", "polishing-endpoint", "polish",
+                              "polishing-model", "api-key-file", "phoneme-service", "phoneme-service-state",
+                              "single-asr"]
+    assert [services[k] for k in ("secondary-asr-state", "polish", "polishing-model", "phoneme-service",
+                                  "phoneme-service-state", "single-asr")] == ["on", "on", "gpt-a", "", "off",
+                                                                              "primary-asr"]
 
 
 def test_settings_before_setup_are_empty(page):
