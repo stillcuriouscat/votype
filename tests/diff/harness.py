@@ -73,7 +73,7 @@ TIMESTAMP_FORMATS = (  # (pattern, strptime format): votype's own formats
     (re.compile(r"(?<=\.damaged-)\d{8}-\d{6}"), "%Y%m%d-%H%M%S"),  # a damaged settings.db set aside
 )
 # errors.log: any common timestamp at the start of a line (its format may differ, Q19)
-LOG_TIMESTAMP = re.compile(r"^(?:<TS>|\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?) ",
+LOG_TIMESTAMP = re.compile(r"^(?:<TS>|\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})? ",
                            re.MULTILINE)
 STEP_SECONDS = re.compile(r"\d+\.\d{2}")
 CSV_STEP_COLUMNS = range(10, 14)  # primary_asr_s, secondary_asr_s, polish_s, typing_s

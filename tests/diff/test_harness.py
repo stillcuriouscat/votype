@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+from tests.diff import harness
 from tests.diff.harness import TZ, Normaliser, differences, parse_csv_raw, report
 
 
@@ -78,3 +79,13 @@ def test_csv_keeps_quoting_and_line_endings_and_normalises_only_the_step_times()
     view = normaliser().csv(raw)
     assert view["raw"].endswith('"line\r\nbreak",,,,,on,,,<s>,,<s>,1.5\n')  # 1.5: not votype's format
     assert view["rows"][1][:3] == ["<TS>", 'a "q", b', "line\r\nbreak"]
+
+
+def test_errors_log_lines_may_carry_any_common_timestamp():
+    """Q19: only the text after the timestamp is compared (the mutation run found "<TS>.123" left over)."""
+    now = datetime.now(ZoneInfo(TZ))
+    for stamp in (now.strftime("%Y-%m-%d %H:%M:%S"), now.isoformat(timespec="milliseconds"),
+                  now.isoformat(timespec="seconds"), now.strftime("%Y-%m-%dT%H:%M:%S,123Z")):
+        norm = normaliser()
+        text = norm.text(f"{stamp} Polishing endpoint failed\n  second line\n")
+        assert harness.LOG_TIMESTAMP.sub("<TS> ", text) == "<TS> Polishing endpoint failed\n  second line\n", stamp
