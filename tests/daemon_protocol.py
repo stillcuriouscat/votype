@@ -13,6 +13,10 @@ answer, and that must never be the test runner.
     python -I tests/daemon_protocol.py fake ROOT REQUEST_LOG [REPLY_JSON]
         answers every request with REPLY_JSON (none given: hangs up without a reply) and appends each
         request line to REQUEST_LOG; prints "ready"
+    python -I tests/daemon_protocol.py exchange ROOT COMMAND
+        a client, as votype's own: sends {"command": COMMAND} and reads until the daemon hangs up or
+        CLIENT_TIMEOUT_S passes; prints {"received": the bytes as text, "ended": "hang-up", "reset" or
+        "timeout"} as JSON (for a client that runs as another user, tests/systemd/other_user.py)
 """
 
 import errno
@@ -198,6 +202,20 @@ def _main(argv: list[str]) -> int:
                     log.write(line.decode("utf-8", "replace") + "\n")
                 if reply:
                     connection.sendall(reply[0].encode() + b"\n")
+    if mode == "exchange":
+        [command] = rest
+        received, ended = b"", "hang-up"
+        with _connected(root, CLIENT_TIMEOUT_S) as client:
+            try:
+                client.sendall(json.dumps({"command": command}).encode() + b"\n")
+                while chunk := client.recv(65536):
+                    received += chunk
+            except TimeoutError:
+                ended = "timeout"
+            except (ConnectionResetError, BrokenPipeError):
+                ended = "reset"  # the daemon closed the connection without reading the request
+        print(json.dumps({"received": received.decode("utf-8", "replace"), "ended": ended}))
+        return 0
     raise SystemExit(f"unknown mode {mode!r}")
 
 
