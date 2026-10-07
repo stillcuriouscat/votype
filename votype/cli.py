@@ -179,13 +179,15 @@ def _run_daemon(args: argparse.Namespace, config_root: config.ConfigRoot) -> int
     core = daemon.Daemon(config_root, components)
     try:
         if args.no_tray:
-            return daemon.serve(listener, core, daemon.wait_for_termination_signal)
-        # Imported here on purpose: gi and a display are only needed with the tray,
-        # so `--no-tray` and the test sandbox work without them.
-        from votype.tray import Tray
-        return daemon.serve(listener, core, Tray(core, page.url).run)
+            exit_code = daemon.serve(listener, core, daemon.wait_for_termination_signal)
+        else:
+            # Imported here on purpose: gi and a display are only needed with the tray,
+            # so `--no-tray` and the test sandbox work without them.
+            from votype.tray import Tray
+            exit_code = daemon.serve(listener, core, Tray(core, page.url).run)
     finally:
         page.stop()
+    daemon.exit_at_once(exit_code)  # never waits for the Recording being processed
 
 
 def _run_toggle(_args: argparse.Namespace, config_root: config.ConfigRoot) -> int:
