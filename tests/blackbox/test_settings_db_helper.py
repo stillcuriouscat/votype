@@ -4,17 +4,15 @@ The proof: the same Settings stored once by the helper and once by votype (`voty
 settings page) give the same rows and the same table.
 """
 
-import json
 import re
 import sqlite3
-import urllib.request
 from contextlib import closing
-from urllib.parse import urlsplit
 
 import pytest
 
 from tests import settings_db, votype_cmd
 from tests.fake_http import asr_reply, openai_endpoint
+from tests.settings_page_client import settings_page
 
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 
@@ -86,26 +84,15 @@ def test_timeout_rows_match_votype_settings_set(services, tmp_path):
     assert "long-polish-base-s" not in settings_db.read_rows(by_votype)
 
 
-def page_save(page_url: str, rows: dict) -> dict:
-    parts = urlsplit(page_url)
-    request = urllib.request.Request(
-        f"{parts.scheme}://{parts.netloc}/api/save", data=json.dumps({"rows": rows}).encode(), method="POST",
-        headers={"Content-Type": "application/json", "Host": parts.netloc,
-                 "X-Votype-Token": parts.query.removeprefix("token=")})
-    with urllib.request.urlopen(request, timeout=30) as reply:
-        return json.load(reply)
-
-
 def test_rows_match_a_save_on_the_settings_page(services, daemons, tmp_path):
     primary, secondary, polishing, key_file = services
     by_page = tmp_path / "by-page"
     rows = settings_db.all_on_rows(primary, secondary, polishing, key_file, single_asr="secondary-asr")
     daemon = daemons(by_page)
-    page_url = daemon.votype("settings", "page").stdout.strip()
 
-    reply = page_save(page_url, rows)
+    status, reply = settings_page(daemon).save(rows)
 
-    assert reply["ok"], reply
+    assert status == 200 and reply["ok"], (status, reply)
     settings_db.write_rows(tmp_path / "by-helper", rows)
     assert_same_database(tmp_path / "by-helper", by_page)
 

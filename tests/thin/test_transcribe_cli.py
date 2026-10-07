@@ -1,18 +1,21 @@
-"""Black-box tests for `votype transcribe`: Recording -> two ASR services -> Polish -> text + CSV row."""
+"""Black-box tests for `votype transcribe`: Recording -> two ASR services -> Polish -> text + CSV row.
+
+votype runs as a process (tests/votype_cmd.py) in a RealSession (tests/real_session.py), with its settings
+written to settings.db (tests/settings_db.py) and the services named by flags.
+"""
 
 import csv
-import subprocess
-import sys
 import time
 import wave
 from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import LONG_PRIMARY, all_on, asr_reply, polish_reply, square, store, tone, write_wav
-from votype import cli
+from tests import settings_db, votype_cmd
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.real_session import square, tone, write_wav
+from tests.transcribe_run import csv_rows, run_transcribe, service_flags
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
               "failed_step", "polish", "asr_service", "asr_model",
               "primary_asr_s", "secondary_asr_s", "polish_s", "typing_s"]
@@ -33,36 +36,26 @@ def services(fake_service):
     return start
 
 
-def run_cli(recording, config_root, api_key_file, primary, secondary, polishing, model="test-model"):
-    store(config_root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file, model))
-    return cli.main([
-        "--root", str(config_root),
-        "transcribe", str(recording),
-        "--primary-asr", primary.base_url,
-        "--secondary-asr", secondary.base_url,
-        "--polishing-endpoint", polishing.base_url,
-        "--polishing-model", model,
-        "--api-key-file", str(api_key_file),
-    ])
+def run_cli(session, recording, config_root, api_key_file, primary, secondary, polishing, model="test-model"):
+    """All three services on in settings.db and named by flags; `votype transcribe` in the RealSession."""
+    rows = settings_db.all_on_rows(primary.base_url, secondary.base_url, polishing.base_url, api_key_file, model)
+    return run_transcribe(session, config_root, recording, rows=rows,
+                          flags=service_flags(primary, secondary, polishing, api_key_file, model))
 
 
-def read_rows(csv_path: Path) -> list[list[str]]:
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        return list(csv.reader(f))
-
-
-def test_prints_polished_text(services, recording, config_root, api_key_file, capsys):
+def test_prints_polished_text(services, recording, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services(polished="最终文本。")
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
-    assert capsys.readouterr().out.strip() == "最终文本。"
+    assert result.returncode == 0
+    assert result.stdout.strip() == "最终文本。"
 
 
-def test_both_asr_services_receive_the_recording(services, recording, config_root, api_key_file):
+def test_both_asr_services_receive_the_recording(services, recording, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services()
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
     for service, model in ((primary, "sensevoice-small"), (secondary, "small")):
         assert len(service.requests) == 1
@@ -74,20 +67,22 @@ def test_both_asr_services_receive_the_recording(services, recording, config_roo
         assert fields["file"][:4] == b"RIFF"
 
 
-def test_asr_requests_run_in_parallel(services, recording, config_root, api_key_file):
+def test_asr_requests_run_in_parallel(services, recording, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services(asr_delay_s=1.0)
 
     started = time.monotonic()
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
     elapsed = time.monotonic() - started
 
     assert elapsed < 1.5, f"ASR requests look sequential: {elapsed:.2f}s"
+    first, second = sorted(service.requests[0].received_at for service in (primary, secondary))
+    assert second < first + 1.0, f"the second ASR request came {second - first:.2f}s after the first: sequential"
 
 
-def test_polish_request_format(services, recording, config_root, api_key_file):
+def test_polish_request_format(services, recording, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services(primary="我用派森写一个语音输入的小工具", secondary="I use Python")
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing, model="gpt-x")
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing, model="gpt-x")
 
     assert len(polishing.requests) == 1
     request = polishing.requests[0]
@@ -116,10 +111,11 @@ PROMPT_RULES = {
 
 
 @pytest.mark.parametrize("rule", PROMPT_RULES.values(), ids=PROMPT_RULES.keys())
-def test_polish_request_carries_the_editor_rules(rule, services, recording, config_root, api_key_file):
+def test_polish_request_carries_the_editor_rules(rule, services, recording, config_root, api_key_file,
+                                                 real_desktop):
     primary, secondary, polishing = services(primary=LONG_PRIMARY)
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
     system, user = polishing.requests[0].json()["messages"]
     assert rule in system["content"]
@@ -127,12 +123,13 @@ def test_polish_request_carries_the_editor_rules(rule, services, recording, conf
         assert label in user["content"] and label.removesuffix(":") in system["content"]
 
 
-def test_appends_csv_row_with_transcript_and_final_text(services, recording, config_root, api_key_file):
+def test_appends_csv_row_with_transcript_and_final_text(services, recording, config_root, api_key_file,
+                                                        real_desktop):
     primary, secondary, polishing = services(primary=LONG_PRIMARY, secondary="second", polished="终。")
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing, model="gpt-x")
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing, model="gpt-x")
 
-    rows = read_rows(config_root / "transcriptions.csv")
+    rows = csv_rows(config_root)
     assert rows[0] == CSV_HEADER
     assert len(rows) == 2
     _timestamp, audio_path, primary_asr, secondary_asr, polished, model, failed_step, *tail = rows[1]
@@ -141,68 +138,73 @@ def test_appends_csv_row_with_transcript_and_final_text(services, recording, con
     assert tail[:len(POLISH_ON_TAIL)] == POLISH_ON_TAIL  # then the step times (tests/thin/test_step_times.py)
 
 
-def test_csv_is_appended_not_rebuilt(services, recording, config_root, api_key_file):
+def test_csv_is_appended_not_rebuilt(services, recording, config_root, api_key_file, real_desktop):
     config_root.mkdir()
     existing = ["2026-01-01 00:00:00", "/old.wav", "旧", "old", "旧。", "gemini-merge"]
     with open(config_root / "transcriptions.csv", "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows([CSV_HEADER, existing])
     primary, secondary, polishing = services()
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
-    rows = read_rows(config_root / "transcriptions.csv")
+    rows = csv_rows(config_root)
     assert rows[:2] == [CSV_HEADER, existing]
     assert len(rows) == 4
 
 
-def test_length_guard_fails_polish(services, recording, config_root, api_key_file, capsys):
+def test_length_guard_fails_polish(services, recording, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services(primary=LONG_PRIMARY, polished="这是一个远远超过两倍长度的回答" * 3)
 
-    exit_code = run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    result = run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
-    captured = capsys.readouterr()
-    assert exit_code == 0
-    assert captured.out.strip() == LONG_PRIMARY  # Polish failed: the primary text is the output
-    assert "length guard" in captured.err.lower()
-    assert "test-secret-key" not in captured.err
+    assert result.returncode == 0
+    assert result.stdout.strip() == LONG_PRIMARY  # Polish failed: the primary text is the output
+    assert "length guard" in result.stderr.lower()
+    assert "test-secret-key" not in result.stderr
 
 
-def test_output_at_exactly_twice_input_passes(services, recording, config_root, api_key_file, capsys):
+def test_output_at_exactly_twice_input_passes(services, recording, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services(primary=LONG_PRIMARY, polished=LONG_PRIMARY + "。" * len(LONG_PRIMARY))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
-    assert capsys.readouterr().out.strip() == LONG_PRIMARY + "。" * len(LONG_PRIMARY)
+    result = run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == LONG_PRIMARY + "。" * len(LONG_PRIMARY)
 
 
-def test_multi_line_polish_output_keeps_its_line_breaks(services, recording, config_root, api_key_file, capsys):
+def test_multi_line_polish_output_keeps_its_line_breaks(services, recording, config_root, api_key_file,
+                                                        real_desktop):
     """Paragraphs stay paragraphs; typing makes them safe (bracketed paste, see test_paste_typing.py)."""
     primary, secondary, polishing = services(primary="第一段比较长的主文本，第二段也比较长",
                                              polished="第一段。\n第二段。")
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
-    assert capsys.readouterr().out == "第一段。\n第二段。\n"
-    assert read_rows(config_root / "transcriptions.csv")[1][4] == "第一段。\n第二段。"
+    assert result.returncode == 0
+    assert result.stdout == "第一段。\n第二段。\n"
+    assert csv_rows(config_root)[1][4] == "第一段。\n第二段。"
 
 
 def test_multi_line_primary_text_becomes_one_line_when_polish_fails(services, recording, config_root,
-                                                                     api_key_file, capsys, notifications):
+                                                                     api_key_file, real_desktop):
     primary, secondary, polishing = services(primary="第一段说的是部署\n第二段说的是测试",
                                              polished="远远超过两倍长度的润色输出结果" * 3)
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
-    assert capsys.readouterr().out == "第一段说的是部署 第二段说的是测试\n"
-    assert len(notifications) == 1 and "length guard" in notifications[0][1]
-    assert read_rows(config_root / "transcriptions.csv")[1][4] == "第一段说的是部署 第二段说的是测试"
+    assert result.returncode == 0
+    assert result.stdout == "第一段说的是部署 第二段说的是测试\n"
+    notifications = real_desktop.notifications_before_barrier()
+    assert len(notifications) == 1 and "length guard" in notifications[0].body, notifications
+    assert csv_rows(config_root)[1][4] == "第一段说的是部署 第二段说的是测试"
 
 
-def test_leading_clipping_is_trimmed_before_upload(services, tmp_path, config_root, api_key_file):
+def test_leading_clipping_is_trimmed_before_upload(services, tmp_path, config_root, api_key_file, real_desktop):
     clipped = write_wav(tmp_path / "clipped.wav", square(0.2, 32000) + tone(1.0, 3000))
     primary, secondary, polishing = services()
 
-    run_cli(clipped, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, clipped, config_root, api_key_file, primary, secondary, polishing)
 
     for service in (primary, secondary):
         uploaded = tmp_path / "uploaded.wav"
@@ -215,7 +217,8 @@ def test_leading_clipping_is_trimmed_before_upload(services, tmp_path, config_ro
         assert wav.getnframes() == int(1.2 * 16000)
 
 
-def test_short_clean_dip_inside_the_clipping_is_trimmed_too(services, tmp_path, config_root, api_key_file):
+def test_short_clean_dip_inside_the_clipping_is_trimmed_too(services, tmp_path, config_root, api_key_file,
+                                                            real_desktop):
     """Regression (recording_111219, 2026-03-07): a 20 ms clean dip inside the startup burst ended the trim
     there, so the clipping after the dip reached the ASR services and the first words were lost.
     """
@@ -223,7 +226,7 @@ def test_short_clean_dip_inside_the_clipping_is_trimmed_too(services, tmp_path, 
     clipped = write_wav(tmp_path / "clipped.wav", square(0.2, 32000) + dip + square(0.3, 32000) + tone(1.0, 3000))
     primary, secondary, polishing = services()
 
-    run_cli(clipped, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, clipped, config_root, api_key_file, primary, secondary, polishing)
 
     uploaded = tmp_path / "uploaded.wav"
     uploaded.write_bytes(primary.requests[0].multipart_fields()["file"])
@@ -232,34 +235,34 @@ def test_short_clean_dip_inside_the_clipping_is_trimmed_too(services, tmp_path, 
     assert 0.95 <= seconds <= 1.05, f"expected ~1.0s after trim, got {seconds:.3f}s"
 
 
-def test_clean_recording_is_uploaded_unchanged(services, recording, config_root, api_key_file):
+def test_clean_recording_is_uploaded_unchanged(services, recording, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services()
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
 
     assert primary.requests[0].multipart_fields()["file"] == recording.read_bytes()
 
 
-def test_missing_recording_exits_non_zero(services, tmp_path, config_root, api_key_file, capsys):
+def test_missing_recording_exits_non_zero(services, tmp_path, config_root, api_key_file, real_desktop):
     primary, secondary, polishing = services()
+    missing = tmp_path / "nope.wav"
 
-    exit_code = run_cli(tmp_path / "nope.wav", config_root, api_key_file, primary, secondary, polishing)
+    result = run_cli(real_desktop, missing, config_root, api_key_file, primary, secondary, polishing)
 
-    assert exit_code != 0
+    assert result.returncode == 1  # and no crash (Traceback, panic): votype_cmd.run checks it
     assert primary.requests == [] and polishing.requests == []
+    assert result.stderr.startswith("votype: ") and str(missing) in result.stderr, result.stderr
 
 
 def test_module_entrypoint_runs_transcribe(services, recording, config_root, api_key_file):
     primary, secondary, polishing = services(polished="终。")
-    store(config_root, all_on(primary.base_url, secondary.base_url, polishing.base_url, api_key_file,
-                              "gpt-5.6-terra"))
+    settings_db.write_rows(config_root, settings_db.all_on_rows(
+        primary.base_url, secondary.base_url, polishing.base_url, api_key_file, "gpt-5.6-terra"))
 
-    result = subprocess.run(
-        [sys.executable, "-m", "votype", "--root", str(config_root),
-         "transcribe", str(recording),
-         "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
-         "--polishing-endpoint", polishing.base_url, "--api-key-file", str(api_key_file)],
-        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
+    result = votype_cmd.run(
+        "--root", config_root, "transcribe", recording,
+        "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
+        "--polishing-endpoint", polishing.base_url, "--api-key-file", api_key_file,
     )
 
     assert result.returncode == 0, result.stderr
@@ -268,23 +271,22 @@ def test_module_entrypoint_runs_transcribe(services, recording, config_root, api
 
 
 @pytest.mark.parametrize("samples", [0, 1, 160, 1440, 1600], ids=["0ms", "1-sample", "10ms", "90ms", "100ms"])
-def test_very_short_all_clipping_recording_does_not_crash(services, tmp_path, config_root, api_key_file, capsys,
-                                                         samples):
+def test_very_short_all_clipping_recording_does_not_crash(services, tmp_path, config_root, api_key_file,
+                                                         real_desktop, samples):
     """Old test_trim_clipping.py (eb08904, 2026-03-07): Recordings shorter than the trim window, or made
     only of clipping, must not crash the startup-clipping trim. Clipping all the way through is kept as is;
-    an empty Recording has no signal."""
+    an empty Recording has no signal. (A crash, Traceback or panic, fails votype_cmd.run.)"""
     short = write_wav(tmp_path / f"short_{samples}.wav", square(samples / 16000, 32000))
     primary, secondary, polishing = services()
 
-    exit_code = run_cli(short, config_root, api_key_file, primary, secondary, polishing)
+    result = run_cli(real_desktop, short, config_root, api_key_file, primary, secondary, polishing)
 
-    captured = capsys.readouterr()
     if samples == 0:
-        assert exit_code == 1
-        assert "Microphone delivered no signal" in captured.err
+        assert result.returncode == 1
+        assert "Microphone delivered no signal" in result.stderr
         assert primary.requests == [] and secondary.requests == [] and polishing.requests == []
     else:
-        assert exit_code == 0, captured.err
-        assert captured.out.strip() == "最终文本。"
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "最终文本。"
         assert primary.requests[0].multipart_fields()["file"] == short.read_bytes()
-    assert len(read_rows(config_root / "transcriptions.csv")) == 2
+    assert len(csv_rows(config_root)) == 2

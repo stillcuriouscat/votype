@@ -17,6 +17,7 @@ Every run is checked for a crash: an exit code outside {0, 1, 2} (2 = bad argume
 or a Python traceback / Rust panic on stderr.
 """
 
+import functools
 import os
 import shlex
 import shutil
@@ -45,10 +46,35 @@ def _resolve(argv: list[str]) -> tuple[str, ...]:
 
 VOTYPE: tuple[str, ...] = _resolve(shlex.split(os.environ[CMD_ENV]) if os.environ.get(CMD_ENV) else list(DEFAULT_CMD))
 
+# The command this build runs to start itself as a daemon (`votype toggle` with no daemon running), before
+# "--root R daemon". Default: VOTYPE_CMD (the Python package runs [sys.executable, "-m", "votype"]); a Rust
+# build sets it to the canonical path of its binary.
+DAEMON_ARGV_ENV = "VOTYPE_DAEMON_ARGV"
+DAEMON_ARGV: tuple[str, ...] = (tuple(shlex.split(os.environ[DAEMON_ARGV_ENV])) if os.environ.get(DAEMON_ARGV_ENV)
+                                else VOTYPE)
+# The version `votype --version` must print (see docker-sandbox/run-tests.sh); None when not given.
+EXPECTED_VERSION_ENV = "VOTYPE_EXPECTED_VERSION"
+EXPECTED_VERSION: str | None = os.environ.get(EXPECTED_VERSION_ENV) or None
+
 
 def votype_argv(*args: str | os.PathLike) -> list[str]:
     """The command line running votype with these arguments."""
     return [*VOTYPE, *map(str, args)]
+
+
+def candidate_argv(extracted: Path, *args: str | os.PathLike) -> list[str]:
+    """The command line running an extracted .deb's own /usr/bin/votype (any build) with these arguments.
+
+    It must sit on a file system that allows exec: the sandbox's /tmp is noexec, $VOTYPE_TEST_EXEC_DIR is not."""
+    return [str(Path(extracted) / "usr" / "bin" / "votype"), *map(str, args)]
+
+
+@functools.cache
+def version() -> str:
+    """The version the votype under test reports (`VOTYPE_CMD --version` prints "votype <version>")."""
+    printed = run("--version").stdout.strip()
+    assert printed.startswith("votype "), printed
+    return printed.removeprefix("votype ")
 
 
 def child_env(env: dict | None = None, *, keep_pythonpath: bool = False) -> dict:
@@ -61,11 +87,15 @@ def child_env(env: dict | None = None, *, keep_pythonpath: bool = False) -> dict
 
 @dataclass(frozen=True)
 class Fault:
-    """One syscall fault for strace to inject: `syscall` fails with `errno` (a name such as ENOSPC), or,
-    with errno None, succeeds but returns only after `delay_exit_us` microseconds (strace's delay_exit=).
+    """One syscall fault for strace to inject: `syscall` fails with `errno` (a name such as ENOSPC), or
+    succeeds but only after a delay: `delay_enter_us` microseconds before it runs (strace's delay_enter=)
+    or `delay_exit_us` before it returns (delay_exit=). Exactly one of the three is given.
 
-    `when` is strace's when= (the Nth matching call; "N+" from the Nth on); `path` limits the matching
-    calls to the ones that touch that path (strace -P). strace's trace goes to `trace_file`.
+    `syscall` may name several syscalls ("open,openat"). `when` is strace's when= (the Nth matching call;
+    "N+" from the Nth on); `path` limits the matching calls to the ones that touch that path (strace -P),
+    `more_paths` adds further paths to that limit (a call touching any of them matches). strace's trace
+    goes to `trace_file`. `seccomp_bpf` stops the traced processes only at the traced syscalls (strace
+    --seccomp-bpf): much less slow-down for a long-running daemon.
     """
 
     syscall: str
@@ -74,21 +104,27 @@ class Fault:
     when: int | str = 1
     path: Path | str | None = None
     delay_exit_us: int | None = None
+    more_paths: tuple[Path | str, ...] = ()
+    delay_enter_us: int | None = None
+    seccomp_bpf: bool = False
 
     def __post_init__(self) -> None:
-        if (self.errno is None) == (self.delay_exit_us is None):
-            raise ValueError("a Fault has either an errno or a delay_exit_us")
+        if [self.errno, self.delay_exit_us, self.delay_enter_us].count(None) != 2:
+            raise ValueError("a Fault has exactly one of errno, delay_exit_us and delay_enter_us")
 
     def wrap(self, argv: list[str]) -> list[str]:
         """argv run under strace (strace starts the process and follows its children)."""
-        strace = shutil.which("strace")
-        if strace is None:
-            raise RuntimeError("strace is not installed")
-        effect = f"error={self.errno}" if self.errno is not None else f"delay_exit={self.delay_exit_us}"
+        if self.errno is not None:
+            effect = f"error={self.errno}"
+        elif self.delay_exit_us is not None:
+            effect = f"delay_exit={self.delay_exit_us}"
+        else:
+            effect = f"delay_enter={self.delay_enter_us}"
         injection = f"inject={self.syscall}:{effect}:when={self.when}"
-        limit = ["-P", str(self.path)] if self.path is not None else []
-        return [strace, "-f", "-o", str(self.trace_file), "-e", f"trace={self.syscall}", "-e", injection,
-                *limit, "--", *argv]
+        paths = ([self.path] if self.path is not None else []) + list(self.more_paths)
+        limit = [arg for path in paths for arg in ("-P", str(path))]
+        return [strace_path(), "-f", *(["--seccomp-bpf"] if self.seccomp_bpf else []), "-o", str(self.trace_file),
+                "-e", f"trace={self.syscall}", "-e", injection, *limit, "--", *argv]
 
     def injected(self) -> int:
         """How many calls strace made fail or delayed."""
@@ -96,6 +132,47 @@ class Fault:
             return 0
         marker = "(INJECTED)" if self.errno is not None else "(DELAYED)"
         return sum(1 for line in self.trace_file.read_text(errors="replace").splitlines() if marker in line)
+
+
+@dataclass(frozen=True)
+class SignalFault:
+    """strace sends `signal` (a name such as SIGKILL) to a process when it makes a `syscall` (strace's
+    inject=SYSCALL:signal=SIG; `when` None: at every call). strace's trace goes to `trace_file`."""
+
+    syscall: str
+    signal: str
+    trace_file: Path
+    when: int | str | None = None
+
+    def wrap(self, argv: list[str]) -> list[str]:
+        """argv run under strace (strace starts the process and follows its children)."""
+        when = f":when={self.when}" if self.when is not None else ""
+        return [strace_path(), "-f", "-o", str(self.trace_file), "-e", f"trace={self.syscall}",
+                "-e", f"inject={self.syscall}:signal={self.signal}{when}", "--", *argv]
+
+    def lines(self) -> list[str]:
+        return self.trace_file.read_text(errors="replace").splitlines() if self.trace_file.exists() else []
+
+
+@dataclass(frozen=True)
+class ExitTrace:
+    """strace notes only how each traced process ends ("PID +++ exited with N +++", "+++ killed by ..."):
+    `strace -f --seccomp-bpf -e trace=none`, so the processes never stop at a syscall."""
+
+    trace_file: Path
+
+    def wrap(self, argv: list[str]) -> list[str]:
+        return [strace_path(), "-f", "--seccomp-bpf", "-o", str(self.trace_file), "-e", "trace=none", "--", *argv]
+
+    def text(self) -> str:
+        return self.trace_file.read_text(errors="replace") if self.trace_file.exists() else ""
+
+
+def strace_path() -> str:
+    strace = shutil.which("strace")
+    if strace is None:
+        raise RuntimeError("strace is not installed")
+    return strace
 
 
 def crash(returncode: int, stderr: str) -> str | None:

@@ -44,9 +44,20 @@ git -C "$REPO_ROOT" ls-files -s -z \
     | git -C "$REPO_ROOT" cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' > "$git_files"
 chmod 0644 "$git_files"  # read by the sandbox user
 
+# The version `votype --version` must print (tests/thin/test_config_root.py), declared by the build under test.
+# For the default VOTYPE_CMD (this checkout) it is __version__ in votype/__init__.py, read as scripts/build-deb.sh
+# reads it; with another VOTYPE_CMD (an extracted .deb, a Rust binary) set VOTYPE_EXPECTED_VERSION as well.
+expected_version="${VOTYPE_EXPECTED_VERSION:-}"
+if [ -z "$expected_version" ] && [ -z "${VOTYPE_CMD:-}" ]; then
+    expected_version="$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' "$REPO_ROOT/votype/__init__.py")"
+fi
+
 # The votype the black-box tests run (tests/votype_cmd.py): by default the package under the system Python,
 # as the .deb runs it (python3-gi, so also with its tray).
+# /tmp is noexec: an extracted .deb runs from a second tmpfs that allows exec (tests/thin/test_package.py).
 sandbox_run "$image" \
+    --tmpfs /exec:rw,exec,nosuid,nodev,size=64m,mode=1777 --env VOTYPE_TEST_EXEC_DIR=/exec \
     --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files \
+    --env VOTYPE_EXPECTED_VERSION="$expected_version" \
     --env VOTYPE_CMD="${VOTYPE_CMD:-/usr/bin/python3 -m votype}" -- \
     python -m pytest -p no:cacheprovider "${parallel[@]}" "${test_paths[@]}" "$@"

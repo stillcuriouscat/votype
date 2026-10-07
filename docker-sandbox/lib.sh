@@ -4,7 +4,8 @@
 # (~/.config/voice-input, ~/.local/share/voice-input, the running daemon/socket):
 #   - non-root user, read-only root filesystem, source mounted read-only
 #   - no network (loopback only), all capabilities dropped, no-new-privileges
-#   - no host home/config mounts; the only writable path is a tmpfs at /tmp
+#   - no host home/config mounts; the only writable path is a tmpfs at /tmp (noexec; run-tests.sh adds
+#     a second tmpfs, /exec, where the tests run an extracted .deb)
 #   - an init process (--init) reaps orphaned children, so zombies never fill the process limit
 
 SANDBOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,10 +23,11 @@ sandbox_check_docker() {
         || sandbox_die "cannot reach the docker daemon (is it running, and is $(id -un) in the 'docker' group?)"
 }
 
-# Print the image tag, building it first if the Dockerfile/requirements changed.
+# Print the image tag, building it first if the Dockerfile, requirements or fake-opencc.c changed.
 sandbox_image() {
     local hash image
-    hash="$(cat "$SANDBOX_DIR/Dockerfile" "$SANDBOX_DIR/requirements.txt" | sha256sum | cut -c1-12)"
+    hash="$(cat "$SANDBOX_DIR/Dockerfile" "$SANDBOX_DIR/requirements.txt" "$SANDBOX_DIR/fake-opencc.c" \
+        | sha256sum | cut -c1-12)"
     image="$SANDBOX_IMAGE_NAME:$hash"
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         echo "sandbox: building $image" >&2
@@ -37,7 +39,12 @@ sandbox_image() {
 
 # Run a command in the sandbox:
 #   sandbox_run <image> [extra-docker-run-args...] -- <cmd...>
-# Limits: SANDBOX_CPUS (default 2), SANDBOX_MEMORY (2g), SANDBOX_PIDS (256: processes plus threads).
+# Limits: SANDBOX_CPUS (default 2), SANDBOX_MEMORY (2g), SANDBOX_PIDS (256: processes plus threads),
+# SANDBOX_TMP (512m: the size of the /tmp tmpfs; only the pages in use count toward SANDBOX_MEMORY).
+# /tmp measured 2026-10-07, full suite, 8 workers: 139 MB at most (pytest removes a passed test's tmp_path,
+# pytest.ini); the biggest single file is the one-hour Recording of test_long_recordings.py (115 MB), and the
+# long-Recording tests that can run at once on different workers hold about 190 MB together. Before, with
+# every test's files kept to the end, peaks were 181-220 MB and one run hit the old 256 MB size (ENOSPC).
 sandbox_run() {
     local image="$1"
     shift
@@ -54,7 +61,7 @@ sandbox_run() {
         --cap-drop=ALL \
         --security-opt=no-new-privileges:true \
         --read-only \
-        --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+        --tmpfs /tmp:rw,noexec,nosuid,size="${SANDBOX_TMP:-512m}" \
         --memory="${SANDBOX_MEMORY:-2g}" \
         --cpus="${SANDBOX_CPUS:-2}" \
         --pids-limit="${SANDBOX_PIDS:-256}" \

@@ -5,19 +5,28 @@ Regressions from the pre-release check of 8090b59 (2026-10-05 22:52):
     unused port, 42923, that contains "429";
   - the settings page flow could not start `votype setup`: the gate copied tests/gui alone, so the
     checkout that tests/gui/votype.mjs derives from its own path (two levels up) had no tests/drivers.
+
+The desktop notifications and the speaker run on real tools in a RealSession (tests/real_session.py): the
+real notify-send to dunst (read back from the bus), and the real pactl on a PipeWire null sink named like
+the user's speaker (pipewire-pulse). Which pactl commands ran is read from an strace execve trace.
 """
 
 import json
-import os
+import re
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 import pytest
 
+from tests import settings_db, votype_cmd
+from tests.exec_trace import ExecTrace
+from tests.fake_http import asr_reply
 from tests.gate import desktop_gate, host_notify
 from tests.quota import is_quota_error
+from tests.real_session import RealSession, start_pulse, stop_process_group, tone_wav, wait_for
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # errors.log of that run, verbatim: the primary ASR service stored on an unused port.
@@ -40,6 +49,27 @@ def test_recording_name_containing_429_is_not_a_quota_error():
 
 def test_http_429_is_a_quota_error():
     assert is_quota_error(HTTP_429)
+
+
+LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
+
+
+def test_the_quota_error_votype_writes_is_recognised(tmp_path, fake_service):
+    """Companion of test_http_429_is_a_quota_error, on the text the votype under test writes itself: if a
+    build changed its wording, the pre-release check would no longer stop at a quota error and would
+    keep spending quota."""
+    asr = fake_service(asr_reply(LONG_PRIMARY))
+    quota = {"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached"}}
+    polishing = fake_service(lambda _request: (429, quota))
+    key = tmp_path / "client_api_key"
+    key.write_text("test-secret-key\n")
+    root = tmp_path / "root"
+    settings_db.write_rows(root, settings_db.all_on_rows(asr.base_url, asr.base_url, polishing.base_url, key))
+
+    votype_cmd.run("--root", root, "transcribe", tone_wav(tmp_path / "recording.wav", 0.5, amplitude=3000))
+
+    assert polishing.requests
+    assert is_quota_error((root / "errors.log").read_text(encoding="utf-8"))
 
 
 def test_usage_limit_reached_without_status_is_a_quota_error():
@@ -128,37 +158,50 @@ def test_a_speaker_that_stays_loud_fails_after_the_timeout():
     assert sound == LOUD
 
 
+TITLE = "Votype 发布前检查"
+
+
+def votype_notifications(session: RealSession) -> list:
+    """The notifications of the app "Votype" logged so far (for polling)."""
+    return [n for n in session.notifications() if n.app_name == "Votype"]
+
+
+def votype_notifications_sent(session: RealSession) -> list:
+    """The notifications of the app "Votype" sent before now, all of them (read after a barrier)."""
+    return [n for n in session.notifications_before_barrier() if n.app_name == "Votype"]
+
+
 @pytest.fixture
-def notify_send(tmp_path, path_with, monkeypatch):
-    """notify-send on PATH is tests/thin/fake_bin/notify/notify-send; returns its calls' arguments."""
-    log = tmp_path / "notify-send.jsonl"
-    monkeypatch.setenv("VOTYPE_FAKE_NOTIFY_LOG", str(log))
-    path_with(REPO_ROOT / "tests" / "thin" / "fake_bin" / "notify")
-    return lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+def session_bus(real_desktop, monkeypatch) -> RealSession:
+    """The RealSession, with this process's notify-send (relay_once runs here) on its bus."""
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", real_desktop.env["DBUS_SESSION_BUS_ADDRESS"])
+    return real_desktop
 
 
-def test_the_gate_asks_the_user_once_on_their_desktop_to_pause_audio(tmp_path, notify_send):
+def test_the_gate_asks_the_user_once_on_their_desktop_to_pause_audio(tmp_path, real_desktop):
     events = tmp_path / "events"
     events.mkdir()
-    relay = subprocess.Popen([sys.executable, "-m", "tests.gate.host_notify", str(events)], cwd=REPO_ROOT,
-                             env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
+    relay = real_desktop.start([sys.executable, "-m", "tests.gate.host_notify", str(events)], cwd=REPO_ROOT,
+                               env={**real_desktop.env, "PYTHONPATH": str(REPO_ROOT)})
     try:
         desktop_gate.tell_host("speaker-needed", events)
         desktop_gate.tell_host("speaker-needed", events)  # shown once
-        assert wait_until(lambda: len(notify_send()) == 1)
+        assert wait_for(lambda: len(votype_notifications(real_desktop)) == 1)
+        time.sleep(1)
+        assert len(votype_notifications(real_desktop)) == 1
         desktop_gate.tell_host("speaker-done", events)
-        assert wait_until(lambda: len(notify_send()) == 2)
+        assert wait_for(lambda: len(votype_notifications(real_desktop)) == 2)
     finally:
-        relay.terminate()
-        relay.wait(timeout=10)
+        stop_process_group(relay)
 
-    needed, done = notify_send()
-    assert "--urgency=critical" in needed
-    assert "请暂停视频/音乐" in needed[-1] and "约 1 分钟" in needed[-1]
-    assert "放完了，可以继续" in done[-1]
+    needed, done = votype_notifications_sent(real_desktop)
+    assert needed.urgency == "critical"
+    assert "请暂停视频/音乐" in needed.body and "约 1 分钟" in needed.body
+    assert "放完了，可以继续" in done.body
+    assert needed.summary == done.summary == TITLE
 
 
-def test_the_relay_ignores_unknown_event_files(tmp_path, notify_send):
+def test_the_relay_ignores_unknown_event_files(tmp_path, session_bus):
     events = tmp_path / "events"
     events.mkdir()
     (events / "rm -rf ~").write_text("")
@@ -166,17 +209,8 @@ def test_the_relay_ignores_unknown_event_files(tmp_path, notify_send):
 
     host_notify.relay_once(events, set())
 
-    assert len(notify_send()) == 1
-    assert notify_send()[0][-1] == "放完了，可以继续"
-
-
-def wait_until(predicate, timeout_s: float = 10) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.05)
-    return False
+    (done,) = votype_notifications_sent(session_bus)
+    assert done.body == "放完了，可以继续"
 
 
 # --- the speaker is the user's: the check undoes only its own change (2026-10-06) ----------------
@@ -185,31 +219,88 @@ def wait_until(predicate, timeout_s: float = 10) -> bool:
 # it had seen minutes before the smoke.
 
 SINK = "alsa_output.pci-0000_00_1f.3.analog-stereo"
-FAKE_PULSE = REPO_ROOT / "tests" / "thin" / "fake_bin" / "pulse"
 INSTALL_STEP_SNAPSHOT = f"{SINK}\t51116 51116\tno"  # the speaker when the install step began
+FULL = "65536"
+USER_VOLUME = "15728"
+
+
+class Speaker:
+    """The user's speaker: a PipeWire null sink named like it, the default sink, driven by the real pactl."""
+
+    def __init__(self, session: RealSession):
+        self.session = session
+
+    def pactl(self, *args: str) -> str:
+        return subprocess.run(["pactl", *args], env=self.session.env, capture_output=True, text=True, check=True,
+                              timeout=10).stdout.strip()
+
+    def volume(self) -> str:
+        """The raw volume of the first channel."""
+        return re.findall(r"(\d+) /\s*\d+%", self.pactl("get-sink-volume", SINK))[0]
+
+    def mute(self) -> str:
+        return self.pactl("get-sink-mute", SINK).split()[-1]
+
+    def set_volume(self, volume: str, mute: str = "no") -> None:
+        """Set the volume and mute as the user would, and wait until PipeWire reports both."""
+        self.pactl("set-sink-volume", SINK, volume)
+        self.pactl("set-sink-mute", SINK, "1" if mute == "yes" else "0")
+        wait_for(lambda: (self.volume(), self.mute()) == (volume, mute), timeout_s=2)
 
 
 @pytest.fixture
-def speaker(tmp_path, path_with, monkeypatch):
-    """The host speaker as tests/thin/fake_bin/pulse/pactl; returns (set_volume, volume)."""
-    state = tmp_path / "pactl.json"
-    monkeypatch.setenv("VOTYPE_FAKE_PACTL_STATE", str(state))
-    monkeypatch.setenv("VOTYPE_FAKE_PACTL_LOG", str(tmp_path / "pactl.jsonl"))
-    path_with(FAKE_PULSE)
+def speaker(real_desktop, monkeypatch, tmp_path) -> Speaker:
+    """The gate's PULSE_SERVER is the session's pipewire-pulse, whose default sink is SINK."""
+    monkeypatch.setattr(desktop_gate, "PULSE_SERVER", start_pulse(real_desktop))
+    speaker = Speaker(real_desktop)
+    speaker.pactl("load-module", "module-null-sink", f"sink_name={SINK}", "channels=2")
+    speaker.pactl("set-default-sink", SINK)
+    # Until the null sink has run once, PipeWire ignores volume and mute changes (measured: they read back
+    # as 65536 and no): play half a second into it first.
+    warm_up = tmp_path / "warm-up.wav"
+    with wave.open(str(warm_up), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(b"\0" * 48000 * 2)
+    subprocess.run(["pw-play", "--target", SINK, str(warm_up)], env=real_desktop.env, check=True, timeout=30,
+                   capture_output=True)
+    speaker.set_volume(USER_VOLUME)  # control: the changes now take effect
+    speaker.set_volume(USER_VOLUME, mute="yes")
+    speaker.set_volume(USER_VOLUME)
+    return speaker
 
-    def set_volume(volume: str, mute: str = "no") -> None:
-        state.write_text(json.dumps({"sink": SINK, "volumes": [volume, volume], "mute": mute}))
 
-    return set_volume, lambda: json.loads(state.read_text())["volumes"][0]
+def pactl_calls(*traces: Path) -> list[list[str]]:
+    """The pactl commands that ran (successful execve: a PATH lookup leaves failed ones), as [subcommand, args...]."""
+    return [list(call.args) for trace in traces for call in ExecTrace(trace).started() if call.name == "pactl"]
 
 
-def host_restore(events: Path) -> None:
+def run_gate(session: RealSession, code: str, trace: Path, *args: str) -> object:
+    """Run CODE (with desktop_gate imported, its PULSE_SERVER set) in a process traced by strace;
+    returns the JSON CODE printed last."""
+    script = ("import json, os, sys\nfrom pathlib import Path\nfrom tests.gate import desktop_gate\n"
+              "desktop_gate.PULSE_SERVER = sys.argv[1]\n" + code)
+    result = subprocess.run(ExecTrace(trace).wrap([sys.executable, "-c", script, desktop_gate.PULSE_SERVER, *args]),
+                            cwd=REPO_ROOT, env={**session.env, "PYTHONPATH": str(REPO_ROOT)},
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout.splitlines()[-1])
+
+
+def host_restore(session: RealSession, events: Path, trace: Path | None = None) -> None:
     """restore_speaker of scripts/pre-release-check, as it runs when the gate container is removed."""
     script = (f'source <(sed \'$d\' {REPO_ROOT / "scripts" / "pre-release-check"}); '
               f'HOST_EVENTS={events}; SPEAKER="$SNAPSHOT"; restore_speaker')
-    subprocess.run(["/bin/bash", "-c", script], check=True, timeout=30,
-                   env={**os.environ, "SNAPSHOT": INSTALL_STEP_SNAPSHOT,
-                        "PATH": f"{FAKE_PULSE}:{os.environ['PATH']}:/usr/local/bin:/usr/bin:/bin"})
+    argv = ["/bin/bash", "-c", script]
+    subprocess.run(ExecTrace(trace).wrap(argv) if trace is not None else argv, check=True, timeout=30,
+                   env={**session.env, "SNAPSHOT": INSTALL_STEP_SNAPSHOT})
+
+
+def after_restore(speaker: Speaker) -> str:
+    """The volume once a restore had time to take effect (PipeWire applies it a moment after pactl)."""
+    time.sleep(desktop_gate.RESTORE_TIMEOUT_S)
+    return speaker.volume()
 
 
 @pytest.fixture
@@ -220,63 +311,60 @@ def events(tmp_path) -> Path:
 
 
 def test_the_host_keeps_a_volume_the_user_changed_before_the_smoke(speaker, events):
-    set_volume, volume = speaker
-    set_volume("15728")  # the user turned it down while the check ran
+    speaker.set_volume(USER_VOLUME)  # the user turned it down while the check ran
 
     with desktop_gate.speaker_at_full_volume(events):
-        assert volume() == "65536"
-    host_restore(events)
+        assert wait_for(lambda: speaker.volume() == FULL, 2)
+    host_restore(speaker.session, events)
 
-    assert volume() == "15728"
+    assert after_restore(speaker) == USER_VOLUME
 
 
 def test_the_host_restores_the_speaker_when_the_gate_died_while_it_was_raised(speaker, events):
-    set_volume, volume = speaker
-    set_volume("15728")
+    speaker.set_volume(USER_VOLUME)
     raised = desktop_gate.speaker_at_full_volume(events)
     raised.__enter__()  # the container is gone before its own restore
+    assert wait_for(lambda: speaker.volume() == FULL, 2)
 
-    host_restore(events)
+    host_restore(speaker.session, events)
 
-    assert volume() == "15728"
+    assert after_restore(speaker) == USER_VOLUME
 
 
 def test_the_host_leaves_the_speaker_alone_when_the_gate_never_raised_it(speaker, events):
-    set_volume, volume = speaker
-    set_volume("15728")
+    speaker.set_volume(USER_VOLUME)
 
-    host_restore(events)
+    host_restore(speaker.session, events)
 
-    assert volume() == "15728"
+    assert after_restore(speaker) == USER_VOLUME
 
 
 # --- a muted speaker stays muted until the user unmutes it (user decision 2026-10-06, Q3 b) ------
 
-def pactl_calls(tmp_path: Path, *commands: str) -> list[list[str]]:
-    log = tmp_path / "pactl.jsonl"
-    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-    return [call for call in calls if call[0] in commands]
-
-
 def test_a_muted_speaker_is_waited_for_and_never_unmuted(speaker, tmp_path):
-    set_volume, volume = speaker
-    set_volume("15728", mute="yes")
+    speaker.set_volume(USER_VOLUME, mute="yes")
+    trace = tmp_path / "gate.strace"
 
-    ready, muted, _sound = desktop_gate.wait_for_speaker(lambda: QUIET, desktop_gate.speaker_muted, timeout_s=0.3)
+    ready, muted = run_gate(speaker.session, (
+        "ready, muted, _sound = desktop_gate.wait_for_speaker(lambda: b'\\0' * 32000, desktop_gate.speaker_muted, "
+        "timeout_s=0.3)\nprint(json.dumps([ready, muted]))\n"), trace)
 
+    calls = pactl_calls(trace)
     assert (ready, muted) == (False, True)
-    assert pactl_calls(tmp_path, "set-sink-mute", "set-sink-volume") == []
+    assert ["get-sink-mute", SINK] in calls  # control: the trace sees the gate's pactl
+    assert [call for call in calls if call[0] in ("set-sink-mute", "set-sink-volume")] == []
+    assert speaker.mute() == "yes"
 
 
 def test_the_fixture_waits_until_the_user_unmutes_the_speaker(speaker):
-    set_volume, _volume = speaker
-    set_volume("15728", mute="yes")
+    speaker.set_volume(USER_VOLUME, mute="yes")
     measure, calls = measured(QUIET, QUIET, QUIET)
     muted_looks = []
 
     def muted() -> bool:  # the user unmutes after the gate looked twice
         if len(muted_looks) == 2:
-            set_volume("15728", mute="no")
+            speaker.pactl("set-sink-mute", SINK, "0")
+            wait_for(lambda: speaker.mute() == "no", timeout_s=2)
         muted_looks.append(1)
         return desktop_gate.speaker_muted()
 
@@ -287,59 +375,75 @@ def test_the_fixture_waits_until_the_user_unmutes_the_speaker(speaker):
 
 
 def test_a_speaker_the_user_unmuted_plays_at_their_volume(speaker, events, tmp_path):
-    set_volume, volume = speaker
-    set_volume("15728")  # unmuted by the user after the notification
+    speaker.set_volume(USER_VOLUME)  # unmuted by the user after the notification
+    trace = tmp_path / "gate.strace"
 
-    with desktop_gate.fixture_volume(muted_when_needed=True, events=events) as state:
-        assert volume() == "15728"
-    assert state["before"] == state["restored"]
-    assert pactl_calls(tmp_path, "set-sink-mute", "set-sink-volume") == []
+    seen = run_gate(speaker.session, (
+        "with desktop_gate.fixture_volume(muted_when_needed=True, events=Path(sys.argv[2])) as state:\n"
+        "    inside = desktop_gate.sink_state()\n"
+        "print(json.dumps({'inside': inside, 'state': state}))\n"), trace, str(events))
+
+    calls = pactl_calls(trace)
+    as_set = [SINK, [USER_VOLUME, USER_VOLUME], "no"]
+    assert seen["inside"][1][0] == USER_VOLUME
+    assert seen["state"]["before"] == seen["state"]["restored"] == as_set
+    assert ["get-default-sink"] in calls  # control: the trace sees the gate's pactl
+    assert [call for call in calls if call[0] in ("set-sink-mute", "set-sink-volume")] == []
     assert not (events / "speaker-before").exists()  # nothing for the host to restore
 
 
 def test_a_speaker_that_was_not_muted_is_raised_to_full_volume_and_restored(speaker, events):
-    set_volume, volume = speaker
-    set_volume("15728")
+    speaker.set_volume(USER_VOLUME)
 
     with desktop_gate.fixture_volume(muted_when_needed=False, events=events):
-        assert volume() == "65536"
-    assert volume() == "15728"
+        assert wait_for(lambda: speaker.volume() == FULL, 2)
+    assert wait_for(lambda: speaker.volume() == USER_VOLUME, 2)
 
 
-def test_the_user_is_asked_once_to_unmute_the_speaker(tmp_path, notify_send):
+def test_the_user_is_asked_once_to_unmute_the_speaker(tmp_path, session_bus):
     events = tmp_path / "events"
     events.mkdir()
     desktop_gate.tell_host("speaker-muted", events)
 
     host_notify.relay_once(events, set())
 
-    (unmute,) = notify_send()
-    assert "--urgency=critical" in unmute
-    assert "音箱是静音的" in unmute[-1] and "请取消静音" in unmute[-1] and "约 1 分钟" in unmute[-1]
+    (unmute,) = votype_notifications_sent(session_bus)
+    assert unmute.urgency == "critical"
+    assert "音箱是静音的" in unmute.body and "请取消静音" in unmute.body and "约 1 分钟" in unmute.body
+    assert unmute.summary == TITLE
 
 
 def test_a_speaker_muted_right_before_the_fixture_stays_muted(speaker, events, tmp_path):
-    set_volume, volume = speaker
-    set_volume("15728", mute="yes")  # muted by the user after the gate found it unmuted and silent
+    speaker.set_volume(USER_VOLUME, mute="yes")  # muted by the user after the gate found it unmuted and silent
+    gate_trace, host_trace = tmp_path / "gate.strace", tmp_path / "host.strace"
 
-    with desktop_gate.fixture_volume(muted_when_needed=False, events=events):
-        pass
-    host_restore(events)
+    run_gate(speaker.session, ("with desktop_gate.fixture_volume(False, Path(sys.argv[2])):\n    pass\n"
+                               "print(json.dumps(None))\n"), gate_trace, str(events))
+    host_restore(speaker.session, events, host_trace)
 
-    assert pactl_calls(tmp_path, "set-sink-mute") == []
-    assert volume() == "15728"
+    assert ["set-sink-volume", SINK, "100%"] in pactl_calls(gate_trace)  # control: the trace sees the gate
+    assert [call for call in pactl_calls(gate_trace, host_trace) if call[0] == "set-sink-mute"] == []
+    assert after_restore(speaker) == USER_VOLUME
+    assert speaker.mute() == "yes"
 
 
 def test_the_host_never_touches_mute_when_it_restores_the_volume(speaker, events, tmp_path):
-    set_volume, volume = speaker
-    set_volume("15728", mute="yes")
-    raised = desktop_gate.fixture_volume(muted_when_needed=False, events=events)
-    raised.__enter__()  # the container is gone before its own restore
+    speaker.set_volume(USER_VOLUME, mute="yes")
+    gate_trace, host_trace = tmp_path / "gate.strace", tmp_path / "host.strace"
 
-    host_restore(events)
+    raised = run_gate(speaker.session, (
+        "volume = desktop_gate.fixture_volume(muted_when_needed=False, events=Path(sys.argv[2]))\n"
+        "volume.__enter__()  # kept referenced: a collected generator would restore the volume itself\n"
+        "raised = desktop_gate.wait(lambda: desktop_gate.sink_state()[1][0] == '65536', 2, 0.1)\n"
+        "print(json.dumps(raised), flush=True)\n"
+        "os._exit(0)  # the container is gone before its own restore\n"), gate_trace, str(events))
+    host_restore(speaker.session, events, host_trace)
 
-    assert pactl_calls(tmp_path, "set-sink-mute") == []
-    assert volume() == "15728"
+    assert raised is True
+    assert ["set-sink-volume", SINK, USER_VOLUME, USER_VOLUME] in pactl_calls(host_trace)  # control: it restored
+    assert [call for call in pactl_calls(gate_trace, host_trace) if call[0] == "set-sink-mute"] == []
+    assert after_restore(speaker) == USER_VOLUME
+    assert speaker.mute() == "yes"
 
 
 @pytest.mark.parametrize("line, production", [

@@ -14,8 +14,8 @@ import pytest
 
 from tests import settings_db, votype_cmd
 from tests.drivers.setup_driver import CLEAR, ENTER, drive
-from tests.fake_http import asr_reply, openai_endpoint
-from tests.thin.conftest import LONG_PRIMARY, tone, write_wav
+from tests.fake_http import LONG_PRIMARY, asr_reply, openai_endpoint
+from tests.real_session import tone, write_wav
 
 TIMEOUT_KEYS = settings_db.TIMEOUT_KEYS
 # The timeouts Votype used before they were settings (seconds; the two rates per second of audio / per

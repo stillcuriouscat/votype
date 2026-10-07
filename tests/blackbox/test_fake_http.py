@@ -1,10 +1,13 @@
 """tests/fake_http.py: fake services that answer, answer late, or hold requests until released."""
 
+import errno
 import json
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -61,3 +64,17 @@ def test_waiting_for_requests_that_never_come_fails(fake_service):
 def test_closed_port_refuses(closed_port_url):
     with pytest.raises(urllib.error.URLError):
         post(f"{closed_port_url}/models")
+
+
+def test_the_closed_port_is_held_for_the_whole_test(closed_port_url):
+    """Regression (2026-10-07): the port was only free for a moment; another test's fake service could be
+    bound to it, and a "connection refused" check then got that service's answer. A fake service binds with
+    SO_REUSEADDR (ThreadingHTTPServer), so this bind does too."""
+    port = urlsplit(closed_port_url).port
+    with socket.socket() as other:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with pytest.raises(OSError) as taken:
+            other.bind(("127.0.0.1", port))
+    assert taken.value.errno == errno.EADDRINUSE
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()

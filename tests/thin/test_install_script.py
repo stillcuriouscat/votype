@@ -146,7 +146,13 @@ def test_docs_mention_no_script_but_the_known_tools():
         assert mentioned <= set(TOOLS), f"{name} mentions {sorted(mentioned - set(TOOLS))}"
 
 
+def package_architecture() -> str:
+    """The Architecture of the Package the build makes, from its control template (packaging/control.in)."""
+    control = tracked_files()["packaging/control.in"].text
+    return re.search(r"^Architecture: (\S+)$", control, re.MULTILINE).group(1)
+
+
 def test_readme_install_section_is_the_one_dpkg_command():
     install = section(docs()["README.md"], "### Install and upgrade")
 
-    assert code_lines(install) == ["sudo dpkg -i votype_<version>_all.deb"]
+    assert code_lines(install) == [f"sudo dpkg -i votype_<version>_{package_architecture()}.deb"]
