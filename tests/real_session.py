@@ -278,10 +278,21 @@ def session_env(home: Path) -> dict:
     return env
 
 
+def xvfb_argv(displayfd: int) -> list[str]:
+    """Xvfb on a free display number, which it writes to `displayfd` once it listens.
+
+    -noreset: by default Xvfb resets ("regenerates") when its last client disconnects, and a reset drops
+    every connection still in its setup. Starting a session, the only client is often the xprop polling
+    for the window manager; when it disconnected just as metacity connected, metacity died with "Unable
+    to open X display" (flaky full runs, 2026-10-07). A real desktop never has zero clients; the gate's
+    Xvfb runs with -noreset too.
+    """
+    return ["Xvfb", "-displayfd", str(displayfd), "-screen", "0", "800x600x24", "-nolisten", "tcp", "-noreset"]
+
+
 def _start_display(session: RealSession) -> None:
     read_fd, write_fd = os.pipe()
-    session.start(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
-                  pass_fds=(write_fd,))
+    session.start(xvfb_argv(write_fd), pass_fds=(write_fd,))
     os.close(write_fd)
     with os.fdopen(read_fd) as displayfd:
         session.env["DISPLAY"] = f":{displayfd.readline().strip()}"
