@@ -16,6 +16,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -115,6 +116,38 @@ def test_send_command_without_daemon_raises(tmp_path):
 
     assert result.returncode == 1
     assert "not running" in result.stderr
+
+
+@pytest.fixture
+def source_daemon():
+    """Factory: source_daemon(root) -> `python -m votype --root ROOT daemon --no-tray` run from this checkout
+    with the test's environment, once it answers. The real CLI daemon, not the test harness."""
+    processes = []
+
+    def start(root: Path) -> subprocess.Popen:
+        process = subprocess.Popen([sys.executable, "-m", "votype", "--root", str(root), "daemon", "--no-tray"],
+                                   cwd=votype_cmd.REPO_ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True)
+        processes.append(process)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                daemon.send_command(root, "status")
+                return process
+            except (daemon.DaemonNotRunning, daemon.DaemonNotResponding):
+                assert process.poll() is None, process.communicate(timeout=10)[1]
+                time.sleep(0.05)
+        raise AssertionError(f"the daemon on {root} did not answer within 20 s")
+
+    yield start
+    for process in processes:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=10)
 
 
 # --- one way to run (user decision 2026-10-06) ---------------------------------------

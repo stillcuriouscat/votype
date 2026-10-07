@@ -17,11 +17,9 @@ real votype.service cgroup: it waits for the systemd test environment (bd voice_
 """
 
 import array
-import json
 import math
 import os
 import re
-import shutil
 import signal
 import time
 import wave
@@ -36,6 +34,7 @@ from tests.fake_http import asr_reply, polish_reply
 from tests.real_session import tone_power, tone_wav
 from tests.session_daemon import is_alive, live_recorders, path_of_tools, systemctl_calls
 from tests.thin.legacy_daemon_fixture import start_daemon  # noqa: F401 - fixture of the test left as it was
+from tests.thin.test_daemon_start import systemd_runs  # noqa: F401 - fixture of the test left as it was
 from votype import cli, daemon
 
 REPO_ROOT = votype_cmd.REPO_ROOT

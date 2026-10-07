@@ -1,12 +1,9 @@
 """The old daemon fixture (tests/thin/daemon_harness.py: in-process Daemon with a fake recorder, typer and
-notifier), kept only for the modules not yet converted to black-box tests, which import it through
-tests/thin/test_daemon.py (test_cli_commands.py, test_phoneme_polish.py). The final cleanup removes it
-together with daemon_harness.py.
-
-It talks to the daemon with tests/daemon_protocol.py (the same protocol, no votype import).
+notifier), kept only for the one test left as it was until the systemd test environment exists:
+test_cli_commands.py::test_kill_of_a_daemon_systemd_runs_stops_the_unit_first. Remove it together with
+daemon_harness.py once that test is converted.
 """
 
-import json
 import os
 import signal
 import subprocess
@@ -17,9 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from tests import daemon_protocol
-from tests.fake_http import FakeService, asr_reply, polish_reply
-from tests.session_daemon import LONG_PRIMARY, is_alive
+from tests.fake_http import LONG_PRIMARY, FakeService, asr_reply, polish_reply
+from tests.session_daemon import is_alive
 from tests.session_daemon import live_recorders as live_real_recorders
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -58,12 +54,6 @@ def live_recorders(root: Path) -> list[int]:
     return sorted(set(live_real_recorders(root)) | set(live_fake_recorders(root)))
 
 
-def read_jsonl(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-
-
 @dataclass
 class DaemonUnderTest:
     root: Path
@@ -72,32 +62,6 @@ class DaemonUnderTest:
     primary: FakeService
     secondary: FakeService
     polishing: FakeService
-
-    def send(self, command: str) -> dict:
-        return daemon_protocol.send(self.root, command)
-
-    def status(self) -> str:
-        return self.send("status")["status"]
-
-    @property
-    def typed(self) -> list[str]:
-        return [record["text"] for record in read_jsonl(self.out_dir / "typed.jsonl")]
-
-    @property
-    def notified(self) -> list[dict]:
-        return read_jsonl(self.out_dir / "notified.jsonl")
-
-    def wait_idle(self) -> None:
-        wait_for(lambda: self.status() == "idle")
-
-    def only_report(self) -> str:
-        """The one failure reported so far: urgent, and written to errors.log as well."""
-        notified = self.notified
-        assert len(notified) == 1, notified
-        assert notified[0]["urgent"]
-        message = notified[0]["message"]
-        assert message in (self.root / "errors.log").read_text(encoding="utf-8")
-        return message
 
 
 @pytest.fixture
@@ -144,10 +108,3 @@ def start_daemon(fake_service, tmp_path):
     for root in roots:
         for pid in live_recorders(root):
             os.kill(pid, signal.SIGKILL)
-
-
-def toggle_round(under_test: DaemonUnderTest) -> None:
-    assert under_test.send("toggle")["ok"]
-    assert under_test.status() == "recording"
-    assert under_test.send("toggle")["ok"]
-    under_test.wait_idle()

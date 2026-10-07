@@ -43,7 +43,6 @@ KEY_FILE = ".config/cli-proxy-api/client_api_key"
 API_KEY = "feature-test-key"
 UI_TIMEOUT_MS = 15_000
 CLI_TIMEOUT_S = 60.0
-NO_SESSION_BUS = "unix:path=/nonexistent/votype-test-no-session-bus"
 
 # The words the scenarios use -> the prompt ids of the setup driver.
 QUESTIONS = {
@@ -194,13 +193,6 @@ def chromium(tmp_path_factory):
     browser = Chromium(tmp_path_factory.mktemp("chromium-home"))
     yield browser
     browser.close()
-
-
-@pytest.fixture(autouse=True)
-def no_session_bus(monkeypatch):
-    """A session bus address nobody listens on, so a real notify-send outside a RealSession fails at once
-    instead of autolaunching a bus (as in tests/blackbox/conftest.py)."""
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
 
 
 @pytest.fixture

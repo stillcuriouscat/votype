@@ -16,7 +16,6 @@ STILL_IMPORTING = {
     "real/phoneme_polish.py",
     "real/polish_contract.py",
     "real/services.py",
-    "thin/conftest.py",
     "thin/daemon_harness.py",
     "thin/test_cli_commands.py",
     "thin/test_daemon_start.py",

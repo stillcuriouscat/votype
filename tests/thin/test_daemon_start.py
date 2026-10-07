@@ -18,7 +18,6 @@ an installed unit, and wait for the systemd test environment (bd voice_input-64w
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import time
@@ -276,6 +275,24 @@ def test_started_daemon_finds_the_votype_package_from_any_directory(real_desktop
 
 
 # --- left as they were: need a daemon in a real votype.service cgroup or an installed unit ---------
+
+SYSTEMD_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/votype.service\n"
+
+
+@pytest.fixture
+def systemd_runs(tmp_path, monkeypatch):
+    """systemd_runs(pid): from now on votype reads that process's cgroup as the one of votype.service, as
+    /proc/<pid>/cgroup shows it for the daemon systemd started (Ubuntu 24.04, cgroup v2). Other processes
+    then have no cgroup file, as if they had exited."""
+    proc = tmp_path / "proc"
+    monkeypatch.setattr(daemon, "PROC_DIR", proc)
+
+    def mark(pid: int) -> None:
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "cgroup").write_text(SYSTEMD_CGROUP)
+
+    return mark
+
 
 def test_hung_daemon_systemd_runs_is_killed_then_its_unit_restarted(systemd_runs):
     """A hung daemon may never finish a SIGTERM shutdown (systemd would wait TimeoutStopSec, 90 s): kill
