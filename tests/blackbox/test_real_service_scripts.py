@@ -153,7 +153,13 @@ def test_the_votype_run_has_no_display_and_a_dead_session_bus(tmp_path, monkeypa
 
 
 def test_the_defaults_are_the_services_setup_suggests():
-    """The literal defaults; tests/features/setup.feature asserts what `votype setup` pre-fills."""
+    """Read from the file votype's Setup reads; tests/features/setup.feature asserts what `votype setup`
+    pre-fills, which are these same values."""
+    suggestions = json.loads((REPO_ROOT / "votype/resources/setup-suggestions.json").read_text(encoding="utf-8"))
+    assert suggestions == {"primary-asr": services.PRIMARY_ASR_URL, "secondary-asr": services.SECONDARY_ASR_URL,
+                           "polishing-endpoint": services.POLISHING_ENDPOINT,
+                           "phoneme-service": services.PHONEME_SERVICE_URL,
+                           "api-key-file": "~/.config/cli-proxy-api/client_api_key"}
     assert (services.PRIMARY_ASR_URL, services.SECONDARY_ASR_URL, services.POLISHING_ENDPOINT,
             services.PHONEME_SERVICE_URL, services.POLISHING_MODEL) == (
         "http://127.0.0.1:8040/v1", "http://127.0.0.1:8050/v1", "http://127.0.0.1:8317/v1",

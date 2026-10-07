@@ -6,8 +6,9 @@ extracted Candidate). Settings go into the temporary root's settings.db with pla
 (tests/settings_db.py). Results are read where the user sees them: stdout, stderr, the new
 transcriptions.csv row, errors.log, and the HTTP traffic of the test-side services below.
 
-Defaults are the services `votype setup` suggests and the model the user chose there (literal values:
-the setup black-box tests, tests/features/setup.feature, assert what Setup pre-fills).
+Defaults are the services `votype setup` suggests, read from the same resource file votype reads
+(votype/resources/setup-suggestions.json; tests/features/setup.feature asserts what Setup pre-fills), and
+the Polishing model the user chose there.
 
 Standard library only: the scripts run under the host's /usr/bin/python3 (no pytest there).
 """
@@ -29,14 +30,17 @@ from pathlib import Path
 
 from tests import votype_cmd
 
-PRIMARY_ASR_URL = "http://127.0.0.1:8040/v1"
-SECONDARY_ASR_URL = "http://127.0.0.1:8050/v1"
-POLISHING_ENDPOINT = "http://127.0.0.1:8317/v1"
-PHONEME_SERVICE_URL = "http://127.0.0.1:8060/v1"
-POLISHING_MODEL = "gpt-5.6-terra"  # the Polishing model chosen in Setup (user, 2026-10-05)
-API_KEY_FILE = Path("~/.config/cli-proxy-api/client_api_key").expanduser()
-
 REPO = Path(__file__).resolve().parents[2]
+# What `votype setup` suggests, from the resource file votype/setup.py reads (setting key -> value).
+SETUP_SUGGESTIONS = json.loads((REPO / "votype" / "resources" / "setup-suggestions.json").read_text(encoding="utf-8"))
+PRIMARY_ASR_URL = SETUP_SUGGESTIONS["primary-asr"]
+SECONDARY_ASR_URL = SETUP_SUGGESTIONS["secondary-asr"]
+POLISHING_ENDPOINT = SETUP_SUGGESTIONS["polishing-endpoint"]
+PHONEME_SERVICE_URL = SETUP_SUGGESTIONS["phoneme-service"]
+API_KEY_FILE = Path(SETUP_SUGGESTIONS["api-key-file"]).expanduser()
+# Setup suggests no Polishing model (it lists the endpoint's models, nothing pre-filled): this is the one
+# the user chose there (2026-10-05).
+POLISHING_MODEL = "gpt-5.6-terra"
 PHONEME_NOTE_FILE = REPO / "votype" / "resources" / "polish-phonemes.txt"
 ASR_RELAY_TIMEOUT_S = 900  # a 290 s piece of a long Recording
 POLISH_RELAY_TIMEOUT_S = 120
