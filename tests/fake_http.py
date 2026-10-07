@@ -45,6 +45,14 @@ class RecordedRequest:
         }
 
 
+@dataclass(frozen=True)
+class RawReply:
+    """A reply sent as these raw bytes instead of an HTTP response (for example a status line that is not
+    HTTP); the connection is closed after them."""
+
+    data: bytes
+
+
 @dataclass
 class FakeService:
     """A fake HTTP service on a random local port that records every request."""
@@ -90,7 +98,12 @@ def _make_handler(service: FakeService):
             if service.gate is not None:
                 service.gate.wait(HOLD_LIMIT_S)
             time.sleep(service.delay_s)
-            status, payload = service.respond(request)
+            reply = service.respond(request)
+            if isinstance(reply, RawReply):
+                self.wfile.write(reply.data)
+                self.close_connection = True
+                return
+            status, payload = reply
             body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")

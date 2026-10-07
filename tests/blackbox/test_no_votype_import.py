@@ -20,7 +20,6 @@ STILL_IMPORTING = {
     "thin/conftest.py",
     "thin/daemon_harness.py",
     "thin/test_cli_commands.py",
-    "thin/test_daemon.py",
     "thin/test_daemon_start.py",
     "thin/test_daemon_units.py",
     "thin/test_desktop.py",
@@ -40,7 +39,6 @@ STILL_IMPORTING = {
     "thin/test_settings_page.py",
     "thin/test_settings_store.py",
     "thin/test_short_transcript.py",
-    "thin/test_step_times.py",
     "thin/test_transcribe_cli.py",
 }
 
