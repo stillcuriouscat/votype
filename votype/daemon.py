@@ -263,8 +263,8 @@ def start_in_background(root: ConfigRoot, timeout_s: float = DAEMON_START_TIMEOU
         try:
             send_command(root.path, "status")
             return
-        except (DaemonNotRunning, DaemonNotResponding):
-            pass
+        except (DaemonNotRunning, DaemonNotResponding, ConnectionError):
+            pass  # ConnectionError: it bound its socket, then died before replying; its exit code says why
         code = process.poll()
         if code not in (None, 0):  # `systemctl start` exits 0 once the unit is started
             raise DaemonStartFailed(f"`{' '.join(argv)}` exited with code {code}; see {where}")

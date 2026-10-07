@@ -61,33 +61,41 @@ def child_env(env: dict | None = None, *, keep_pythonpath: bool = False) -> dict
 
 @dataclass(frozen=True)
 class Fault:
-    """One syscall fault for strace to inject: `syscall` fails with `errno` (a name such as ENOSPC).
+    """One syscall fault for strace to inject: `syscall` fails with `errno` (a name such as ENOSPC), or,
+    with errno None, succeeds but returns only after `delay_exit_us` microseconds (strace's delay_exit=).
 
     `when` is strace's when= (the Nth matching call; "N+" from the Nth on); `path` limits the matching
     calls to the ones that touch that path (strace -P). strace's trace goes to `trace_file`.
     """
 
     syscall: str
-    errno: str
+    errno: str | None
     trace_file: Path
     when: int | str = 1
     path: Path | str | None = None
+    delay_exit_us: int | None = None
+
+    def __post_init__(self) -> None:
+        if (self.errno is None) == (self.delay_exit_us is None):
+            raise ValueError("a Fault has either an errno or a delay_exit_us")
 
     def wrap(self, argv: list[str]) -> list[str]:
         """argv run under strace (strace starts the process and follows its children)."""
         strace = shutil.which("strace")
         if strace is None:
             raise RuntimeError("strace is not installed")
-        injection = f"inject={self.syscall}:error={self.errno}:when={self.when}"
+        effect = f"error={self.errno}" if self.errno is not None else f"delay_exit={self.delay_exit_us}"
+        injection = f"inject={self.syscall}:{effect}:when={self.when}"
         limit = ["-P", str(self.path)] if self.path is not None else []
         return [strace, "-f", "-o", str(self.trace_file), "-e", f"trace={self.syscall}", "-e", injection,
                 *limit, "--", *argv]
 
     def injected(self) -> int:
-        """How many calls strace made fail."""
+        """How many calls strace made fail or delayed."""
         if not self.trace_file.exists():
             return 0
-        return sum(1 for line in self.trace_file.read_text(errors="replace").splitlines() if "(INJECTED)" in line)
+        marker = "(INJECTED)" if self.errno is not None else "(DELAYED)"
+        return sum(1 for line in self.trace_file.read_text(errors="replace").splitlines() if marker in line)
 
 
 def crash(returncode: int, stderr: str) -> str | None:

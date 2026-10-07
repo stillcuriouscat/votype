@@ -43,7 +43,7 @@ NOTIFY_CALL = re.compile(
     r'   uint32 \d+\n'
     r'   string ".*"\n'
     r'   string "(?P<summary>.*)"\n'
-    r'   string "(?P<body>.*?)"\n'
+    r'   string "(?P<body>[\s\S]*?)"\n'
     r'   array \[\n(?:.*\n)*?   \]\n'
     r'   array \[\n(?P<hints>(?:.*\n)*?)   \]\n'
     r'   int32 (?P<expire_timeout>-?\d+)$',
