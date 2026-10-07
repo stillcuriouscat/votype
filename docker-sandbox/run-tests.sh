@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run the test suite inside the Docker sandbox (see lib.sh for the guarantees).
+# Run the test suite inside the Docker sandbox: a whole machine with systemd as PID 1, a real systemd user
+# manager for the test user and a second real user (see lib.sh for the guarantees).
 #
 # Usage: docker-sandbox/run-tests.sh [pytest-args...]
 #   VOTYPE_TEST_PATH     test path relative to the repo root (default: the testpaths in pytest.ini)
@@ -44,13 +45,14 @@ if [ "$workers" -gt 0 ]; then
 fi
 
 sandbox_check_docker
-image="$(sandbox_image)"
+image="$(systemd_sandbox_image "$(sandbox_image)")"
 
 # The project is the files in git's index. The sandbox has no git (and a worktree's .git points outside
 # the mount), so the host exports them: `git cat-file --batch` of every index entry, each header naming
 # its mode and path. Read by tests/thin/test_install_script.py, which so never reads the working tree.
 git_files="$(mktemp)"
-trap 'rm -f "$git_files"' EXIT
+container=""
+trap 'rm -f "$git_files"; [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1' EXIT
 git -C "$REPO_ROOT" ls-files -s -z \
     | sed -z 's/^\([0-7]*\) \([0-9a-f]*\) [0-9]\t/\2 \1 /' | tr '\0' '\n' \
     | git -C "$REPO_ROOT" cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' > "$git_files"
@@ -67,9 +69,11 @@ fi
 # The votype the black-box tests run (tests/votype_cmd.py): by default the package under the system Python,
 # as the .deb runs it (python3-gi, so also with its tray).
 # /tmp is noexec: an extracted .deb runs from a second tmpfs that allows exec (tests/thin/test_package.py).
-sandbox_run "$image" \
-    --tmpfs /exec:rw,exec,nosuid,nodev,size=64m,mode=1777 --env VOTYPE_TEST_EXEC_DIR=/exec \
-    --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files \
-    --env VOTYPE_EXPECTED_VERSION="$expected_version" \
-    "${votype_mount[@]}" --env VOTYPE_CMD="$votype_cmd" -- \
+boot_start="$(date +%s%N)"
+container="$(systemd_sandbox_start "$image" \
+    --tmpfs /exec:rw,exec,nosuid,nodev,size=64m,mode=1777 \
+    --volume "$git_files":/git-files:ro "${votype_mount[@]}")"
+echo "sandbox: systemd sandbox ${container:0:12} booted in $(( ($(date +%s%N) - boot_start) / 1000000 )) ms" >&2
+systemd_sandbox_exec "$container" VOTYPE_TEST_EXEC_DIR=/exec VOTYPE_GIT_FILES=/git-files \
+    VOTYPE_EXPECTED_VERSION="$expected_version" VOTYPE_CMD="$votype_cmd" -- \
     python -m pytest -p no:cacheprovider "${parallel[@]}" "${test_paths[@]}" "$@"

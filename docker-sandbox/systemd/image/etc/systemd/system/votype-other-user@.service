@@ -1,0 +1,12 @@
+[Unit]
+Description=A test's command as the second user (tests/systemd/other_user.py)
+
+[Service]
+# One connection: a JSON request in, the command's result out (see tests/systemd/other_user.py).
+User=other
+Group=other
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+WorkingDirectory=/workspace
+ExecStart=/usr/bin/python3 -I /workspace/tests/systemd/other_user.py serve
