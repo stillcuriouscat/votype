@@ -301,7 +301,7 @@ def test_rapid_concurrent_toggles_settle_without_orphans(dictation, tmp_path):
 
 
 def test_back_to_back_rounds(dictation):
-    app = dictation()
+    app = dictation(short_tone=True)  # the length of what is recorded does not matter here
 
     for _ in range(3):
         app.toggle_round()
@@ -651,7 +651,7 @@ def test_many_recordings_leak_no_file_descriptors_or_threads(dictation):
     """Old TestPerformance::test_repeated_toggle_no_memory_leak: every Recording starts a recorder
     process, a pipeline thread, HTTP connections and files; a daemon that runs for weeks gives all
     of them back."""
-    app = dictation()
+    app = dictation(short_tone=True)  # what is recorded does not matter here, only that it is recorded 16 times
     pid = daemon_protocol.peer_pid(app.root)
     assert pid == app.daemon.process.pid  # the votype process itself, not a wrapper
     app.toggle_round()  # lazily created state (sqlite, thread pools) exists from here on

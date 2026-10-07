@@ -12,9 +12,16 @@ wait while an `alone` test waits, so the `alone` test gets its turn after the te
 The lock covers a test's whole run (pytest_runtest_protocol): the setup and teardown of all its
 fixtures, also module- and session-scoped ones (a module fixture builds the .deb, for example), not
 only the test function and its function-scoped fixtures.
+
+The workers take the tests longest first (durations.json, measured; a test not in it counts as short), so
+no long test starts near the end while the other workers have nothing left to do; an xdist group counts as
+its tests together. The `alone` tests come last: by then the tests still running are short ones, so the
+wait for them is short too (taken in the middle of a run, each `alone` test kept every worker idle until
+the longest test then running had ended).
 """
 
 import fcntl
+import json
 import os
 import tempfile
 from contextlib import ExitStack
@@ -26,12 +33,35 @@ from tests import votype_cmd
 
 ALONE = "alone"
 NO_SESSION_BUS = "unix:path=/nonexistent/votype-test-no-session-bus"
+DURATIONS = Path(__file__).with_name("durations.json")  # written by tests/durations.py
 _held: str | None = None  # "shared" or "exclusive" while this process runs a test under the lock
 
 
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", f"{ALONE}: runs while no other test runs on any worker (it observes the whole sandbox)")
+
+
+def without_group(nodeid: str) -> str:
+    """The test id without the "@group" pytest-xdist appends (an "@" inside the [parameters] stays)."""
+    return nodeid[:nodeid.rfind("@")] if nodeid.rfind("@") > nodeid.rfind("]") else nodeid
+
+
+def _group(item) -> str | None:
+    mark = item.get_closest_marker("xdist_group")
+    return (mark.args[0] if mark.args else mark.kwargs.get("name")) if mark else None
+
+
+def pytest_collection_modifyitems(config, items):
+    """Longest first, `alone` tests last (see the module doc). The same order on every worker."""
+    durations = json.loads(DURATIONS.read_text(encoding="utf-8")) if DURATIONS.exists() else {}
+    seconds = {item: durations.get(without_group(item.nodeid), 0.0) for item in items}
+    groups: dict[str, float] = {}
+    for item in items:
+        if _group(item) is not None:
+            groups[_group(item)] = groups.get(_group(item), 0.0) + seconds[item]
+    items.sort(key=lambda item: (item.get_closest_marker(ALONE) is not None,
+                                 -groups.get(_group(item), seconds[item])))
 
 
 def held_lock() -> str | None:
