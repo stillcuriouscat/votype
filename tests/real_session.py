@@ -221,7 +221,8 @@ class RealSession:
         runtime = Path(self.env["XDG_RUNTIME_DIR"])
         for stale in runtime.glob("pipewire-0*"):  # the killed server's socket and lock
             stale.unlink()
-        _start_audio(self)
+        _start_pipewire(self)()
+        _start_microphone(self)()
 
 
 SAMPLE_RATE = 16000
@@ -320,22 +321,42 @@ def _has_owner(session: RealSession, name: str) -> bool:
                                  "--method", "org.freedesktop.DBus.NameHasOwner", name)
 
 
-def _start_notifications(session: RealSession) -> None:
+def _start_window_manager(session: RealSession):
+    """Start metacity; returns the wait until it manages the display."""
+    session.start(["metacity", "--no-composite"])
+    return lambda: wait_for(lambda: session.run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")
+                            .startswith("_NET_SUPPORTING_WM_CHECK(WINDOW)"))
+
+
+def _start_monitor(session: RealSession):
+    """Start dbus-monitor; returns the wait until it monitors the bus."""
     with open(session.notify_log, "w") as log:
         session.start(["dbus-monitor", "--session", NOTIFY_MATCH], stdout=log, stderr=subprocess.STDOUT)
-    wait_for(lambda: b"member=NameLost" in session.notify_log.read_bytes())  # it became a monitor
+    return lambda: wait_for(lambda: b"member=NameLost" in session.notify_log.read_bytes())  # it became a monitor
+
+
+def _start_notification_server(session: RealSession):
+    """Start dunst (after dbus-monitor monitors, so every Notify call is logged); returns the wait until it
+    owns the notification service."""
     session.start(["dunst"])
-    wait_for(lambda: _has_owner(session, "org.freedesktop.Notifications"))
+    return lambda: wait_for(lambda: _has_owner(session, "org.freedesktop.Notifications"))
 
 
-def _start_audio(session: RealSession) -> None:
+def _start_pipewire(session: RealSession):
+    """Start PipeWire; returns the wait until it listens."""
     session.start(["pipewire"])
-    wait_for(lambda: Path(session.env["XDG_RUNTIME_DIR"], "pipewire-0").is_socket())
+    return lambda: wait_for(lambda: Path(session.env["XDG_RUNTIME_DIR"], "pipewire-0").is_socket())
+
+
+def _start_microphone(session: RealSession):
+    """Start WirePlumber and the virtual microphone (PipeWire listens); returns the wait until the microphone
+    is the default source."""
     session.start(["wireplumber"])
     session.start(["pw-loopback",
                    f"--capture-props=media.class=Audio/Sink node.name={MIC_INPUT} audio.position=[MONO]",
                    f"--playback-props=media.class=Audio/Source node.name={MIC_SOURCE} audio.position=[MONO]"])
-    wait_for(lambda: f'node.name = "{MIC_SOURCE}"' in session.run("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"))
+    return lambda: wait_for(lambda: f'node.name = "{MIC_SOURCE}"' in session.run("wpctl", "inspect",
+                                                                                  "@DEFAULT_AUDIO_SOURCE@"))
 
 
 def start_pulse(session: RealSession) -> str:
@@ -354,11 +375,18 @@ def real_session(home: Path):
     try:
         _start_display(session)
         _start_bus(session)
-        session.start(["metacity", "--no-composite"])
-        wait_for(lambda: session.run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")
-                 .startswith("_NET_SUPPORTING_WM_CHECK(WINDOW)"))
-        _start_notifications(session)
-        _start_audio(session)
+        # The window manager, the notifications and the audio stack each need only the display and the bus:
+        # they start together (each part still after what it needs), so the session is ready after the
+        # slowest part instead of after all of them one by one (measured 2026-10-07: 0.30 s -> 0.14 s).
+        window_manager = _start_window_manager(session)
+        monitor = _start_monitor(session)
+        pipewire = _start_pipewire(session)
+        monitor()
+        notification_server = _start_notification_server(session)
+        pipewire()
+        microphone = _start_microphone(session)
+        for ready in (window_manager, notification_server, microphone):
+            ready()
         yield session
     finally:
         for process in reversed(session.processes):
