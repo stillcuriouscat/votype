@@ -182,7 +182,10 @@ def test_killed_recorder_is_reported_with_a_desktop_notification(session, votype
 @pytest.mark.parametrize("recorder", ["pw-record", "arecord"])
 def test_the_recording_holds_the_microphone_audio(session, votype, fixture_wav, tmp_path, recorder):
     """The Recording in the config root is what the microphone heard: the fixture tone, as long as it was
-    played. arecord records only when pw-record is not installed, through PipeWire's ALSA plugin."""
+    played. arecord records only when pw-record is not installed, through PipeWire's ALSA plugin. The text
+    is typed into a focused window: with none, typing fails and is reported."""
+    session.open_focused([SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(tmp_path / "typed.txt")],
+                         TARGET_TITLE)
     env = dict(session.env)
     if recorder == "arecord":
         bin_dir = tmp_path / "bin"
