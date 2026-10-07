@@ -272,6 +272,7 @@ def test_a_production_that_is_not_running_as_installed_stops_the_e2e(change, pro
     assert len(problems) == 1 and problem in problems[0]
 
 
+@pytest.mark.alone  # daemon_pids is a pgrep over every process: another test's pgrep for it would count
 def test_the_snapshot_records_what_is_missing_instead_of_failing(tmp_path, monkeypatch):
     tools = tmp_path / "bin"  # pgrep only: no systemctl, no votype
     tools.mkdir()
@@ -288,6 +289,7 @@ def test_the_snapshot_records_what_is_missing_instead_of_failing(tmp_path, monke
     assert len(candidate_e2e.production_problems(snapshot)) == 3
 
 
+@pytest.mark.alone  # as above: the snapshots must differ only by what the test changes
 def test_the_snapshot_sees_a_changed_setting_and_a_new_training_row(tmp_path, monkeypatch):
     root = tmp_path / "voice-input"
     monkeypatch.setattr(candidate_e2e, "PRODUCTION_ROOT", root)
