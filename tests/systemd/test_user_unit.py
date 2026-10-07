@@ -43,7 +43,10 @@ def test_a_daemon_started_by_hand_says_systemd_does_not_manage_it(user_unit, dae
     by the unit."""
     daemon = daemons(DEFAULT_ROOT)
 
-    assert status_reply()["systemd_managed"] is False
+    reply = status_reply()
+
+    assert reply["systemd_managed"] is False
+    assert "channel" not in reply  # the daemon has no channel any more
     assert user_unit.active_state() == "inactive" and not user_unit.ever_started()
     assert daemon.stop() == 0
 

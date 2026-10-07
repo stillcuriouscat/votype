@@ -151,11 +151,6 @@ def path_of_tools(directory: Path, *names: str) -> Path:
     return directory
 
 
-def systemctl_calls(log: Path) -> list:
-    """The calls the systemctl stand-in (tests/thin/fake_bin/systemd) wrote to its log, in order."""
-    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-
-
 def execve_delay(trace_file: Path, xdotool_delay_us: int) -> votype_cmd.Fault:
     """strace delaying every execve of /usr/bin/xdotool by `xdotool_delay_us` (strace starts the daemon)."""
     xdotool = Path("/usr/bin/xdotool")
