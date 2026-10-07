@@ -113,10 +113,15 @@ def test_settings_shows_exactly_the_stored_rows(page, services):
 
 
 def test_settings_before_setup_are_empty(page):
+    """Every setting with its empty value: the ten service rows; the five timeouts are not shown until they are
+    stored (their defaults apply; see the timeout tests below)."""
     reply = page.get_json("/api/settings")
 
     assert not reply["configured"]
-    assert set(reply["rows"].values()) <= {"", "off", "primary-asr"}
+    assert reply["rows"] == {key: value for key, value in settings_db.DEFAULT_ROWS.items()
+                             if key not in settings_db.TIMEOUT_KEYS}
+    assert sorted(reply["rows"]) == sorted(set(settings_db.KEYS) - set(settings_db.TIMEOUT_KEYS))
+    assert len(reply["rows"]) == 10 and len(settings_db.TIMEOUT_KEYS) == 5
 
 
 def test_save_runs_the_checks_and_stores_all_rows(page, services, root):

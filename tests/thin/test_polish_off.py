@@ -119,14 +119,30 @@ def test_cli_sets_polish_off_and_the_single_asr(root, services):
     assert "polish = off" in shown and "single-asr = secondary-asr" in shown
 
 
-@pytest.mark.parametrize("key,value", [("polish", "maybe"), ("single-asr", "polishing-endpoint"),
-                                       ("single-asr", "http://127.0.0.1:1/v1")])
+INVALID_VALUES = [("polish", "maybe"), ("single-asr", "polishing-endpoint"), ("single-asr", "http://127.0.0.1:1/v1")]
+
+
+@pytest.mark.parametrize("key,value", INVALID_VALUES)
 def test_invalid_values_are_rejected_and_nothing_stored(root, key, value):
     result = votype(root, "settings", "set", key, value)
 
     assert result.returncode == 1
     assert "votype:" in result.stderr
     assert not (root / "settings.db").exists()
+
+
+@pytest.mark.parametrize("key,value", INVALID_VALUES)
+def test_invalid_values_on_a_configured_root_are_rejected_and_nothing_changes(root, services, key, value):
+    """On an empty root every value fails first because nothing is set up; here the value itself is checked."""
+    services()
+    before = settings_db.read_rows_with_times(root)
+
+    result = votype(root, "settings", "set", key, value)
+
+    assert result.returncode == 1
+    assert result.stderr.startswith("votype: ") and "invalid" in result.stderr, result.stderr
+    assert key in result.stderr and value in result.stderr, result.stderr
+    assert settings_db.read_rows_with_times(root) == before
 
 
 def test_polish_off_keeps_the_stored_polishing_model(root, services):
