@@ -51,6 +51,12 @@ def votype_argv(*args: str | os.PathLike) -> list[str]:
     return [*VOTYPE, *map(str, args)]
 
 
+def candidate_argv(extracted_root: Path | str, *args: str | os.PathLike) -> list[str]:
+    """The command line running the votype of a .deb extracted into EXTRACTED_ROOT (dpkg-deb -x) with these
+    arguments: <root>/usr/bin/votype ARGS. The installed package is the one extracted into "/"."""
+    return [str(Path(extracted_root) / "usr" / "bin" / "votype"), *map(str, args)]
+
+
 def child_env(env: dict | None = None, *, keep_pythonpath: bool = False) -> dict:
     """The environment for a votype process: `env` (default: this process's), without PYTHONPATH."""
     child = dict(os.environ if env is None else env)
