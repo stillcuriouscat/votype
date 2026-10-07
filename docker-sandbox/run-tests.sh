@@ -7,8 +7,20 @@
 #                        0 runs every test in the one pytest process, in order (for debugging)
 #   VOTYPE_CMD           the votype command line the black-box tests run, as seen inside the sandbox
 #                        (default: /usr/bin/python3 -m votype, from /workspace)
+#   VOTYPE_CMD_FILE      a votype executable on the host (a Rust Candidate's /usr/bin/votype, extracted
+#                        by scripts/pre-release-check): mounted read-only into the sandbox and run as
+#                        VOTYPE_CMD (VOTYPE_CMD must then be unset)
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+votype_cmd="${VOTYPE_CMD:-/usr/bin/python3 -m votype}"
+votype_mount=()
+if [ -n "${VOTYPE_CMD_FILE:-}" ]; then
+    [ -z "${VOTYPE_CMD:-}" ] || sandbox_die "set VOTYPE_CMD or VOTYPE_CMD_FILE, not both"
+    [ -f "$VOTYPE_CMD_FILE" ] && [ -x "$VOTYPE_CMD_FILE" ] || sandbox_die "not an executable file: $VOTYPE_CMD_FILE"
+    votype_cmd=/opt/votype-under-test/votype
+    votype_mount=(--volume "$(realpath "$VOTYPE_CMD_FILE")":"$votype_cmd":ro)
+fi
 
 test_paths=()
 if [ -n "${VOTYPE_TEST_PATH:-}" ]; then
@@ -48,5 +60,5 @@ chmod 0644 "$git_files"  # read by the sandbox user
 # as the .deb runs it (python3-gi, so also with its tray).
 sandbox_run "$image" \
     --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files \
-    --env VOTYPE_CMD="${VOTYPE_CMD:-/usr/bin/python3 -m votype}" -- \
+    "${votype_mount[@]}" --env VOTYPE_CMD="$votype_cmd" -- \
     python -m pytest -p no:cacheprovider "${parallel[@]}" "${test_paths[@]}" "$@"

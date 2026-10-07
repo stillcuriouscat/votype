@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Pre-release check of a Candidate .deb. Installing it is up to the user, and only with
-#   sudo dpkg -i votype_<version>_all.deb
+#   sudo dpkg -i votype_<version>_<arch>.deb
 # so this check runs exactly that command on a whole desktop machine in a container first.
 #
 # Usage: scripts/pre-release-check DEB
 #
 # Steps (any failure stops the check; nothing on the host is installed or restarted):
-#   1. the checkout is clean and its packaged sources are the ones DEB was built from
-#   2. sandbox tests (docker-sandbox/run-tests.sh)
+#   1. the checkout is clean and its packaged sources (with a Rust build's Cargo files and .rs
+#      directories) are the ones DEB was built from
+#   2. sandbox tests (docker-sandbox/run-tests.sh): the checkout for a Python .deb (Architecture: all),
+#      the .deb's own binary for a compiled build. Steps 3-6 run the votype extracted from DEB.
 #   3. real ASR service contract on this host (tests/real/asr_contract.py, 8040/8050, no Polish
 #      call): the primary text has punctuation, digits and no <|...|> tags; quiet-room Recordings
 #      type nothing
@@ -79,18 +81,61 @@ sha256_of() {
 
 # --- the checkout ---------------------------------------------------------------------------------
 
+# The top-level paths of a Rust build's sources (they go into the .deb too), from a list of tracked files
+# on stdin: every Cargo.toml and Cargo.lock at the top, and the top directory of every .rs file outside
+# tests/. Nothing for the Python build.
+rust_source_paths() {
+    grep -E '^Cargo\.(toml|lock)$|\.rs$' | grep -v '^tests/' | sed 's|/.*||' | sort -u || true
+}
+
 check_checkout() {
-    local deb="$1" dirty version commit
-    dirty="$(git -C "$REPO_ROOT" status --porcelain -- "${GATED_PATHS[@]}")"
-    [ -z "$dirty" ] || die "uncommitted changes in ${GATED_PATHS[*]}; commit or remove them first:
+    local deb="$1" dirty version commit rust packaged gated
+    mapfile -t rust < <(git -C "$REPO_ROOT" ls-files | rust_source_paths)
+    packaged=("${PACKAGED_SOURCES[@]}" "${rust[@]}")
+    gated=("${GATED_PATHS[@]}" "${rust[@]}")
+    dirty="$(git -C "$REPO_ROOT" status --porcelain -- "${gated[@]}")"
+    [ -z "$dirty" ] || die "uncommitted changes in ${gated[*]}; commit or remove them first:
 $dirty"
     version="$(dpkg-deb -f "$deb" Version)"
     [[ "$version" =~ ~git[0-9]{14}\.([0-9a-f]{7})$ ]] \
         || die "$deb is not a snapshot build (version $version); build it with scripts/build-deb.sh"
     commit="${BASH_REMATCH[1]}"
     git -C "$REPO_ROOT" cat-file -e "$commit^{commit}" 2>/dev/null || die "the .deb's commit $commit is not in this checkout"
-    git -C "$REPO_ROOT" diff --quiet "$commit" HEAD -- "${PACKAGED_SOURCES[@]}" \
+    git -C "$REPO_ROOT" diff --quiet "$commit" HEAD -- "${packaged[@]}" \
         || die "the packaged sources changed since $commit (the .deb's commit); rebuild the .deb"
+}
+
+# --- the Candidate's own votype ---------------------------------------------------------------------
+
+deb_arch() {
+    dpkg-deb -f "$1" Architecture
+}
+
+# Extract DEB into DIR (replacing it) and print the path of its votype: what the real-service steps run
+# (VOTYPE_CMD of tests/votype_cmd.py), so they check the Candidate itself, not the checkout.
+extract_candidate() {
+    local deb="$1" dir="$2"
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    dpkg-deb -x "$deb" "$dir"
+    [ -f "$dir/usr/bin/votype" ] || die "$deb has no /usr/bin/votype"
+    echo "$dir/usr/bin/votype"
+}
+
+# The executable the sandbox tests run (docker-sandbox/run-tests.sh VOTYPE_CMD_FILE), or "" for the
+# checkout's package. A Python .deb (Architecture: all) holds the checkout's package of the same commit,
+# so the sandbox runs the checkout as always; a compiled build runs the Candidate's own binary.
+sandbox_votype_file() {
+    local deb="$1" candidate="$2"
+    if [ "$(deb_arch "$deb")" = all ]; then
+        echo ""
+    else
+        echo "$candidate"
+    fi
+}
+
+sandbox_tests() {
+    VOTYPE_CMD_FILE="$(sandbox_votype_file "$1" "$CANDIDATE_VOTYPE")" "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
 }
 
 # --- the gate container ---------------------------------------------------------------------------
@@ -160,7 +205,9 @@ start_notification_relay() {
 #   - the host audio sockets: PulseAudio-protocol socket for paplay (the test's own stream, with
 #     its own application name) and pactl (the speaker at 100% only while the fixture plays, then
 #     restored exactly: voice_input-846.19 "USER DECISION"), and the PipeWire socket for pw-record. No
-#     audio server runs in the container, so the microphone is open only during a Recording.
+#     audio server that reaches the host runs in the container (the recorder-failure and paste steps
+#     start a private PipeWire with a virtual microphone), so the host microphone is open only during
+#     a Recording.
 #   - 127.0.0.1:8040/8050/8317 (the two ASR services and the Polishing endpoint): the container
 #     has no network (--network none; --network host would also share the host's abstract Unix
 #     sockets such as X11's and D-Bus'); a sidecar on the host network forwards exactly these
@@ -217,10 +264,11 @@ print(next((i["ref"] for i in items if os.path.basename(i["wav"]) == os.path.bas
 
 # The .deb of the version installed on this host: what `sudo dpkg -i` upgrades in real life.
 production_deb() {
-    local version
+    local version arch
     version="$(dpkg-query -W -f='${Version}' votype 2>/dev/null)" \
         || die "votype is not installed on this host; set VOTYPE_PRODUCTION_DEB to the .deb to upgrade from"
-    echo "$RELEASES/votype_${version}_all.deb"
+    arch="$(dpkg-query -W -f='${Architecture}' votype)"
+    echo "$RELEASES/votype_${version}_${arch}.deb"
 }
 
 install_test() {
@@ -255,26 +303,31 @@ install_test() {
 
 # --- long Recordings ------------------------------------------------------------------------------
 
-# Runs on the host, where the real ASR services listen. Assembled WAVs and texts are cached in
+# Runs on the host, where the real ASR services listen, with the Candidate's own votype
+# (CANDIDATE_VOTYPE, extracted by run_gate). Assembled WAVs and texts are cached in
 # ~/.cache/votype-tests/long-recordings/ (the user's speech; never commit them).
+real_check() {
+    (cd "$REPO_ROOT" && VOTYPE_CMD="$CANDIDATE_VOTYPE" /usr/bin/python3 -s -m "$@")
+}
+
 asr_contract() {
     [ -f "$ASR_CONTRACT_FIXTURES/manifest.json" ] \
         || die "no ASR contract fixtures in $ASR_CONTRACT_FIXTURES (set VOTYPE_ASR_CONTRACT_FIXTURES)"
-    (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.asr_contract --fixtures "$ASR_CONTRACT_FIXTURES")
+    real_check tests.real.asr_contract --fixtures "$ASR_CONTRACT_FIXTURES"
 }
 
 long_recordings() {
     [ -d "$LONG_FIXTURES" ] || die "no long-Recording fixtures in $LONG_FIXTURES (set VOTYPE_LONG_FIXTURES)"
-    (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.long_recordings --fixtures "$LONG_FIXTURES" --polish 5)
+    real_check tests.real.long_recordings --fixtures "$LONG_FIXTURES" --polish 5
 }
 
 polish_contract() {
-    (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.polish_contract)
+    real_check tests.real.polish_contract
 }
 
 phoneme_polish() {
     [ -f "$PHONEME_FIXTURE" ] || die "no Phoneme service fixture $PHONEME_FIXTURE (set VOTYPE_PHONEME_FIXTURE)"
-    (cd "$REPO_ROOT" && /usr/bin/python3 -s -m tests.real.phoneme_polish "$PHONEME_FIXTURE" --key-term Xvfb)
+    real_check tests.real.phoneme_polish "$PHONEME_FIXTURE" --key-term Xvfb
 }
 
 # --- gate -----------------------------------------------------------------------------------------
@@ -301,7 +354,8 @@ run_gate() {
     mkdir -p "$run_dir"
     LOG="$run_dir/gate.log"
     say "pre-release check of $(basename "$deb") (sha256 $sha), log: $LOG"
-    run_step sandbox "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
+    CANDIDATE_VOTYPE="$(extract_candidate "$deb" "$run_dir/candidate")"
+    run_step sandbox sandbox_tests "$deb"
     run_step asr-contract asr_contract
     run_step long-recordings long_recordings
     run_step polish-contract polish_contract
@@ -309,6 +363,7 @@ run_gate() {
     run_step install install_test "$deb" "$run_dir/install"
     run_step lifecycle "$REPO_ROOT/scripts/verify-deb-lifecycle.sh"
     [ "$(sha256_of "$deb")" = "$sha" ] || die "$deb changed while the check ran; no stamp written"
+    rm -rf "$run_dir/candidate"
     stamp="$GATE_DIR/$sha.ok"
     tmp="$(mktemp "$GATE_DIR/.stamp.XXXXXX")"
     {
@@ -343,4 +398,7 @@ main() {
     run_gate "$deb"
 }
 
-main "$@"
+# Sourced (tests/blackbox/test_release_scripts.py), it only defines the functions.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
