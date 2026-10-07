@@ -64,8 +64,10 @@ class Fault:
     """One syscall fault for strace to inject: `syscall` fails with `errno` (a name such as ENOSPC), or,
     with errno None, succeeds but returns only after `delay_exit_us` microseconds (strace's delay_exit=).
 
-    `when` is strace's when= (the Nth matching call; "N+" from the Nth on); `path` limits the matching
-    calls to the ones that touch that path (strace -P). strace's trace goes to `trace_file`.
+    `syscall` may name several syscalls ("open,openat"). `when` is strace's when= (the Nth matching call;
+    "N+" from the Nth on); `path` limits the matching calls to the ones that touch that path (strace -P),
+    `more_paths` adds further paths to that limit (a call touching any of them matches). strace's trace
+    goes to `trace_file`.
     """
 
     syscall: str
@@ -74,6 +76,7 @@ class Fault:
     when: int | str = 1
     path: Path | str | None = None
     delay_exit_us: int | None = None
+    more_paths: tuple[Path | str, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.errno is None) == (self.delay_exit_us is None):
@@ -86,7 +89,8 @@ class Fault:
             raise RuntimeError("strace is not installed")
         effect = f"error={self.errno}" if self.errno is not None else f"delay_exit={self.delay_exit_us}"
         injection = f"inject={self.syscall}:{effect}:when={self.when}"
-        limit = ["-P", str(self.path)] if self.path is not None else []
+        paths = ([self.path] if self.path is not None else []) + list(self.more_paths)
+        limit = [arg for path in paths for arg in ("-P", str(path))]
         return [strace, "-f", "-o", str(self.trace_file), "-e", f"trace={self.syscall}", "-e", injection,
                 *limit, "--", *argv]
 
