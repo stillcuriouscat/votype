@@ -261,11 +261,6 @@ def session(real_desktop):
     return real_desktop
 
 
-def setting_rows(**named: str) -> dict[str, str]:
-    """{"asr-timeout-s": "1.0"} from asr_timeout_s="1.0"."""
-    return {name.replace("_", "-"): value for name, value in named.items()}
-
-
 @pytest.fixture
 def run_cli(session, config_root, api_key_file):
     """Factory: run_cli(recording, primary, secondary, polishing, timeout=30, flags=True, **rows) ->
@@ -277,8 +272,7 @@ def run_cli(session, config_root, api_key_file):
     def run(recording, primary, secondary, polishing, timeout=votype_cmd.DEFAULT_TIMEOUT_S, flags=True,
             **rows: str):
         settings_db.write_rows(config_root, settings_db.all_on_rows(
-            primary[1].base_url, secondary[1].base_url, polishing[1].base_url, api_key_file))
-        settings_db.update_rows(config_root, setting_rows(**rows))
+            primary[1].base_url, secondary[1].base_url, polishing[1].base_url, api_key_file, **rows))
         flag_args = ["--primary-asr", primary[1].base_url, "--secondary-asr", secondary[1].base_url,
                      "--polishing-endpoint", polishing[1].base_url, "--polishing-model", "test-model",
                      "--api-key-file", api_key_file] if flags else []

@@ -31,7 +31,7 @@ from tests.thin.conftest import LONG_PRIMARY
 
 API_KEY = "test-secret-key"
 SHORT_TIMEOUT_S = 1.0  # generous: a busy host must not turn a quick fake reply into a timeout
-TIMEOUT_ROWS = {"asr-timeout-s": "1.0", "polish-timeout-s": "1.0"}  # SHORT_TIMEOUT_S as stored settings
+TIMEOUT_ROWS = {"asr_timeout_s": "1.0", "polish_timeout_s": "1.0"}  # SHORT_TIMEOUT_S as stored settings
 SLOW_DELAY_S = 3.0
 CSV_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
               "failed_step", "polish", "asr_service", "asr_model",
@@ -83,8 +83,7 @@ def broken_service(fake_service, closed_port_url):
 
 def store_settings(config_root, api_key_file, primary_url, secondary_url, polishing_url, model="test-model"):
     settings_db.write_rows(config_root, settings_db.all_on_rows(primary_url, secondary_url, polishing_url,
-                                                                api_key_file, model))
-    settings_db.update_rows(config_root, TIMEOUT_ROWS)
+                                                                api_key_file, model, **TIMEOUT_ROWS))
 
 
 def transcribe(recording, config_root, api_key_file, primary_url, secondary_url, polishing_url,
