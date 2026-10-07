@@ -436,46 +436,12 @@ fn now_iso() -> String {
     }
 }
 
-/// Path(path).parent.
-fn parent_of(path: &str) -> String {
-    match path.rfind('/') {
-        None => ".".to_string(),
-        Some(at) => {
-            let head = path[..at].trim_end_matches('/');
-            if head.is_empty() { path[..path.len() - path.trim_start_matches('/').len()].to_string() } else { head.to_string() }
-        }
-    }
-}
-
-/// Path.mkdir(parents=True, exist_ok=True).
-fn make_dirs(path: &str) -> Result<(), Error> {
-    let os = |err: &std::io::Error| Error::Os(OsError::from_io(err, Some(path)));
-    let is_dir = || std::path::Path::new(path).is_dir();
-    match std::fs::create_dir(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let parent = parent_of(path);
-            if parent == path {
-                return Err(os(&err));
-            }
-            make_dirs(&parent)?;
-            match std::fs::create_dir(path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound && is_dir() => Ok(()),
-                Err(err) => Err(os(&err)),
-            }
-        }
-        Err(_) if is_dir() => Ok(()),
-        Err(err) => Err(os(&err)),
-    }
-}
-
 /// Store all of `new` in one transaction, unchecked. Change paths use checks::save_checked instead.
 ///
 /// A text setting that is empty, or a timeout that is None, is not set: its row is removed. Rows of other
 /// versions stay.
 pub fn save(root: &ConfigRoot, new: &Settings) -> Result<(), Error> {
-    make_dirs(&root.path)?;
+    py::mkdir_parents(&root.path)?;
     let now = now_iso();
     let rows: HashMap<&str, String> = new.as_rows().into_iter().collect();
     let db = connect(root)?;

@@ -37,6 +37,71 @@ pub fn py_repr(value: &Value) -> String {
     }
 }
 
+/// A JSON string as json.dumps writes it (ensure_ascii): control and non-ASCII characters as \uXXXX (surrogate
+/// pairs above U+FFFF).
+fn dumps_str(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(ch), // DEL (0x7f) is escaped too
+
+            _ => {
+                let mut units = [0u16; 2];
+                for unit in ch.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn dumps_into(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(number) => out.push_str(&number_repr(number)),
+        Value::String(text) => dumps_str(text, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                dumps_into(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                dumps_str(key, out);
+                out.push_str(": ");
+                dumps_into(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// json.dumps(value) with the defaults: ", " and ": " separators, ASCII only, keys in insertion order.
+pub fn dumps(value: &Value) -> String {
+    let mut out = String::new();
+    dumps_into(value, &mut out);
+    out
+}
+
 /// str() of the value: a str is itself, everything else its repr().
 pub fn py_str(value: &Value) -> String {
     match value {
