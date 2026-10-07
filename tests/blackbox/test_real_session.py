@@ -15,3 +15,18 @@ def test_notifications_are_read_whole_even_when_the_body_spans_lines(real_deskto
     one, two = wait_for(lambda: len(real_desktop.notifications()) == 2 and real_desktop.notifications())
     assert (one.app_name, one.summary, one.body, one.urgency) == ("Votype", "Votype", "one line", "normal")
     assert (two.body, two.urgency) == ("first line\nsecond line", "critical")
+
+
+def test_the_barrier_returns_every_notification_sent_before_it_and_hides_its_own(real_desktop: RealSession):
+    """notifications_after_barrier() is how a test reads what a votype that has exited reported: right after
+    notify-send returns, dbus-monitor may not have written the call yet."""
+    assert real_desktop.notifications_after_barrier() == []
+
+    for body in ("first", "second\nline"):
+        subprocess.run(["notify-send", "-a", "Votype", "Votype error", body], env=real_desktop.env, check=True,
+                       timeout=10)
+    seen = real_desktop.notifications_after_barrier()
+
+    assert [(n.app_name, n.summary, n.body) for n in seen] == [
+        ("Votype", "Votype error", "first"), ("Votype", "Votype error", "second\nline")]
+    assert real_desktop.notifications_after_barrier() == seen  # the earlier barriers are not counted
