@@ -22,8 +22,11 @@ API_KEY_FILE = "api-key-file"
 PHONEME_SERVICE = "phoneme-service"
 PHONEME_SERVICE_STATE = "phoneme-service-state"
 SINGLE_ASR = "single-asr"
+# Seconds as votype stores them ("30", "0.5"); no row: votype's default timeout applies.
+TIMEOUT_KEYS = ("asr-timeout-s", "asr-timeout-s-per-audio-s", "polish-timeout-s", "long-polish-base-s",
+                "long-polish-s-per-char")
 KEYS = (PRIMARY_ASR, SECONDARY_ASR, SECONDARY_ASR_STATE, POLISHING_ENDPOINT, POLISH, POLISHING_MODEL,
-        API_KEY_FILE, PHONEME_SERVICE, PHONEME_SERVICE_STATE, SINGLE_ASR)
+        API_KEY_FILE, PHONEME_SERVICE, PHONEME_SERVICE_STATE, SINGLE_ASR, *TIMEOUT_KEYS)
 SWITCH_KEYS = (SECONDARY_ASR_STATE, POLISH, PHONEME_SERVICE_STATE)
 ON, OFF = "on", "off"
 # What a save of Settings with only the primary ASR service's URL writes (before the URL).

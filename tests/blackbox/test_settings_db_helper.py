@@ -70,6 +70,22 @@ def test_rows_of_the_primary_alone_match_votype_settings_set(services, tmp_path)
         "single-asr": "primary-asr"}
 
 
+def test_timeout_rows_match_votype_settings_set(services, tmp_path):
+    """A timeout is stored as votype's seconds text; one set to "" has no row."""
+    primary = services[0]
+    timeouts = {"asr-timeout-s": "45", "asr-timeout-s-per-audio-s": "0", "polish-timeout-s": "12.5",
+                "long-polish-base-s": "", "long-polish-s-per-char": "0.03"}
+    by_votype = tmp_path / "by-votype"
+    for key, value in (("primary-asr", primary), *timeouts.items()):
+        result = votype_cmd.run("--root", by_votype, "settings", "set", key, value)
+        assert result.returncode == 0, result.stderr
+
+    settings_db.write_rows(tmp_path / "by-helper", timeouts, primary_asr=primary)
+
+    assert_same_database(tmp_path / "by-helper", by_votype)
+    assert "long-polish-base-s" not in settings_db.read_rows(by_votype)
+
+
 def page_save(page_url: str, rows: dict) -> dict:
     parts = urlsplit(page_url)
     request = urllib.request.Request(
