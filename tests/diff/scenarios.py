@@ -450,6 +450,25 @@ def _(run):
     run.votype("kill")
 
 
+def type_into_kitty(run: Run, text: str) -> None:
+    """A real Kitty (bracketed paste) focused, the daemon types `text` (the Polish output) into it: extra["kitty"]
+    is every paste its program got (one per piece) and any byte outside a paste."""
+    services(run, primary=asr_reply("这" * math.ceil(len(text) / 2)), polish=polish_reply(text))
+    kitty = start_kitty(run.session, run.dir, f"kitty-{run.dir.name[-12:]}")
+    try:
+        run.start_daemon()
+        run.dictate()
+        run.wait(lambda: sum(map(len, split_pastes(kitty.first.received_bytes())[0])) >= len(text.encode()), 15,
+                 "Kitty got it")
+        run.votype("kill")
+    finally:
+        pastes, outside = split_pastes(kitty.first.received_bytes())
+        run.extra["kitty"] = {"pastes": [p.decode("utf-8", "replace") for p in pastes if p],
+                              "outside": outside.decode("utf-8", "replace")}
+        stop_process_group(kitty.process)
+        run.session.processes.remove(kitty.process)
+
+
 def _several(count: int) -> bool:
     """more than four pieces (the text is over 4 KiB)"""
     return count > 4
@@ -458,17 +477,4 @@ def _several(count: int) -> bool:
 @scenario("daemon-types-into-kitty", daemon=True, exits=[0, 0, 0], requests={"polish": 1}, csv_rows=1,
           kitty_pastes=_several, timeout_s=120)
 def _(run):
-    services(run, primary=asr_reply("这" * math.ceil(len(LONG_MIXED_TEXT) / 2)), polish=polish_reply(LONG_MIXED_TEXT))
-    kitty = start_kitty(run.session, run.dir, f"kitty-{run.dir.name[-12:]}")
-    try:
-        run.start_daemon()
-        run.dictate()
-        expected = len(LONG_MIXED_TEXT.encode())
-        run.wait(lambda: sum(map(len, split_pastes(kitty.first.received_bytes())[0])) >= expected, 15, "Kitty got it")
-        run.votype("kill")
-    finally:
-        pastes, outside = split_pastes(kitty.first.received_bytes())
-        run.extra["kitty"] = {"pastes": [p.decode("utf-8", "replace") for p in pastes if p],
-                              "outside": outside.decode("utf-8", "replace")}
-        stop_process_group(kitty.process)
-        run.session.processes.remove(kitty.process)
+    type_into_kitty(run, LONG_MIXED_TEXT)
