@@ -22,6 +22,7 @@ import csv
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -33,7 +34,7 @@ from pathlib import Path
 
 import pytest
 
-from tests import daemon_protocol, settings_db
+from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import DaemonProcess, daemons  # noqa: F401 - fixture used by `dictation`
 from tests.fake_http import FakeService, asr_reply, polish_reply, start_service, stop_service
 from tests.real_session import Notification, RealSession, parse_notifications, real_desktop  # noqa: F401
@@ -47,6 +48,7 @@ SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject; the test runner's Python do
 TARGET_SCRIPT = Path(__file__).with_name("paste_log_target.py")
 TARGET_TITLE = "votype-paste-target"
 BARRIER_APP = "votype-test-barrier"
+STATUS_LINE = re.compile(r"votype\.daemon: status: (\w+)$", re.MULTILINE)  # the daemon logs each status change
 RECORDER_NAMES = ("pw-record", "arecord")
 SAMPLE_RATE = 16000
 FIXTURE_S = 1.0
@@ -135,6 +137,8 @@ def clipboard_empty(env: dict) -> bool:
 
 def execve_delay(xdotool_delay_us: int) -> "StraceWrap":
     """strace delaying every execve of /usr/bin/xdotool by `xdotool_delay_us` (strace starts the daemon)."""
+    xdotool = Path("/usr/bin/xdotool")
+    assert xdotool.is_file() and not xdotool.is_symlink()  # strace -P matches the path execve gets
     return StraceWrap(["-e", "trace=execve", "-e", f"inject=execve:delay_enter={xdotool_delay_us}",
                        "-P", "/usr/bin/xdotool"])
 
@@ -352,3 +356,71 @@ def wait_file_over(path: Path, size: int, timeout_s: float) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+
+# --- recorder faults and Recording files ---------------------------------------------------
+
+SIGTERM_BIT = 1 << (signal.SIGTERM - 1)  # in /proc/PID/status ShdPnd
+STOP_TIMEOUT_S = 3.0  # the product's wait for a recorder to answer SIGTERM, before SIGKILL
+GIB = 1024 ** 3
+CAP_BYTES = 10 * GIB  # the documented retention cap: Recordings are kept until their total exceeds it
+
+
+def recording_path(reply: dict) -> Path:
+    """The Recording file a toggle that started recording names ("recording to <path>")."""
+    assert reply["ok"] and reply["message"].startswith("recording to "), reply
+    return Path(reply["message"].removeprefix("recording to "))
+
+
+def sparse_recording(path: Path, size: int, mtime: int) -> Path:
+    """A file of `size` bytes that takes no space (all of it a hole), with this modification time."""
+    with open(path, "wb") as f:
+        f.truncate(size)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def path_without_pw_record(directory: Path) -> str:
+    """A PATH of one directory: a symlink to every program in /usr/bin except pw-record, so votype records
+    with the real arecord (through PipeWire's ALSA plugin)."""
+    directory.mkdir()
+    for program in Path("/usr/bin").iterdir():
+        if program.name != "pw-record":
+            (directory / program.name).symlink_to(program)
+    return str(directory)
+
+
+def last_stderr_line(pid: int) -> str:
+    """The last line a process wrote to its stderr (a file: votype gives its recorder an anonymous file)."""
+    lines = Path(f"/proc/{pid}/fd/2").read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    assert lines, "the recorder wrote nothing to stderr"
+    return lines[-1].strip()
+
+
+def fail_recorder_as_it_is_stopped(app: Dictation) -> tuple[subprocess.CompletedProcess, str]:
+    """The arecord of a running Recording freezes (SIGSTOP); the hotkey (`votype toggle`, in the background)
+    stops it; while its SIGTERM is still pending, it is killed (SIGKILL), within the product's 3 s stop
+    timeout: it fails in the very moment it is stopped. Returns the finished `votype toggle` and the last
+    line arecord had written to stderr."""
+    reply = app.send("toggle")
+    assert reply["ok"] and app.status() == "recording"
+    recorder = app.recorder_pid()
+    assert proc_stat(recorder)[0] == "arecord"
+    app.play()
+    os.kill(recorder, signal.SIGSTOP)
+    stopping = votype_cmd.popen("--root", app.root, "toggle", env=app.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+    def sigterm_pending() -> bool:
+        status = Path(f"/proc/{recorder}/status").read_text()
+        return bool(int(re.search(r"^ShdPnd:\s*([0-9a-f]+)$", status, re.MULTILINE)[1], 16) & SIGTERM_BIT)
+
+    started = time.monotonic()
+    wait_for(sigterm_pending, timeout_s=STOP_TIMEOUT_S)
+    line = last_stderr_line(recorder)
+    os.kill(recorder, signal.SIGKILL)
+    assert time.monotonic() - started < STOP_TIMEOUT_S  # killed before the product would have killed it
+    out, err = stopping.communicate(timeout=30)
+    votype_cmd.assert_no_crash(stopping.returncode, err, "votype toggle")
+    app.wait_idle()
+    return subprocess.CompletedProcess(stopping.args, stopping.returncode, out, err), line

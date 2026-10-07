@@ -9,7 +9,6 @@ dunst. Only the ASR services and the Polishing endpoint are fakes (tests/fake_ht
 import csv
 import json
 import os
-import re
 import signal
 import socket
 import subprocess
@@ -23,6 +22,7 @@ from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
 from tests.fake_http import RawReply, asr_reply
 from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are fixtures
+    GIB,
     LONG_PRIMARY,
     MODEL,
     POLISHED,
@@ -30,14 +30,17 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     SYSTEM_PYTHON,
     TARGET_SCRIPT,
     TARGET_TITLE,
-    Dictation,
     dictation,
     execve_delay,
+    fail_recorder_as_it_is_stopped,
     fixture_wav,
     is_alive,
     live_recorders,
     open_paste_target,
+    path_without_pw_record,
     proc_stat,
+    recording_path,
+    sparse_recording,
     tone,
     training_rows,
     wait_gone,
@@ -45,8 +48,6 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
 )
 
 STARTUP_TIMEOUT_S = 10.0
-SIGTERM_BIT = 1 << (signal.SIGTERM - 1)  # in /proc/PID/status ShdPnd
-STOP_TIMEOUT_S = 3.0  # the product's wait for a recorder to answer SIGTERM, before SIGKILL
 
 
 def wait_for(predicate, timeout=10.0, interval=0.02):
@@ -94,12 +95,6 @@ def bare_daemon(daemons, fake_service, root: Path, **start_args):  # noqa: F811 
     settings_db.write_rows(root, settings_db.all_on_rows(primary.base_url, secondary.base_url, polishing.base_url,
                                                          key_file, MODEL))
     return daemons(root, **start_args)
-
-
-def recording_path(reply: dict) -> Path:
-    """The Recording file a toggle that started recording names ("recording to <path>")."""
-    assert reply["ok"] and reply["message"].startswith("recording to "), reply
-    return Path(reply["message"].removeprefix("recording to "))
 
 
 # --- happy path -------------------------------------------------------------
@@ -651,50 +646,6 @@ def test_many_recordings_leak_no_file_descriptors_or_threads(dictation):
     assert app.wait_typed([POLISHED] * (MANY_ROUNDS + 1))
 
 
-def path_without_pw_record(directory: Path) -> str:
-    """A PATH of one directory: a symlink to every program in /usr/bin except pw-record, so votype records
-    with the real arecord (through PipeWire's ALSA plugin)."""
-    directory.mkdir()
-    for program in Path("/usr/bin").iterdir():
-        if program.name != "pw-record":
-            (directory / program.name).symlink_to(program)
-    return str(directory)
-
-
-def last_stderr_line(pid: int) -> str:
-    lines = Path(f"/proc/{pid}/fd/2").read_text(encoding="utf-8", errors="replace").strip().splitlines()
-    assert lines, "the recorder wrote nothing to stderr"
-    return lines[-1].strip()
-
-
-def fail_recorder_as_it_is_stopped(app: Dictation) -> tuple[subprocess.CompletedProcess, str]:
-    """The arecord of a running Recording freezes (SIGSTOP); the hotkey stops it; while its SIGTERM is still
-    pending, it is killed (SIGKILL), within the product's 3 s stop timeout: it fails in the very moment it is
-    stopped. Returns the stopping `votype toggle` and the last line arecord had written to stderr."""
-    reply = app.send("toggle")
-    assert reply["ok"] and app.status() == "recording"
-    recorder = app.recorder_pid()
-    assert proc_stat(recorder)[0] == "arecord"
-    app.play()
-    os.kill(recorder, signal.SIGSTOP)
-    stopping = votype_cmd.popen("--root", app.root, "toggle", env=app.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
-
-    def sigterm_pending() -> bool:
-        status = Path(f"/proc/{recorder}/status").read_text()
-        return bool(int(re.search(r"^ShdPnd:\s*([0-9a-f]+)$", status, re.MULTILINE)[1], 16) & SIGTERM_BIT)
-
-    started = time.monotonic()
-    wait_for(sigterm_pending, timeout=STOP_TIMEOUT_S)
-    line = last_stderr_line(recorder)
-    os.kill(recorder, signal.SIGKILL)
-    assert time.monotonic() - started < STOP_TIMEOUT_S  # killed before the product would have killed it
-    out, err = stopping.communicate(timeout=30)
-    votype_cmd.assert_no_crash(stopping.returncode, err, "votype toggle")
-    app.wait_idle()
-    return subprocess.CompletedProcess(stopping.args, stopping.returncode, out, err), line
-
-
 def test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed(dictation, tmp_path):
     """Regression (2026-10-05, bd voice_input-yoh): a recorder that failed in the moment the second toggle
     stopped it was taken for a normal stop, so its failure went unreported (seen as a flaky
@@ -717,17 +668,6 @@ def test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed(dictation,
 
 
 # --- retention ------------------------------------------------------------------
-
-GIB = 1024 ** 3
-
-
-def sparse_recording(path: Path, size: int, mtime: int) -> Path:
-    """A file of `size` bytes that takes no space (all of it a hole), with this modification time."""
-    with open(path, "wb") as f:
-        f.truncate(size)
-    os.utime(path, (mtime, mtime))
-    return path
-
 
 def test_oldest_recordings_deleted_when_over_cap(dictation, tmp_path):
     """The real cap (10 GiB): three old Recordings of 4 GiB each are already over it."""
