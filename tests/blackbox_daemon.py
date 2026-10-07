@@ -11,15 +11,12 @@ under strace, the process holding the root's socket must be the very process sta
 votype, it does not fork it).
 """
 
-import http.client
-import json
 import os
 import signal
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -186,69 +183,6 @@ def start_daemon(root: Path, out_dir: Path, *, env: dict | None = None, tray: bo
         kill_process_group(process)
         raise
     return daemon
-
-
-TOKEN_HEADER = "X-Votype-Token"
-
-
-@dataclass(frozen=True)
-class SettingsPage:
-    """The settings page of a running daemon, as a browser on this machine reaches it.
-
-    `url` is what `votype --root R settings page` prints: http://127.0.0.1:PORT/?token=TOKEN.
-    """
-
-    url: str
-
-    @property
-    def host(self) -> str:
-        return urlsplit(self.url).netloc
-
-    @property
-    def token(self) -> str:
-        return parse_qs(urlsplit(self.url).query)["token"][0]
-
-    def request(self, method: str, path: str, body: dict | bytes | None = None, *, token: bool = True,
-                host: str | None = None, content_type: str = "application/json",
-                timeout_s: float = 60.0) -> tuple[int, dict | str]:
-        """(HTTP status, reply) of one request: the reply parsed as JSON when it is JSON, else text.
-
-        Sends the page's Host header (or `host`) and, with `token`, the X-Votype-Token header.
-        """
-        parts = urlsplit(self.url)
-        headers = {"Host": host or self.host}
-        if token:
-            headers[TOKEN_HEADER] = self.token
-        data = None
-        if body is not None:
-            data = body if isinstance(body, bytes) else json.dumps(body).encode()
-            headers["Content-Type"] = content_type
-        connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout_s)
-        try:
-            connection.request(method, path, body=data, headers=headers)
-            response = connection.getresponse()
-            payload = response.read().decode("utf-8", errors="replace")
-            is_json = response.headers.get_content_type() == "application/json"
-            return response.status, json.loads(payload) if is_json else payload
-        finally:
-            connection.close()
-
-    def settings(self) -> dict:
-        """GET /api/settings."""
-        status, reply = self.request("GET", "/api/settings")
-        assert status == 200, (status, reply)
-        return reply
-
-    def save(self, rows: dict[str, str]) -> tuple[int, dict]:
-        """POST /api/save {"rows": rows}."""
-        return self.request("POST", "/api/save", {"rows": rows})
-
-
-def settings_page(daemon: DaemonProcess) -> SettingsPage:
-    """The settings page of this daemon, from `votype --root R settings page`."""
-    result = daemon.votype("settings", "page")
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    return SettingsPage(result.stdout.strip())
 
 
 def kill_process_group(process: subprocess.Popen) -> None:

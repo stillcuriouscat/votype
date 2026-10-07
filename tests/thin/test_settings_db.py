@@ -17,8 +17,9 @@ from pathlib import Path
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.blackbox_daemon import daemons, settings_page  # noqa: F401 - fixture
-from tests.thin.conftest import asr_reply, openai_endpoint
+from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
+from tests.settings_page_client import settings_page
+from tests.fake_http import asr_reply, openai_endpoint
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"

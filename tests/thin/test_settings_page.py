@@ -15,7 +15,7 @@ import pytest
 from tests import daemon_protocol, settings_db
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
 from tests.fake_http import asr_reply, openai_endpoint
-from tests.settings_page_client import URL, SettingsPageClient, page_url
+from tests.settings_page_client import URL, SettingsPage, page_url
 
 
 @pytest.fixture
@@ -24,9 +24,9 @@ def root(config_root):
 
 
 @pytest.fixture
-def page(root, daemons) -> SettingsPageClient:
+def page(root, daemons) -> SettingsPage:
     daemons(root)
-    return SettingsPageClient(page_url(root))
+    return SettingsPage(page_url(root))
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ def test_page_url_is_local_with_a_long_random_token(root, daemons):
     assert match, url
     token = match[2]
     assert len(token) >= 40
-    page = SettingsPageClient(url)
+    page = SettingsPage(url)
     status, _headers, body = page.request("GET", f"/?token={token}", token=False)
     assert status == 200 and b"Votype Settings" in body
 
@@ -275,7 +275,7 @@ def test_slow_model_list_does_not_block_the_daemon(fake_service, tmp_path, daemo
     settings_db.write_rows(root, settings_db.all_on_rows(primary.base_url, secondary.base_url, slow.base_url,
                                                          api_key_file, "gpt-a"))
     daemons(root)
-    page = SettingsPageClient(page_url(root))
+    page = SettingsPage(page_url(root))
     body = json.dumps(models_body(slow.base_url, api_key_file)).encode()
     waiting = threading.Thread(target=lambda: urllib.request.urlopen(urllib.request.Request(
         f"http://{page.host}/api/models", data=body, method="POST",
