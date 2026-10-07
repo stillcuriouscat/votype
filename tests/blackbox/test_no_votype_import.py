@@ -26,7 +26,6 @@ STILL_IMPORTING = {
     "thin/test_daemon_start.py",
     "thin/test_daemon_units.py",
     "thin/test_desktop.py",
-    "thin/test_failure_reporting.py",
     "thin/test_hotkey.py",
     "thin/test_kitty_chunks.py",
     "thin/test_long_recordings.py",
