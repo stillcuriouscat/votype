@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pexpect
 
+from tests import votype_cmd
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROMPTS = {
     "primary-asr": r"Primary ASR service URL: ",
@@ -62,7 +64,8 @@ class Result:
 
 
 def votype_command(root: Path | None, votype: list[str] | None = None) -> list[str]:
-    argv = list(votype or [sys.executable, "-m", "votype"])
+    """`VOTYPE [--root ROOT] setup`; VOTYPE is `votype` or else the votype under test (tests/votype_cmd.py)."""
+    argv = list(votype) if votype else votype_cmd.votype_argv()
     if root is not None:
         argv += ["--root", str(root)]
     return argv + ["setup"]
@@ -97,7 +100,8 @@ def drive(argv: list[str], answers: Iterable[tuple[str, str]], env: dict[str, st
     with tempfile.TemporaryDirectory(prefix="votype-setup-driver-") as scratch:
         inputrc = Path(scratch) / "inputrc"
         inputrc.write_text(INPUTRC)
-        child_env = {**os.environ, **(env or {}), "INPUTRC": str(inputrc), "TERM": "dumb", "COLUMNS": "200"}
+        child_env = {**votype_cmd.child_env({**os.environ, **(env or {})}),
+                     "INPUTRC": str(inputrc), "TERM": "dumb", "COLUMNS": "200"}
         child = pexpect.spawn(argv[0], argv[1:], env=child_env, cwd=str(cwd), encoding="utf-8",
                               codec_errors="replace", timeout=timeout, dimensions=(40, 200))
         if echo_to is not None:
@@ -145,7 +149,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, help="config root passed to votype (default: votype's own)")
     parser.add_argument("--votype", nargs="+", metavar="ARG",
-                        help="the votype command (default: this checkout, `python3 -m votype`; "
+                        help="the votype command (default: $VOTYPE_CMD, else this checkout, `python3 -m votype`; "
                              "the installed package: /usr/bin/votype)")
     parser.add_argument("--answer", type=_parse_answer, action="append", default=[], metavar="PROMPT=VALUE")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="seconds to wait per prompt")
