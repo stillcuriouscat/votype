@@ -398,7 +398,6 @@ main() {
     run_gate "$deb"
 }
 
-# Sourced (tests/blackbox/test_release_scripts.py), it only defines the functions.
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    main "$@"
-fi
+# Sourced (tests/blackbox/test_release_scripts.py), it only defines the functions. One line: the older
+# tests/thin/test_gate_checks.py sources the script without its last line.
+[ "${BASH_SOURCE[0]}" != "$0" ] || main "$@"
