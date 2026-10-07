@@ -13,7 +13,9 @@ mod polish;
 mod py;
 mod py_unicode;
 mod pyjson;
+mod readline;
 mod settings;
+mod setup;
 mod urlsplit;
 
 use std::os::unix::ffi::OsStringExt;

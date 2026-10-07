@@ -23,7 +23,7 @@ fn model(service: &str) -> &'static str {
 }
 
 /// An ASR service or the Phoneme service: transcribe 1 s of silence.
-fn check_transcription(service: &str, url: &str) -> Result<(), Error> {
+pub fn check_transcription(service: &str, url: &str) -> Result<(), Error> {
     let service = AsrService {
         name: settings::service_name(service).to_string(),
         base_url: url.to_string(),
@@ -59,13 +59,18 @@ fn check_polishing(endpoint: &str, api_key_file: &str, model: &str) -> Result<()
     Ok(())
 }
 
-/// A failed check: the service's name and why (the reason of a ServiceError, the text of anything else).
-fn failure_message(service: &str, err: &Error) -> String {
-    let reason = match err {
+/// Why a check failed (one of the check errors), without the service name: the reason of a ServiceError, the
+/// text of anything else.
+pub fn failure_reason(err: &Error) -> String {
+    match err {
         Error::Service(err) => err.reason.clone(),
         other => other.to_string(),
-    };
-    format!("{} failed its check: {reason}", settings::service_name(service))
+    }
+}
+
+/// A failed check: the service's name and why.
+fn failure_message(service: &str, err: &Error) -> String {
+    format!("{} failed its check: {}", settings::service_name(service), failure_reason(err))
 }
 
 /// Check every service that is on, all at once; the failure messages, in service order. `api_key_file`

@@ -234,7 +234,7 @@ pub fn default_seconds(key: &str) -> f64 {
 }
 
 /// The API key file as stored: `~` expanded, absolute.
-fn key_file_path(text: &str) -> Result<String, Error> {
+pub fn key_file_path(text: &str) -> Result<String, Error> {
     let text = py::strip(text);
     if text.is_empty() {
         return Err(Error::value("API key file path must not be empty"));
@@ -424,16 +424,36 @@ pub fn load(root: &ConfigRoot) -> Result<Option<Settings>, Error> {
     Ok(Some(settings))
 }
 
-/// datetime.now().isoformat(timespec="seconds"), local time.
-fn now_iso() -> String {
+/// datetime.now() in local time.
+fn local_now() -> libc::tm {
     // SAFETY: time(NULL) and localtime_r with valid pointers.
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
-        format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
-                tm.tm_min, tm.tm_sec)
+        tm
     }
+}
+
+/// datetime.now().isoformat(timespec="seconds"), local time.
+fn now_iso() -> String {
+    let tm = local_now();
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+            tm.tm_min, tm.tm_sec)
+}
+
+/// Rename a damaged settings database out of the way (never deleted); returns its new path.
+pub fn set_aside_damaged(root: &ConfigRoot) -> Result<String, Error> {
+    let tm = local_now();
+    let from = root.settings_db();
+    let aside = format!("{from}.damaged-{:04}{:02}{:02}-{:02}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                        tm.tm_hour, tm.tm_min, tm.tm_sec);
+    std::fs::rename(&from, &aside).map_err(|err| {
+        // os.rename's OSError names both paths
+        let message = OsError::from_io(&err, None).to_string();
+        Error::Os(OsError::plain(format!("{message}: {} -> {}", py::repr(&from), py::repr(&aside))))
+    })?;
+    Ok(aside)
 }
 
 /// Path(path).parent.
