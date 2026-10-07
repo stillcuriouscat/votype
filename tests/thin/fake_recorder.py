@@ -15,6 +15,14 @@ code for a normal stop (1). Modes:
   empty         a WAV header with no audio (the microphone delivered nothing before the stop)
   no-file       no file at all (the recorder never got to write one)
 
+pw-record captures from its first instant, so even a stop right after the daemon's start check gets
+audio. This Python fake needs time to start, and on a starved CPU a stop could reach it before it wrote
+anything (or before it installed its SIGTERM handler): an empty Recording, or exit code -15, and tests
+failed at random. So tests spawn it with SIGTERM blocked (`sigterm_held_for_children`; the signal mask
+is inherited through fork and exec), and it unblocks SIGTERM only once its audio is delivered: an early
+stop waits until then. Started with SIGTERM not blocked (the gate), unblocking changes nothing.
+--start-delay-s makes the slow start happen on purpose.
+
 Standard library only: the gate also runs this file directly as a stand-in for pw-record.
 """
 
@@ -26,6 +34,8 @@ import signal
 import sys
 import time
 import wave
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import NoReturn
 
 SAMPLE_RATE = 16000
@@ -49,6 +59,17 @@ def write_wav(path: str, amplitude: int, seconds: float = SECONDS) -> None:
         wav.writeframes(samples.tobytes())
 
 
+@contextmanager
+def sigterm_held_for_children() -> Iterator[None]:
+    """Block SIGTERM in this thread meanwhile: threads started inside (the recorder's spawner thread)
+    keep it blocked, and so do the fake recorders they start, until those have delivered their audio."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def stopped(mode: str) -> NoReturn:
     if mode == "dies-on-stop":
         print("fake recorder: device disappeared", file=sys.stderr, flush=True)
@@ -60,8 +81,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=MODES, default="tone")
     parser.add_argument("--source", help="the WAV to deliver in copy mode")
+    parser.add_argument("--start-delay-s", type=float, default=0.0,
+                        help="start this much later (a slow start, as on a starved CPU)")
     parser.add_argument("output")
     args = parser.parse_args()
+    time.sleep(args.start_delay_s)
     if args.mode == "fail":
         print("fake recorder: no microphone", file=sys.stderr)
         return 1
@@ -75,6 +99,7 @@ def main() -> int:
         write_wav(args.output, 0, seconds=0)
     elif args.mode != "no-file":
         write_wav(args.output, 0 if args.mode in ("zeros", "dies-zeros") else 3000)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})  # the audio is delivered: a stop may come
     if args.mode in DIES_MODES:
         time.sleep(DIES_AFTER_S)
         print("fake recorder: device disappeared", file=sys.stderr)

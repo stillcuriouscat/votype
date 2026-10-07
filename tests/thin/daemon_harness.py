@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from tests.thin.fake_recorder import MODES as RECORDER_MODES
+from tests.thin.fake_recorder import MODES as RECORDER_MODES, sigterm_held_for_children
 from votype import daemon, settings
 from votype.config import ConfigRoot
 from votype.desktop import TypingError
@@ -79,6 +79,7 @@ def main() -> int:
     parser.add_argument("--polishing-model", default="test-model")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--recorder-mode", choices=RECORDER_MODES, default="tone")
+    parser.add_argument("--recorder-start-delay-s", type=float, default=0.0)
     parser.add_argument("--max-recording-bytes", type=int, default=daemon.MAX_RECORDING_BYTES)
     parser.add_argument("--typing-delay-s", type=float, default=0.0)
     parser.add_argument("--typing-failures", type=int, default=0)
@@ -104,10 +105,13 @@ def main() -> int:
         ))
     page = SettingsPage(root).start()
     (args.out_dir / "settings_page_url").write_text(page.url)
-    recorder_argv = [sys.executable, "-m", "tests.thin.fake_recorder", "--mode", args.recorder_mode]
+    recorder_argv = [sys.executable, "-m", "tests.thin.fake_recorder", "--mode", args.recorder_mode,
+                     "--start-delay-s", str(args.recorder_start_delay_s)]
+    with sigterm_held_for_children():  # see fake_recorder.py: a stop never meets a fake still starting
+        recorder = SubprocessRecorder(None if args.installed_recorder else recorder_argv)
     notifier = FakeNotifier(args.out_dir / "notified.jsonl")
     components = daemon.Components(
-        recorder=SubprocessRecorder(None if args.installed_recorder else recorder_argv),
+        recorder=recorder,
         transcriber=crashing_first(daemon.pipeline_transcriber(root, None, notifier), args.pipeline_crashes),
         typer=FakeTyper(args.out_dir / "typed.jsonl", args.typing_delay_s, args.typing_failures),
         notifier=notifier,
