@@ -17,6 +17,7 @@ Every run is checked for a crash: an exit code outside {0, 1, 2} (2 = bad argume
 or a Python traceback / Rust panic on stderr.
 """
 
+import functools
 import os
 import shlex
 import shutil
@@ -49,6 +50,21 @@ VOTYPE: tuple[str, ...] = _resolve(shlex.split(os.environ[CMD_ENV]) if os.enviro
 def votype_argv(*args: str | os.PathLike) -> list[str]:
     """The command line running votype with these arguments."""
     return [*VOTYPE, *map(str, args)]
+
+
+def candidate_argv(extracted: Path, *args: str | os.PathLike) -> list[str]:
+    """The command line running an extracted .deb's own /usr/bin/votype (any build) with these arguments.
+
+    It must sit on a file system that allows exec: the sandbox's /tmp is noexec, $VOTYPE_TEST_EXEC_DIR is not."""
+    return [str(Path(extracted) / "usr" / "bin" / "votype"), *map(str, args)]
+
+
+@functools.cache
+def version() -> str:
+    """The version the votype under test reports (`VOTYPE_CMD --version` prints "votype <version>")."""
+    printed = run("--version").stdout.strip()
+    assert printed.startswith("votype "), printed
+    return printed.removeprefix("votype ")
 
 
 def child_env(env: dict | None = None, *, keep_pythonpath: bool = False) -> dict:
