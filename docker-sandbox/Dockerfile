@@ -1,5 +1,19 @@
 # Test sandbox image: minimal Python + pytest, run as a non-root user.
 # Nothing from the host home directory is ever copied in.
+
+# A stand-in libopencc.so.1.1 (fake-opencc.c) for the converter tests (tests/thin/test_polish_off.py):
+# compiled here, only the library goes into the image.
+FROM python:3.12-slim AS fake-libs
+RUN --mount=type=cache,id=votype-apt-debian-archives,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=votype-apt-debian-lists,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev
+COPY fake-opencc.c /src/fake-opencc.c
+RUN mkdir -p /out/fake-opencc \
+    && gcc -shared -fPIC -O2 -Wall -Werror -Wl,-soname,libopencc.so.1.1 \
+        -o /out/fake-opencc/libopencc.so.1.1 /src/fake-opencc.c
+
 FROM python:3.12-slim
 
 # A private X desktop for the typing tests (tests/thin/test_paste_typing.py): Xvfb, a window
@@ -34,6 +48,8 @@ COPY requirements.txt /tmp/requirements.txt
 RUN --mount=type=cache,id=votype-pip,target=/root/.cache/pip \
     pip install --disable-pip-version-check -r /tmp/requirements.txt \
     && rm /tmp/requirements.txt
+
+COPY --from=fake-libs /out/ /opt/votype-test/
 
 USER sandbox
 WORKDIR /workspace

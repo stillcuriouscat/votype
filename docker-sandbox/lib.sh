@@ -22,10 +22,11 @@ sandbox_check_docker() {
         || sandbox_die "cannot reach the docker daemon (is it running, and is $(id -un) in the 'docker' group?)"
 }
 
-# Print the image tag, building it first if the Dockerfile/requirements changed.
+# Print the image tag, building it first if the Dockerfile, requirements or fake-opencc.c changed.
 sandbox_image() {
     local hash image
-    hash="$(cat "$SANDBOX_DIR/Dockerfile" "$SANDBOX_DIR/requirements.txt" | sha256sum | cut -c1-12)"
+    hash="$(cat "$SANDBOX_DIR/Dockerfile" "$SANDBOX_DIR/requirements.txt" "$SANDBOX_DIR/fake-opencc.c" \
+        | sha256sum | cut -c1-12)"
     image="$SANDBOX_IMAGE_NAME:$hash"
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         echo "sandbox: building $image" >&2

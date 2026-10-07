@@ -121,3 +121,35 @@ def configured(root: Path) -> bool:
     """Whether votype counts as set up: settings.db holds a primary ASR service URL."""
     rows = read_rows(root)
     return bool(rows and rows.get(PRIMARY_ASR))
+
+
+INJECTED_FAILURE = "test: injected failure"
+
+
+def inject_write_failure(root: Path, after: int) -> None:
+    """From now on, the row write (INSERT or UPDATE of a settings row) after the first `after` ones fails
+    with SQLITE_CONSTRAINT ("test: injected failure"), inside the writer's own transaction.
+
+    SQLite triggers do it, so it works for any votype build: a counter table counts the row writes; a BEFORE
+    trigger aborts the statement once the count reaches `after`. The count is part of the writer's
+    transaction: when the writer rolls back, it is back at 0.
+    """
+    Path(root).mkdir(parents=True, exist_ok=True)
+    with closing(_connect(root)) as db:
+        db.execute(SCHEMA)
+        db.executescript(f"""
+            CREATE TABLE IF NOT EXISTS test_row_writes (count INTEGER NOT NULL);
+            DELETE FROM test_row_writes;
+            INSERT INTO test_row_writes VALUES (0);
+            CREATE TRIGGER IF NOT EXISTS test_count_insert AFTER INSERT ON settings
+                BEGIN UPDATE test_row_writes SET count = count + 1; END;
+            CREATE TRIGGER IF NOT EXISTS test_count_update AFTER UPDATE ON settings
+                BEGIN UPDATE test_row_writes SET count = count + 1; END;
+            CREATE TRIGGER IF NOT EXISTS test_fail_insert BEFORE INSERT ON settings
+                WHEN (SELECT count FROM test_row_writes) >= {int(after)}
+                BEGIN SELECT RAISE(ABORT, '{INJECTED_FAILURE}'); END;
+            CREATE TRIGGER IF NOT EXISTS test_fail_update BEFORE UPDATE ON settings
+                WHEN (SELECT count FROM test_row_writes) >= {int(after)}
+                BEGIN SELECT RAISE(ABORT, '{INJECTED_FAILURE}'); END;
+        """)
+

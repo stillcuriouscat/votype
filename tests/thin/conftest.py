@@ -28,6 +28,7 @@ from tests.fake_http import (  # noqa: F401 - re-exported: fixtures and helpers 
     openai_endpoint,
     polish_reply,
 )
+from tests import votype_cmd
 from tests.real_session import real_desktop  # noqa: F401 - fixture: a RealSession
 from votype import daemon, settings
 from votype.config import ConfigRoot
@@ -78,6 +79,14 @@ def notifications(monkeypatch) -> list:
     sent = []
     monkeypatch.setattr("votype.reporting.notify_send", lambda summary, body: sent.append((summary, body)))
     return sent
+
+
+@pytest.fixture(scope="session", autouse=True)
+def votype_starts():
+    """The votype under test runs at all: `votype --version` exits 0. Without this, a check that votype
+    failed ("exit code != 0") would pass when it cannot even start."""
+    result = votype_cmd.run("--version")
+    assert result.returncode == 0 and result.stdout.startswith("votype "), (result.stdout, result.stderr)
 
 
 @pytest.fixture(autouse=True)
