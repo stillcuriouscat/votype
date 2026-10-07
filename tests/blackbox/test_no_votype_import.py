@@ -33,7 +33,6 @@ STILL_IMPORTING = {
     "thin/test_no_filler_removal.py",
     "thin/test_no_signal.py",
     "thin/test_package.py",
-    "thin/test_paste_typing.py",
     "thin/test_phoneme_polish.py",
     "thin/test_polish_off.py",
     "thin/test_recorder_fallback.py",
