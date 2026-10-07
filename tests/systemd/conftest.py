@@ -1,4 +1,4 @@
-"""Fixtures for the tests that need a real systemd user manager (VOTYPE_SANDBOX=systemd docker-sandbox/run-tests.sh).
+"""Fixtures for the tests that need a real systemd user manager (docker-sandbox/run-tests.sh: the systemd sandbox).
 
 The tests run as the test user, as a transient service of that user's manager. `user_unit` installs the
 package's votype.service (packaging/votype.service) for the test user, with ExecStart running the votype
@@ -96,7 +96,7 @@ def default_root():
     """The test user's default root, under a running user manager; removed afterwards (a test that left a
     daemon on it stops it first)."""
     if not os.environ.get("XDG_RUNTIME_DIR") or systemctl("is-system-running", check=False).stdout.strip() != "running":
-        pytest.fail("no systemd user manager: run these tests with VOTYPE_SANDBOX=systemd docker-sandbox/run-tests.sh")
+        pytest.fail("no systemd user manager: run the tests with docker-sandbox/run-tests.sh")
     assert not DEFAULT_ROOT.exists(), f"{DEFAULT_ROOT} is left over from another test"
     yield DEFAULT_ROOT
     if DEFAULT_ROOT.exists():

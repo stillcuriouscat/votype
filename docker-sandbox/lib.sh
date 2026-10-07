@@ -1,7 +1,8 @@
-# Shared helpers for the Docker test sandbox. Source this file; do not execute it.
+# Shared helpers for the Docker sandboxes. Source this file; do not execute it.
 #
-# The sandbox guarantees tests cannot reach Production state
-# (~/.config/voice-input, ~/.local/share/voice-input, the running daemon/socket):
+# Two sandboxes: sandbox_run (docker-sandbox/run-python.sh) and the systemd sandbox below, where the test
+# suite runs (docker-sandbox/run-tests.sh; its differences are listed there). Both keep tests away from
+# Production state (~/.config/voice-input, ~/.local/share/voice-input, the running daemon/socket):
 #   - non-root user, read-only root filesystem, source mounted read-only
 #   - no network (loopback only), all capabilities dropped, no-new-privileges
 #   - no host home/config mounts; the only writable path is a tmpfs at /tmp (noexec; run-tests.sh adds
@@ -72,7 +73,7 @@ sandbox_run() {
         "$image" "$@"
 }
 
-# --- the systemd sandbox (VOTYPE_SANDBOX=systemd docker-sandbox/run-tests.sh) -----------------------
+# --- the systemd sandbox: where the test suite runs (docker-sandbox/run-tests.sh) ----------------------
 #
 # The same image plus systemd (docker-sandbox/systemd/), booted as a whole machine: systemd is PID 1,
 # the test user `sandbox` (uid 10001) has a real systemd user manager, and a second real user `other`
@@ -125,7 +126,7 @@ systemd_sandbox_start() {
         --read-only \
         --tmpfs /run:rw,nosuid,nodev,mode=0755 \
         --tmpfs /run/lock:rw,noexec,nosuid,nodev \
-        --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+        --tmpfs /tmp:rw,noexec,nosuid,size="${SANDBOX_TMP:-512m}" \
         --tmpfs /var/lib/systemd:rw,noexec,nosuid,nodev \
         --tmpfs /var/log:rw,noexec,nosuid,nodev \
         --tmpfs /var/tmp:rw,noexec,nosuid,nodev \
