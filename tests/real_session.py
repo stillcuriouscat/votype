@@ -246,6 +246,19 @@ def tone_power(samples: list[int], hz: float, rate: int = SAMPLE_RATE) -> float:
     return previous * previous + before * before - coefficient * previous * before
 
 
+def samples_of(wav_path: Path) -> list[int]:
+    """The samples of a Recording (mono 16-bit at 16 kHz, as votype records)."""
+    with wave.open(str(wav_path)) as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, SAMPLE_RATE)
+        return list(array.array("h", wav.readframes(wav.getnframes())))
+
+
+def sounding_seconds(samples: list[int], threshold: int = 1000, window: int = 160) -> float:
+    """Seconds of 10 ms windows whose peak is above `threshold` (at 16 kHz)."""
+    windows = [samples[i:i + window] for i in range(0, len(samples), window)]
+    return sum(1 for w in windows if max(map(abs, w)) > threshold) * window / SAMPLE_RATE
+
+
 def write_wav(path: Path, samples: list[int], rate: int = SAMPLE_RATE) -> Path:
     """A mono 16-bit WAV of these samples."""
     with wave.open(str(path), "wb") as wav:
