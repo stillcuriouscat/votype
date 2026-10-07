@@ -33,7 +33,7 @@ from tests import votype_cmd
 
 ALONE = "alone"
 NO_SESSION_BUS = "unix:path=/nonexistent/votype-test-no-session-bus"
-DURATIONS = Path(__file__).with_name("durations.json")  # written by docker-sandbox/durations.py
+DURATIONS = Path(__file__).with_name("durations.json")  # written by tests/durations.py
 _held: str | None = None  # "shared" or "exclusive" while this process runs a test under the lock
 
 

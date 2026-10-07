@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
 """Write tests/durations.json from a full run's `--durations=0` report, so the workers take the longest tests
 first (tests/conftest.py). Run it after a full run when tests were added or got much faster or slower:
 
-    docker-sandbox/run-tests.sh --durations=0 | docker-sandbox/durations.py
+    docker-sandbox/run-tests.sh --durations=0 | python3 tests/durations.py
 
 Each test's setup + call + teardown seconds; tests under MIN_S are left out (they count as short).
 """
@@ -12,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parents[1] / "tests" / "durations.json"
+OUT = Path(__file__).with_name("durations.json")
 LINE = re.compile(r"^(\d+(?:\.\d+)?)s (?:setup|call|teardown) +(\S.*)$")
 MIN_S = 1.0
 
