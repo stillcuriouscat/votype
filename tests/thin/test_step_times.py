@@ -21,6 +21,7 @@ import pytest
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
 from tests.fake_http import asr_reply, polish_reply
+from tests.real_session import tone, write_wav
 from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are fixtures
     LONG_PRIMARY,
     MODEL,
@@ -29,9 +30,7 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     dictation,
     execve_delay,
     fixture_wav,
-    tone,
     training_rows,
-    write_wav,
 )
 
 PREVIOUS_HEADER = ["timestamp", "audio_path", "primary_asr", "secondary_asr", "polished", "post_processor",
@@ -155,8 +154,8 @@ def test_polish_off_times_only_the_single_asr(fake_service, recording, config_ro
 XDOTOOL_DELAY_US = 300_000  # typing into a GTK window runs xdotool twice (getactivewindow, key): 0.6 s more
 
 
-def test_daemon_times_typing_and_writes_the_row_after_it(dictation):
-    app = dictation(polish_delay_s=0.3, fault=execve_delay(XDOTOOL_DELAY_US))
+def test_daemon_times_typing_and_writes_the_row_after_it(dictation, tmp_path):
+    app = dictation(polish_delay_s=0.3, fault=execve_delay(tmp_path / "xdotool.strace", XDOTOOL_DELAY_US))
 
     app.toggle_round()
 

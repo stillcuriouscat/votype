@@ -21,38 +21,26 @@ import pytest
 from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
 from tests.fake_http import RawReply, asr_reply
+from tests.real_session import tone, wait_for, write_wav
 from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are fixtures
     GIB,
     LONG_PRIMARY,
     MODEL,
     POLISHED,
     SECONDARY_TEXT,
-    SYSTEM_PYTHON,
-    TARGET_SCRIPT,
-    TARGET_TITLE,
     dictation,
     execve_delay,
     fail_recorder_as_it_is_stopped,
     fixture_wav,
-    open_paste_target,
-    path_without_pw_record,
+    is_alive,
+    live_recorders,
+    path_without,
     proc_stat,
     recording_path,
     sparse_recording,
-    tone,
     training_rows,
     wait_gone,
-    write_wav,
 )
-# The modules not yet converted (test_cli_commands.py, test_phoneme_polish.py) import the old fixture from here.
-from tests.thin.legacy_daemon_fixture import (  # noqa: F401 - start_daemon is a fixture
-    is_alive,
-    live_recorders,
-    start_daemon,
-    toggle_round,
-    wait_for,
-)
-
 
 
 def numbered_text(sentence: str, length: int) -> str:
@@ -193,7 +181,7 @@ def test_kill_9_mid_recording_then_immediate_restart(dictation, daemons):  # noq
 
     assert app.status() == "idle"  # Recording state lived only in the dead daemon's memory
     assert app.daemon.pid != killed.pid
-    wait_for(lambda: not is_alive(recorder_pid), timeout=5)  # the real pw-record got its PDEATHSIG
+    wait_for(lambda: not is_alive(recorder_pid), timeout_s=5)  # the real pw-record got its PDEATHSIG
     assert live_recorders(app.root) == []
     app.toggle_round()
     assert app.wait_typed([POLISHED])
@@ -207,7 +195,7 @@ def test_sigterm_mid_recording_stops_recorder(dictation):
     exit_code = app.daemon.stop()
 
     assert exit_code == 0
-    wait_for(lambda: not is_alive(recorder_pid), timeout=5)
+    wait_for(lambda: not is_alive(recorder_pid), timeout_s=5)
     with pytest.raises(daemon_protocol.DaemonNotRunning):
         app.send("status")
 
@@ -257,15 +245,15 @@ def test_toggle_while_processing_is_refused(dictation):
 XDOTOOL_DELAY_US = 500_000  # GTK typing runs xdotool twice (getactivewindow, key): at least 1.0 s more
 
 
-def test_status_returns_to_idle_only_after_typing(dictation):
+def test_status_returns_to_idle_only_after_typing(dictation, tmp_path):
     """Regression (2026-03-10): the tray turned idle (grey) before the text was typed, so the next
     hotkey press looked allowed while the previous Recording was still being typed."""
-    app = dictation(fault=execve_delay(XDOTOOL_DELAY_US))
+    app = dictation(fault=execve_delay(tmp_path / "xdotool.strace", XDOTOOL_DELAY_US))
     app.send("toggle")
     app.play()
     app.send("toggle")
 
-    wait_for(lambda: app.status() == "idle", timeout=20)
+    wait_for(lambda: app.status() == "idle", timeout_s=20)
 
     assert app.typed() == [POLISHED]  # read at once: typing ended before idle
     assert float(training_rows(app.root)[0]["typing_s"]) >= 1.0  # guard: the delay was in effect
@@ -296,7 +284,7 @@ def test_rapid_concurrent_toggles_settle_without_orphans(dictation, tmp_path):
             sender.join(timeout=10)
 
         assert len(replies) == 8
-        wait_for(lambda: app.status() in ("idle", "recording"), timeout=20)
+        wait_for(lambda: app.status() in ("idle", "recording"), timeout_s=20)
         if app.status() == "recording":
             app.send("toggle")
         app.wait_idle()
@@ -471,7 +459,7 @@ def test_typing_failure_reports_the_full_text_and_the_next_recording_works(dicta
     assert "Could not type the text" in message and polished in message
     assert "xdotool getactivewindow failed: XGetWindowProperty[_NET_ACTIVE_WINDOW] failed" in message
     assert [row["polished"] for row in training_rows(app.root)] == [polished]
-    open_paste_target(app.session, [SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(app.typed_log)])
+    app.open_paste_target()
     app.toggle_round()
     assert app.wait_typed([polished])
 
@@ -634,7 +622,7 @@ def test_many_recordings_leak_no_file_descriptors_or_threads(dictation):
         app.toggle_round()
 
     try:
-        wait_for(lambda: open_fds(pid) <= fds_before + 2 and threads(pid) <= threads_before + 2, timeout=5)
+        wait_for(lambda: open_fds(pid) <= fds_before + 2 and threads(pid) <= threads_before + 2, timeout_s=5)
     except AssertionError:
         pytest.fail(f"after {MANY_ROUNDS} Recordings: fds {fds_before} -> {open_fds(pid)}, "
                     f"threads {threads_before} -> {threads(pid)}")
@@ -647,7 +635,7 @@ def test_recorder_failing_as_it_is_stopped_is_reported_once_and_typed(dictation,
     test_recorder_dying_mid_recording_reports_its_error). Since decision 8a (2026-10-05) the Recording is
     typed; the failure must still be reported exactly once. The recorder is the real arecord, frozen so that
     the SIGTERM of the stop stays pending, then killed."""
-    app = dictation(extra_env={"PATH": path_without_pw_record(tmp_path / "bin")})
+    app = dictation(extra_env={"PATH": path_without(os.environ, tmp_path / "bin", "pw-record")["PATH"]})
 
     stopping, line = fail_recorder_as_it_is_stopped(app)
 

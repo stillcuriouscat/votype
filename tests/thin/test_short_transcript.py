@@ -68,7 +68,7 @@ def test_short_primary_is_typed_as_is_without_polish(services, recording, config
     assert result.stdout == typed + "\n"
     assert polishing.requests == []
     assert len(primary_service.requests) == 1 and len(secondary_service.requests) == 1
-    assert real_desktop.notifications_after_barrier() == []
+    assert real_desktop.notifications_before_barrier() == []
     assert not (config_root / ERRORS_LOG).exists()
 
 
@@ -126,7 +126,7 @@ def test_primary_without_letter_or_digit_is_silence(services, recording, config_
 
     assert result.returncode == 0
     assert result.stdout.strip() == ""
-    assert real_desktop.notifications_after_barrier() == []
+    assert real_desktop.notifications_before_barrier() == []
     assert not (config_root / ERRORS_LOG).exists()
     assert polishing.requests == []
     record = csv_records(config_root)[0]
@@ -147,7 +147,7 @@ def test_secondary_failure_on_silence_is_reported_with_what_happened(fake_servic
     assert result.returncode == 0
     assert result.stdout.strip() == ""
     assert polishing.requests == []
-    notifications = real_desktop.notifications_after_barrier()
+    notifications = real_desktop.notifications_before_barrier()
     assert len(notifications) == 1, notifications
     body = notifications[0].body
     assert "secondary ASR service failed" in body and "whisper down" in body
@@ -168,7 +168,7 @@ def test_secondary_failure_on_a_short_primary_types_the_primary(fake_service, re
     assert result.returncode == 0
     assert result.stdout.strip() == "好的"
     assert polishing.requests == []
-    notifications = real_desktop.notifications_after_barrier()
+    notifications = real_desktop.notifications_before_barrier()
     assert len(notifications) == 1, notifications
     body = notifications[0].body
     assert "secondary ASR service failed" in body and "whisper down" in body

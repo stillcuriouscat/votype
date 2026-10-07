@@ -11,10 +11,7 @@ real notify-send to dunst (read back from the bus), and the real pactl on a Pipe
 the user's speaker (pipewire-pulse). Which pactl commands ran is read from an strace execve trace.
 """
 
-import array
 import json
-import math
-import os
 import re
 import subprocess
 import sys
@@ -25,10 +22,11 @@ from pathlib import Path
 import pytest
 
 from tests import settings_db, votype_cmd
+from tests.exec_trace import ExecTrace
 from tests.fake_http import asr_reply
 from tests.gate import desktop_gate, host_notify
 from tests.quota import is_quota_error
-from tests.real_session import RealSession, notify_fence, start_pulse, stop_process_group, wait_for
+from tests.real_session import RealSession, start_pulse, stop_process_group, tone_wav, wait_for
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # errors.log of that run, verbatim: the primary ASR service stored on an unused port.
@@ -56,16 +54,6 @@ def test_http_429_is_a_quota_error():
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: polished, not a Short Transcript
 
 
-def write_tone(path: Path, seconds: float = 0.5, rate: int = 16000) -> Path:
-    samples = array.array("h", (int(3000 * math.sin(2 * math.pi * 440 * i / rate)) for i in range(int(seconds * rate))))
-    with wave.open(str(path), "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(rate)
-        wav.writeframes(samples.tobytes())
-    return path
-
-
 def test_the_quota_error_votype_writes_is_recognised(tmp_path, fake_service):
     """Companion of test_http_429_is_a_quota_error, on the text the votype under test writes itself: if a
     build changed its wording, the pre-release check would no longer stop at a quota error and would
@@ -78,7 +66,7 @@ def test_the_quota_error_votype_writes_is_recognised(tmp_path, fake_service):
     root = tmp_path / "root"
     settings_db.write_rows(root, settings_db.all_on_rows(asr.base_url, asr.base_url, polishing.base_url, key))
 
-    votype_cmd.run("--root", root, "transcribe", write_tone(tmp_path / "recording.wav"))
+    votype_cmd.run("--root", root, "transcribe", tone_wav(tmp_path / "recording.wav", 0.5, amplitude=3000))
 
     assert polishing.requests
     assert is_quota_error((root / "errors.log").read_text(encoding="utf-8"))
@@ -174,7 +162,13 @@ TITLE = "Votype 发布前检查"
 
 
 def votype_notifications(session: RealSession) -> list:
+    """The notifications of the app "Votype" logged so far (for polling)."""
     return [n for n in session.notifications() if n.app_name == "Votype"]
+
+
+def votype_notifications_sent(session: RealSession) -> list:
+    """The notifications of the app "Votype" sent before now, all of them (read after a barrier)."""
+    return [n for n in session.notifications_before_barrier() if n.app_name == "Votype"]
 
 
 def wait_until(predicate, timeout_s: float = 10) -> bool:
@@ -208,9 +202,8 @@ def test_the_gate_asks_the_user_once_on_their_desktop_to_pause_audio(tmp_path, r
         assert wait_until(lambda: len(votype_notifications(real_desktop)) == 2)
     finally:
         stop_process_group(relay)
-    notify_fence(real_desktop)
 
-    needed, done = votype_notifications(real_desktop)
+    needed, done = votype_notifications_sent(real_desktop)
     assert needed.urgency == "critical"
     assert "请暂停视频/音乐" in needed.body and "约 1 分钟" in needed.body
     assert "放完了，可以继续" in done.body
@@ -224,9 +217,8 @@ def test_the_relay_ignores_unknown_event_files(tmp_path, session_bus):
     (events / "speaker-done").write_text("any text the container wrote")
 
     host_notify.relay_once(events, set())
-    notify_fence(session_bus)
 
-    (done,) = votype_notifications(session_bus)
+    (done,) = votype_notifications_sent(session_bus)
     assert done.body == "放完了，可以继续"
 
 
@@ -239,10 +231,6 @@ SINK = "alsa_output.pci-0000_00_1f.3.analog-stereo"
 INSTALL_STEP_SNAPSHOT = f"{SINK}\t51116 51116\tno"  # the speaker when the install step began
 FULL = "65536"
 USER_VOLUME = "15728"
-STRACE_EXECVE = ("strace", "-f", "-s", "256", "-e", "trace=execve")
-EXECVE_ARGV = re.compile(r'execve\("(?:[^"\\]|\\.)*", \[((?:"(?:[^"\\]|\\.)*"(?:\.\.\.)?(?:, )?)*)\]')
-STRACE_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
-RESULT = re.compile(r"\) += (-?\d+)")
 
 
 class Speaker:
@@ -292,34 +280,9 @@ def speaker(real_desktop, monkeypatch, tmp_path) -> Speaker:
     return speaker
 
 
-def strace_execve(log: Path) -> list[str]:
-    return [*STRACE_EXECVE, "-o", str(log), "--"]
-
-
-def successful_execs(log: Path) -> list[list[str]]:
-    """The argv of every execve in an strace log that returned 0 (a PATH lookup leaves "= -1 ENOENT" lines)."""
-    started, pending = [], {}
-    for line in log.read_text(errors="replace").splitlines():
-        pid, _, call = line.partition(" ")
-        call = call.strip()
-        if call.startswith("execve("):
-            argv = [s.replace('\\"', '"').replace("\\\\", "\\")
-                    for s in STRACE_STRING.findall(EXECVE_ARGV.match(call).group(1))]
-            if call.endswith("<unfinished ...>"):
-                pending[pid] = argv
-                continue
-        elif call.startswith("<... execve resumed>"):
-            argv = pending.pop(pid)
-        else:
-            continue
-        if RESULT.search(call).group(1) == "0":
-            started.append(argv)
-    return started
-
-
-def pactl_calls(*logs: Path) -> list[list[str]]:
-    """The pactl commands that ran, as [subcommand, args...]."""
-    return [argv[1:] for log in logs for argv in successful_execs(log) if os.path.basename(argv[0]) == "pactl"]
+def pactl_calls(*traces: Path) -> list[list[str]]:
+    """The pactl commands that ran (successful execve: a PATH lookup leaves failed ones), as [subcommand, args...]."""
+    return [list(call.args) for trace in traces for call in ExecTrace(trace).started() if call.name == "pactl"]
 
 
 def run_gate(session: RealSession, code: str, trace: Path, *args: str) -> object:
@@ -327,7 +290,7 @@ def run_gate(session: RealSession, code: str, trace: Path, *args: str) -> object
     returns the JSON CODE printed last."""
     script = ("import json, os, sys\nfrom pathlib import Path\nfrom tests.gate import desktop_gate\n"
               "desktop_gate.PULSE_SERVER = sys.argv[1]\n" + code)
-    result = subprocess.run([*strace_execve(trace), sys.executable, "-c", script, desktop_gate.PULSE_SERVER, *args],
+    result = subprocess.run(ExecTrace(trace).wrap([sys.executable, "-c", script, desktop_gate.PULSE_SERVER, *args]),
                             cwd=REPO_ROOT, env={**session.env, "PYTHONPATH": str(REPO_ROOT)},
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -338,8 +301,8 @@ def host_restore(session: RealSession, events: Path, trace: Path | None = None) 
     """restore_speaker of scripts/pre-release-check, as it runs when the gate container is removed."""
     script = (f'source <(sed \'$d\' {REPO_ROOT / "scripts" / "pre-release-check"}); '
               f'HOST_EVENTS={events}; SPEAKER="$SNAPSHOT"; restore_speaker')
-    traced = strace_execve(trace) if trace is not None else []
-    subprocess.run([*traced, "/bin/bash", "-c", script], check=True, timeout=30,
+    argv = ["/bin/bash", "-c", script]
+    subprocess.run(ExecTrace(trace).wrap(argv) if trace is not None else argv, check=True, timeout=30,
                    env={**session.env, "SNAPSHOT": INSTALL_STEP_SNAPSHOT})
 
 
@@ -452,9 +415,8 @@ def test_the_user_is_asked_once_to_unmute_the_speaker(tmp_path, session_bus):
     desktop_gate.tell_host("speaker-muted", events)
 
     host_notify.relay_once(events, set())
-    notify_fence(session_bus)
 
-    (unmute,) = votype_notifications(session_bus)
+    (unmute,) = votype_notifications_sent(session_bus)
     assert unmute.urgency == "critical"
     assert "音箱是静音的" in unmute.body and "请取消静音" in unmute.body and "约 1 分钟" in unmute.body
     assert unmute.summary == TITLE

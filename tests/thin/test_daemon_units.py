@@ -29,11 +29,10 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     GIB,
     POLISHED,
     STATUS_LINE,
-    StraceWrap,
     dictation,
     fail_recorder_as_it_is_stopped,
     fixture_wav,
-    path_without_pw_record,
+    path_without,
     proc_stat,
     read_jsonl,
     recording_path,
@@ -42,6 +41,7 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     wait_gone,
 )
 from tests.real_session import wait_for
+from tests.votype_cmd import ExitTrace, Fault
 from votype import daemon, desktop
 
 FAKE_BIN = Path(__file__).resolve().parent / "fake_bin"
@@ -352,8 +352,8 @@ def test_recorder_that_exited_while_recording_raises_on_stop(dictation):
 
 def test_recorder_stopped_normally_does_not_raise(dictation, tmp_path):
     """The real pw-record answers SIGTERM with exit code 1: a normal stop, typed and not reported."""
-    trace = tmp_path / "exits.strace"
-    app = dictation(fault=StraceWrap(["-e", "trace=none"], log=trace))  # strace notes each process's exit
+    exits = ExitTrace(tmp_path / "exits.strace")
+    app = dictation(fault=exits)  # strace notes each process's exit
 
     assert app.send("toggle")["ok"]
     pid = app.recorder_pid()
@@ -361,7 +361,7 @@ def test_recorder_stopped_normally_does_not_raise(dictation, tmp_path):
     assert app.send("toggle")["ok"]
     app.wait_idle()
 
-    assert re.search(rf"^{pid} +\+\+\+ exited with 1 \+\+\+$", trace.read_text(), re.MULTILINE), trace.read_text()
+    assert re.search(rf"^{pid} +\+\+\+ exited with 1 \+\+\+$", exits.text(), re.MULTILINE), exits.text()
     app.nothing_reported()
     assert app.wait_typed([POLISHED])
     with pytest.raises(ProcessLookupError):
@@ -372,7 +372,7 @@ def test_recorder_failing_as_it_is_stopped_raises(dictation, tmp_path):
     """Regression (2026-10-05, bd voice_input-yoh): the recorder exited with an error just as it was
     stopped; stop() sent SIGTERM, never looked at the exit code, and the Recording was processed silently.
     The real arecord freezes, the stop's SIGTERM stays pending, and it is killed."""
-    app = dictation(extra_env={"PATH": path_without_pw_record(tmp_path / "bin")})
+    app = dictation(extra_env={"PATH": path_without(os.environ, tmp_path / "bin", "pw-record")["PATH"]})
 
     _stopping, line = fail_recorder_as_it_is_stopped(app)
 
@@ -416,8 +416,7 @@ def test_missing_recorder_binary_raises(dictation, tmp_path):
     recorder was not found."""
     trace = tmp_path / "execve.strace"
     app = dictation(extra_env={"PATH": "/usr/bin"},  # one directory: no second pw-record to fall back to
-                    fault=StraceWrap(["-e", "trace=execve", "-e", "inject=execve:error=ENOENT",
-                                      "-P", "/usr/bin/pw-record"], log=trace))
+                    fault=Fault("execve", "ENOENT", trace, when="1+", path="/usr/bin/pw-record", seccomp_bpf=True))
 
     reply = app.send("toggle")
 

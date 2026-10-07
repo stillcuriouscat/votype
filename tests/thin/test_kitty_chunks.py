@@ -15,15 +15,14 @@ import unicodedata
 import pytest
 
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
-from tests.dictation import (
+from tests.session_daemon import (
     KittyWindow,
-    assert_nothing_reported,
+    TYPING_SETUP,
     clipboard,
-    only_notification,
+    dictation,  # noqa: F401 - fixture
     rc_gate_kitty,
     split_pastes,
     start_kitty,
-    votypes,  # noqa: F401 - fixture
 )
 from tests.exec_trace import ExecTrace
 from tests.real_session import wait_for
@@ -96,10 +95,10 @@ def new_pastes(window: KittyWindow, start: int, text: str) -> list[bytes]:
 
 
 @pytest.fixture
-def kitty_votype(real_desktop, tmp_path, votypes):  # noqa: F811
+def kitty_votype(real_desktop, tmp_path, dictation):  # noqa: F811
     """A focused real Kitty (bracketed paste program) and the daemon under strace."""
     kitty = start_kitty(real_desktop, tmp_path, "kitty-target", bracketed_paste=True)
-    votype = votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, trace=ExecTrace(tmp_path / "exec.txt"))
     return kitty, votype
 
 
@@ -107,13 +106,13 @@ def test_long_mixed_text_is_cut_into_valid_pieces_of_at_most_1024_bytes(kitty_vo
     kitty, votype = kitty_votype
     assert len(LONG_MIXED_TEXT.encode("utf-8")) > 4 * 1024
 
-    dictation = votype.dictate(LONG_MIXED_TEXT)
+    result = votype.dictate(LONG_MIXED_TEXT)
 
     pieces = new_pastes(kitty.first, 0, LONG_MIXED_TEXT)
     assert len(pieces) > 4
-    assert len(send_texts(dictation.execs)) == len(pieces)  # one call per piece: Kitty did not cut again
+    assert len(send_texts(result.execs)) == len(pieces)  # one call per piece: Kitty did not cut again
     assert_valid_pieces(LONG_MIXED_TEXT, pieces)
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
 @pytest.mark.timeout(180)
@@ -126,49 +125,49 @@ def test_a_cut_never_falls_inside_a_character_sequence(kitty_votype, sequence):
         text = "x" * padding + sequence + "y" * 100
         start = len(kitty.first.received_bytes())
 
-        dictation = votype.dictate(text)
+        result = votype.dictate(text)
 
         pieces = new_pastes(kitty.first, start, text)
         assert_valid_pieces(text, pieces)
-        assert len(send_texts(dictation.execs)) == len(pieces), padding
+        assert len(send_texts(result.execs)) == len(pieces), padding
         boundaries, offset = set(), 0
         for piece in pieces[:-1]:
             offset += len(piece.decode())
             boundaries.add(offset)
         inside = set(range(padding + 1, padding + len(sequence)))
         assert not boundaries & inside, (padding, pieces)
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
 def test_a_sequence_longer_than_a_piece_is_still_cut_between_characters(kitty_votype):
     kitty, votype = kitty_votype
     text = "e" + "́" * 700  # 1401 bytes, one combining sequence
 
-    dictation = votype.dictate(text)
+    result = votype.dictate(text)
 
     pieces = new_pastes(kitty.first, 0, text)
     assert_valid_pieces(text, pieces)
-    assert len(send_texts(dictation.execs)) == len(pieces)
-    assert_nothing_reported(votype)
+    assert len(send_texts(result.execs)) == len(pieces)
+    votype.nothing_reported()
 
 
 def test_short_text_is_one_piece(kitty_votype):
     kitty, votype = kitty_votype
 
-    dictation = votype.dictate("你好\nhello")
+    result = votype.dictate("你好\nhello")
 
     assert [paste.decode() for paste in new_pastes(kitty.first, 0, "你好\nhello")] == ["你好\nhello"]
-    assert len(send_texts(dictation.execs)) == 1
-    assert_nothing_reported(votype)
+    assert len(send_texts(result.execs)) == 1
+    votype.nothing_reported()
 
 
 def test_each_piece_goes_out_in_order_with_its_own_send_text_call(kitty_votype):
     kitty, votype = kitty_votype
     window = kitty.active_window()
 
-    dictation = votype.dictate(LONG_MIXED_TEXT)
+    result = votype.dictate(LONG_MIXED_TEXT)
 
-    sends = send_texts(dictation.execs)
+    sends = send_texts(result.execs)
     expected = kitty_chunk_spec(LONG_MIXED_TEXT)
     assert len(sends) == len(expected)
     for argv in sends:
@@ -177,28 +176,28 @@ def test_each_piece_goes_out_in_order_with_its_own_send_text_call(kitty_votype):
     assert pieces == expected
     assert all(len(piece) <= 1024 for piece in pieces)
     assert b"".join(pieces) == LONG_MIXED_TEXT.encode()
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
-def gated_votype(real_desktop, tmp_path, votypes, cut_on: str, **trace_args):
+def gated_votype(real_desktop, tmp_path, dictation, cut_on: str, **trace_args):
     """A focused Kitty with a remote control password whose socket path disappears on `cut_on`, and the
     daemon (started after it, with the password and Kitty's public key) under strace."""
     kitty = rc_gate_kitty(real_desktop, tmp_path, "kitty-target", cut_on, bracketed_paste=True,
                           options=("paste_actions=quote-urls-at-prompt",))
-    votype = votypes(real_desktop, env=kitty.rc_env(), trace=ExecTrace(tmp_path / "exec.txt", **trace_args))
+    votype = dictation(**TYPING_SETUP, env=kitty.rc_env(), trace=ExecTrace(tmp_path / "exec.txt", **trace_args))
     return kitty, votype
 
 
 def test_failure_after_the_first_piece_raises_instead_of_pasting_everything_again(real_desktop, tmp_path,
-                                                                                  votypes):  # noqa: F811
+                                                                                  dictation):  # noqa: F811
     """Falling back to the clipboard paste would type the pieces already sent a second time."""
-    kitty, votype = gated_votype(real_desktop, tmp_path, votypes, "send-text",
+    kitty, votype = gated_votype(real_desktop, tmp_path, dictation, "send-text",
                                  connect_delay_us=CONNECT_DELAY_US)
 
-    dictation = votype.dictate(LONG_MIXED_TEXT)
+    result = votype.dictate(LONG_MIXED_TEXT)
 
     window, remote = kitty.os_window, ("kitty", "@", "--to", f"unix:{kitty.socket}")
-    calls = [call.argv for call in dictation.execs]
+    calls = [call.argv for call in result.execs]
     assert calls[:4] == [("xdotool", "getactivewindow"), ("xprop", "-id", window, "WM_CLASS"),
                          ("xdotool", "getwindowpid", window), (*remote, "ls")], calls
     assert len(calls) == 7, calls
@@ -208,26 +207,26 @@ def test_failure_after_the_first_piece_raises_instead_of_pasting_everything_agai
     assert calls[5] == send and calls[6][0] == "notify-send", calls  # no xclip, no key press, nothing else
     wait_for(lambda: kitty.first.pastes(), timeout_s=5)
     assert kitty.first.pastes() == [kitty_chunk_spec(LONG_MIXED_TEXT)[0]]
-    reported = only_notification(votype)
+    reported = votype.only_notification()
     assert reported.body.startswith("Could not type the text (") and "1 of" in reported.body, reported.body
     # RealSession reads the monitor log with universal newlines, so the body's "\r\n" reads as "\n"
-    assert calls[6][-1].replace("\r\n", "\n") == reported.body
+    assert calls[6][-1] == reported.body
     assert reported.body in votype.errors_log()
 
 
-def test_failure_on_the_first_piece_falls_back_to_the_clipboard_paste(real_desktop, tmp_path, votypes):  # noqa: F811
-    kitty, votype = gated_votype(real_desktop, tmp_path, votypes, "ls")
+def test_failure_on_the_first_piece_falls_back_to_the_clipboard_paste(real_desktop, tmp_path, dictation):  # noqa: F811
+    kitty, votype = gated_votype(real_desktop, tmp_path, dictation, "ls")
     assert clipboard(real_desktop).returncode != 0  # empty
 
-    dictation = votype.dictate(LONG_MIXED_TEXT)
+    result = votype.dictate(LONG_MIXED_TEXT)
 
-    calls = [call.argv for call in dictation.execs]
-    assert len(send_texts(dictation.execs)) == 1, calls
+    calls = [call.argv for call in result.execs]
+    assert len(send_texts(result.execs)) == 1, calls
     sets = [i for i, argv in enumerate(calls) if argv == ("xclip", "-selection", "clipboard")]
-    assert len(sets) == 1 and sets[0] > calls.index(send_texts(dictation.execs)[0]), calls
+    assert len(sets) == 1 and sets[0] > calls.index(send_texts(result.execs)[0]), calls
     assert clipboard(real_desktop).stdout == LONG_MIXED_TEXT.encode()
     assert [argv for argv in calls if argv[:2] == ("xdotool", "key")] == [
         ("xdotool", "key", "--clearmodifiers", "ctrl+shift+v")]
     pieces = new_pastes(kitty.first, 0, LONG_MIXED_TEXT)
     assert pieces == [LONG_MIXED_TEXT.encode()]
-    assert_nothing_reported(votype)
+    votype.nothing_reported()

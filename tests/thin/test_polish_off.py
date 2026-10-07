@@ -15,7 +15,6 @@ import csv
 import json
 import re
 import subprocess
-import uuid
 from pathlib import Path
 
 import pytest
@@ -23,7 +22,7 @@ import pytest
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
 from tests.fake_http import start_service, stop_service
-from tests.real_session import RealSession, wait_for
+from tests.real_session import wait_for
 from tests.thin.conftest import LONG_PRIMARY, asr_reply, models_reply, openai_endpoint, tone, write_wav
 
 POLISH_OFF_COLUMNS = ["polish", "asr_service", "asr_model"]
@@ -107,16 +106,6 @@ def posts(service):
 def read_records(root) -> list[dict]:
     with open(root / "transcriptions.csv", newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
-
-
-def notifications_until_now(session: RealSession) -> list:
-    """The Notify calls on the session bus so far: a sentinel notification sent now marks the end (dbus-monitor
-    writes the calls in order), so a notification still on its way cannot be missed."""
-    sentinel = f"sentinel-{uuid.uuid4()}"
-    subprocess.run(["notify-send", "-a", "sentinel", "sentinel", sentinel], env=session.env, check=True, timeout=10)
-    found = wait_for(lambda: next((i for i, n in enumerate(session.notifications()) if n.body == sentinel), None)
-                     is not None and session.notifications())
-    return found[:[n.body for n in found].index(sentinel)]
 
 
 # --- settings -----------------------------------------------------------------------------
@@ -252,7 +241,7 @@ def test_chosen_asr_failure_reports_and_types_nothing(root, fake_service, record
     assert "primary ASR service failed" in result.stderr and "Nothing was typed." in result.stderr
     assert secondary.requests == [] and polishing.requests == []
     assert read_records(root)[0]["failed_step"] == "single_asr"
-    [notification] = notifications_until_now(real_desktop)  # notify-send ran to its end before votype exited
+    [notification] = real_desktop.notifications_before_barrier()  # notify-send ran to its end before votype exited
     assert (notification.app_name, notification.summary, notification.urgency) == ("Votype", "Votype error", "normal")
     assert notification.body in (root / "errors.log").read_text(encoding="utf-8")
 
@@ -270,7 +259,7 @@ def test_unavailable_converter_reports_and_types_the_asr_text(root, services, re
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "這個軟體"
     assert "OpenCC cannot open t2s.json" in result.stderr  # strace writes to stderr too: only "in"
-    [notification] = notifications_until_now(real_desktop)
+    [notification] = real_desktop.notifications_before_barrier()
     assert (notification.app_name, notification.summary) == ("Votype", "Votype error")
     assert "Traditional-to-Simplified conversion failed" in notification.body
 
@@ -358,7 +347,7 @@ def test_daemon_transcriber_reads_polish_off_per_recording(root, services, real_
     assert second == ["recording", "processing", "polishing", "idle"]
     assert polished_after_first == 0
     assert [r.path for r in polishing.requests] == ["/v1/chat/completions"]
-    assert notifications_until_now(real_desktop) == []
+    assert real_desktop.notifications_before_barrier() == []
     assert not (root / "errors.log").exists()
 
 
@@ -429,7 +418,7 @@ def test_real_converter_without_the_library_raises_conversion_unavailable(root, 
     assert result.stdout.strip() == "這個軟體"
     assert "Traditional-to-Simplified conversion failed" in result.stderr  # strace writes here too: only "in"
     assert "OpenCC library not found" in result.stderr
-    [notification] = notifications_until_now(real_desktop)
+    [notification] = real_desktop.notifications_before_barrier()
     assert (notification.app_name, notification.summary) == ("Votype", "Votype error")
 
 

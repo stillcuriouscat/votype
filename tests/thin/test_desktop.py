@@ -11,16 +11,16 @@ from pathlib import Path
 import pytest
 
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
-from tests.dictation import (
+from tests.session_daemon import (
     KITTY_SOCKET,
     KittyTarget,
-    assert_nothing_reported,
+    TYPING_SETUP,
     clipboard,
+    dictation,  # noqa: F401 - fixture
     focus_window,
     open_gtk_target,
     rc_gate_kitty,
     start_kitty,
-    votypes,  # noqa: F401 - fixture
 )
 from tests.exec_trace import ExecTrace
 from tests.real_session import wait_for
@@ -59,7 +59,7 @@ def set_pid(session, window: str, pid: int) -> None:
     assert session.run("xdotool", "getwindowpid", window) == str(pid)
 
 
-def test_picks_active_window_of_active_tab_in_focused_os_window(real_desktop, tmp_path, votypes):  # noqa: F811
+def test_picks_active_window_of_active_tab_in_focused_os_window(real_desktop, tmp_path, dictation):  # noqa: F811
     """One Kitty with two OS windows: OS window 1 has w1; OS window 2 has an inactive tab (w3, its active
     window) and the active tab (w4 inactive, w5 active). Only the active window of the active tab of the
     OS window X has focused gets the text."""
@@ -77,7 +77,7 @@ def test_picks_active_window_of_active_tab_in_focused_os_window(real_desktop, tm
     first, second = (str(os_window["platform_window_id"]) for os_window in listed)
     for os_window in (first, second):
         assert real_desktop.run("xprop", "-id", os_window, "_NET_WM_PID") == f"_NET_WM_PID(CARDINAL) = {kitty.pid}"
-    votype = votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, trace=ExecTrace(tmp_path / "exec.txt"))
 
     focus_window(real_desktop, second)
     one = votype.dictate("口述一：发到第二个系统窗口。")
@@ -87,13 +87,13 @@ def test_picks_active_window_of_active_tab_in_focused_os_window(real_desktop, tm
     two = votype.dictate("口述二：发到第一个系统窗口。")
     assert arrived(w1, "口述二：发到第一个系统窗口。") == ["口述二：发到第一个系统窗口。".encode()]
 
-    for dictation, target in ((one, w5), (two, w1)):
-        sends = send_texts(dictation.execs)
+    for result, target in ((one, w5), (two, w1)):
+        sends = send_texts(result.execs)
         assert len(sends) == 1 and sends[0][5:7] == ("--match", f"id:{target.id}"), sends
-        assert not key_presses(dictation.execs) and not [c for c in dictation.execs if c.name == "xclip"]
+        assert not key_presses(result.execs) and not [c for c in result.execs if c.name == "xclip"]
     assert w5.pastes() == ["口述一：发到第二个系统窗口。".encode()]
     assert w3.received_bytes() == b"" and w4.received_bytes() == b""
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
 def two_kittys_one_without_remote_control(session, tmp_path) -> tuple[KittyTarget, KittyTarget]:
@@ -107,31 +107,31 @@ def two_kittys_one_without_remote_control(session, tmp_path) -> tuple[KittyTarge
     return a, b
 
 
-def assert_pasted_once(dictation, session, kitty: KittyTarget, text: str) -> None:
+def assert_pasted_once(result, session, kitty: KittyTarget, text: str) -> None:
     """The text went through the clipboard once (empty before: votype restores nothing) and one ctrl+shift+v,
     and the focused Kitty's program got it as one paste."""
-    assert len(clipboard_sets(dictation.execs)) == 1, dictation.execs
-    assert key_presses(dictation.execs) == [("xdotool", "key", "--clearmodifiers", "ctrl+shift+v")]
+    assert len(clipboard_sets(result.execs)) == 1, result.execs
+    assert key_presses(result.execs) == [("xdotool", "key", "--clearmodifiers", "ctrl+shift+v")]
     assert clipboard(session).stdout == text.encode()
     assert arrived(kitty.first, text) == [text.encode()]
 
 
-def test_unknown_x_window_has_no_target(real_desktop, tmp_path, votypes):  # noqa: F811
+def test_unknown_x_window_has_no_target(real_desktop, tmp_path, dictation):  # noqa: F811
     a, b = two_kittys_one_without_remote_control(real_desktop, tmp_path)
     assert clipboard(real_desktop).returncode != 0  # empty
-    votype = votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, trace=ExecTrace(tmp_path / "exec.txt"))
 
-    dictation = votype.dictate(TEXT)
+    result = votype.dictate(TEXT)
 
-    assert ("kitty", "@", "--to", f"unix:{a.socket}", "ls") in remote_calls(dictation.execs)
-    assert send_texts(dictation.execs) == []
-    assert_pasted_once(dictation, real_desktop, b, TEXT)
+    assert ("kitty", "@", "--to", f"unix:{a.socket}", "ls") in remote_calls(result.execs)
+    assert send_texts(result.execs) == []
+    assert_pasted_once(result, real_desktop, b, TEXT)
     assert a.first.received_bytes() == b""
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
 @pytest.mark.parametrize("refusal", ["remote-control-off", "password-not-given"])
-def test_kitty_that_refuses_remote_control_gets_the_text_pasted(real_desktop, tmp_path, votypes, refusal):  # noqa: F811
+def test_kitty_that_refuses_remote_control_gets_the_text_pasted(real_desktop, tmp_path, dictation, refusal):  # noqa: F811
     """The focused Kitty does not take remote control (allow_remote_control=no: it opens no socket; or a
     password the daemon does not have: `kitty @ ls` fails): votype pastes, the text arrives whole, and with a
     socket that refused, the daemon's log says it fell back. (Replaces the in-process test of malformed
@@ -141,20 +141,20 @@ def test_kitty_that_refuses_remote_control_gets_the_text_pasted(real_desktop, tm
                                       f"listen_on=unix:{KITTY_SOCKET.format(pid='{kitty_pid}')}")}[refusal]
     kitty = start_kitty(real_desktop, tmp_path, "kitty-target", options=(*options, "paste_actions=quote-urls-at-prompt"))
     assert Path(kitty.socket).exists() == (refusal == "password-not-given")
-    votype = votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, trace=ExecTrace(tmp_path / "exec.txt"))
 
-    dictation = votype.dictate(TEXT)
+    result = votype.dictate(TEXT)
 
-    assert_pasted_once(dictation, real_desktop, kitty, TEXT)
+    assert_pasted_once(result, real_desktop, kitty, TEXT)
     if refusal == "password-not-given":
-        assert remote_calls(dictation.execs) == [("kitty", "@", "--to", f"unix:{kitty.socket}", "ls")]
+        assert remote_calls(result.execs) == [("kitty", "@", "--to", f"unix:{kitty.socket}", "ls")]
         assert "kitty ls failed, falling back to paste" in votype.daemon.stderr()
     else:
-        assert remote_calls(dictation.execs) == []
-    assert_nothing_reported(votype)
+        assert remote_calls(result.execs) == []
+    votype.nothing_reported()
 
 
-def test_kitty_send_text_uses_the_focused_windows_own_socket(real_desktop, tmp_path, votypes):  # noqa: F811
+def test_kitty_send_text_uses_the_focused_windows_own_socket(real_desktop, tmp_path, dictation):  # noqa: F811
     """Regression (2026-10-02): the legacy daemon took the first /tmp/kitty-socket* in sort order,
     so a second kitty (a test session on another display) received the user's dictation."""
     one = start_kitty(real_desktop, tmp_path, "kitty-one")
@@ -163,20 +163,20 @@ def test_kitty_send_text_uses_the_focused_windows_own_socket(real_desktop, tmp_p
     assert decoy.socket < target.socket  # the other kitty's socket sorts first, as in the incident
     focus_window(real_desktop, target.os_window)
     window = target.active_window()
-    votype = votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, trace=ExecTrace(tmp_path / "exec.txt"))
 
-    dictation = votype.dictate("你好")
+    result = votype.dictate("你好")
 
-    assert {argv[3] for argv in remote_calls(dictation.execs)} == {f"unix:{target.socket}"}
-    assert [argv[5:7] for argv in send_texts(dictation.execs)] == [("--match", f"id:{window}")]
+    assert {argv[3] for argv in remote_calls(result.execs)} == {f"unix:{target.socket}"}
+    assert [argv[5:7] for argv in send_texts(result.execs)] == [("--match", f"id:{window}")]
     assert arrived(target.first, "你好") == ["你好".encode()]
     assert decoy.first.received_bytes() == b""
-    assert not key_presses(dictation.execs) and not [c for c in dictation.execs if c.name == "xclip"]
-    assert_nothing_reported(votype)
+    assert not key_presses(result.execs) and not [c for c in result.execs if c.name == "xclip"]
+    votype.nothing_reported()
 
 
 @pytest.mark.parametrize("failure", ["send-text fails", "no window in the focused OS window"])
-def test_kitty_that_cannot_take_the_text_gets_it_pasted(real_desktop, tmp_path, votypes, failure):  # noqa: F811
+def test_kitty_that_cannot_take_the_text_gets_it_pasted(real_desktop, tmp_path, dictation, failure):  # noqa: F811
     """The Legacy version fell back to the clipboard when `kitty @ send-text` failed; the text must
     still arrive, pasted with ctrl+shift+v (ported from the unmerged a3c17c98 worktree). The send-text
     failure is real: Kitty's socket path is gone after `ls` (kitty_rc_gate.py)."""
@@ -189,14 +189,14 @@ def test_kitty_that_cannot_take_the_text_gets_it_pasted(real_desktop, tmp_path, 
         _, focused = two_kittys_one_without_remote_control(real_desktop, tmp_path)
         env = real_desktop.env
     assert clipboard(real_desktop).returncode != 0  # empty
-    votype = votypes(real_desktop, env=env, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, env=env, trace=ExecTrace(tmp_path / "exec.txt"))
 
-    dictation = votype.dictate(text)
+    result = votype.dictate(text)
 
-    assert [argv[-1] for argv in remote_calls(dictation.execs)].count("ls") == 1
-    assert bool(send_texts(dictation.execs)) == (failure == "send-text fails")
-    assert_pasted_once(dictation, real_desktop, focused, text)
-    assert_nothing_reported(votype)
+    assert [argv[-1] for argv in remote_calls(result.execs)].count("ls") == 1
+    assert bool(send_texts(result.execs)) == (failure == "send-text fails")
+    assert_pasted_once(result, real_desktop, focused, text)
+    votype.nothing_reported()
 
 
 # WM_CLASS as `xprop -id <window> WM_CLASS` prints it for real windows (read from Ubuntu 24.04 desktops).
@@ -217,7 +217,7 @@ GUI = "ctrl+v"
     ('WM_CLASS(STRING) = "sublime_text", "Sublime_text"', GUI),
 ], ids=["gnome-terminal", "gnome-terminal-server", "konsole", "xfce4-terminal", "kitty-no-socket", "chrome",
         "firefox", "obsidian", "vscode", "sublime"])
-def test_paste_key_follows_the_real_wm_class(real_desktop, tmp_path, votypes, wm_class, paste_key):  # noqa: F811
+def test_paste_key_follows_the_real_wm_class(real_desktop, tmp_path, dictation, wm_class, paste_key):  # noqa: F811
     """Regression (2026-02-13): GNOME Terminal received a literal ^V instead of the dictation, because
     terminals paste with ctrl+shift+v. Browsers and editors paste with ctrl+v."""
     target = open_gtk_target(real_desktop, tmp_path)
@@ -227,17 +227,17 @@ def test_paste_key_follows_the_real_wm_class(real_desktop, tmp_path, votypes, wm
     pid = real_desktop.run("xdotool", "getwindowpid", target.window)
     assert pid and not Path(KITTY_SOCKET.format(pid=pid)).exists()
     assert clipboard(real_desktop).returncode != 0  # empty
-    votype = votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, trace=ExecTrace(tmp_path / "exec.txt"))
 
-    dictation = votype.dictate("你好", arrived=(lambda: target.typed() == "你好") if paste_key == GUI else None)
+    result = votype.dictate("你好", arrived=(lambda: target.typed() == "你好") if paste_key == GUI else None)
 
     window = target.window
     allowed = {("xdotool", "getactivewindow"), ("xprop", "-id", window, "WM_CLASS"),
                ("xdotool", "getwindowpid", window), ("xdotool", "key", "--clearmodifiers", paste_key),
                ("xclip", "-selection", "clipboard", "-o"), ("xclip", "-selection", "clipboard")}
-    calls = [call.argv for call in dictation.execs]
+    calls = [call.argv for call in result.execs]
     assert set(calls) <= allowed, calls  # nothing else: no notify-send, no kitty
-    assert [argv[-1] for argv in key_presses(dictation.execs)] == [paste_key]
+    assert [argv[-1] for argv in key_presses(result.execs)] == [paste_key]
     if paste_key == GUI:
         assert target.typed() == "你好"
-    assert_nothing_reported(votype)
+    votype.nothing_reported()

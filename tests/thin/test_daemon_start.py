@@ -8,7 +8,7 @@ within 5 s is broken: kill it, start a new one and say why (errors.log).
 
 Black-box: `votype toggle` runs as a process in a RealSession (tests/real_session.py) and starts the real
 daemon with its tray; notifications are read back from the session bus. strace (-b execve) records each
-program toggle runs, so a test counts the daemon starts and sees their exact argv (tests/votype_cmd.py
+program toggle runs, so a test counts the daemon starts and sees their exact argv (tests/exec_trace.py
 ExecTrace). Only the HTTP services are fakes.
 
 Two tests are left as they were (bottom of the file): they need a daemon in a real votype.service cgroup or
@@ -28,6 +28,7 @@ import pytest
 
 from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import status_of
+from tests.exec_trace import ExecCall, ExecTrace
 from tests.fake_http import asr_reply, polish_reply
 from tests.real_session import RealSession, wait_for
 from votype import daemon
@@ -80,7 +81,7 @@ def dictation_root(fake_service, tmp_path, kill_on_root):
     return make
 
 
-def daemon_starts(trace: votype_cmd.ExecTrace, root: Path) -> list[votype_cmd.ExecCall]:
+def daemon_starts(trace: ExecTrace, root: Path) -> list[ExecCall]:
     """The successful execve calls that started a daemon on this root: argv holds "daemon" and "--root", root."""
     def on_root(argv) -> bool:
         return any(argv[i:i + 2] == ("--root", str(root)) for i in range(len(argv) - 1))
@@ -90,13 +91,14 @@ def daemon_starts(trace: votype_cmd.ExecTrace, root: Path) -> list[votype_cmd.Ex
 
 
 def notifications_settled(session: RealSession, count: int):
-    """The session's notifications once there are `count`, SETTLE_S later (a late extra one is seen too)."""
+    """The session's notifications once there are `count`, SETTLE_S later (a late extra one is seen too), read
+    after a barrier (every Notify call on the bus parsed)."""
     wait_for(lambda: len(session.notifications()) >= count, timeout_s=10)
     time.sleep(SETTLE_S)
-    return session.notifications()
+    return session.notifications_before_barrier()
 
 
-def toggle(root: Path, env: dict, trace: votype_cmd.ExecTrace | None = None,
+def toggle(root: Path, env: dict, trace: ExecTrace | None = None,
            fault=None, **run_args) -> tuple[subprocess.CompletedProcess, float]:
     """`votype --root R toggle` (under strace when traced or faulted): (result, seconds it took)."""
     started = time.monotonic()
@@ -106,7 +108,7 @@ def toggle(root: Path, env: dict, trace: votype_cmd.ExecTrace | None = None,
 
 def test_hotkey_without_daemon_starts_it_and_says_so(real_desktop, dictation_root, tmp_path):
     root = dictation_root(tmp_path / "root")
-    trace = votype_cmd.ExecTrace(tmp_path / "exec.log")
+    trace = ExecTrace(tmp_path / "exec.log", detach=True)
 
     result, took = toggle(root, real_desktop.env, trace)
 
@@ -184,7 +186,7 @@ def test_hung_daemon_is_replaced_and_says_so(real_desktop, dictation_root, tmp_p
     killed and a new one started; the first notification says why, as a failure (errors.log). The hung
     daemon is a separate test process holding the protocol's socket name (cgroup "0::/", not systemd's)."""
     root = dictation_root(tmp_path / "root")
-    trace = votype_cmd.ExecTrace(tmp_path / "exec.log")
+    trace = ExecTrace(tmp_path / "exec.log", detach=True)
     with daemon_protocol.hold_socket(root) as hung:
         result, _took = toggle(root, real_desktop.env, trace)
 
@@ -230,7 +232,7 @@ def test_any_other_case_runs_votype_daemon_on_the_root(real_desktop, dictation_r
     if case == "default-root-unit-not-installed":
         env["VOTYPE_FAKE_SYSTEMCTL_NO_UNIT"] = "1"  # the stand-in's own switch, not votype's
     root = dictation_root(tmp_path / "elsewhere" if case == "other-root" else home / ".config" / "voice-input")
-    trace = votype_cmd.ExecTrace(tmp_path / "exec.log")
+    trace = ExecTrace(tmp_path / "exec.log", detach=True)
 
     result, _took = toggle(root, env, trace)
 

@@ -41,7 +41,7 @@ def wait_until(predicate, timeout_s: float, what: str, interval_s: float = 0.05)
         time.sleep(interval_s)
 
 
-def _stat(pid: int) -> tuple[str, str, int] | None:
+def proc_stat(pid: int) -> tuple[str, str, int] | None:
     """(comm, state, parent pid) of a process from /proc, or None when it is gone."""
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
@@ -54,7 +54,7 @@ def _stat(pid: int) -> tuple[str, str, int] | None:
 def ancestors(pid: int) -> list[int]:
     """Parent, grandparent, ... of a process, up to init."""
     found = []
-    while (stat := _stat(pid)) is not None and stat[2] > 0:
+    while (stat := proc_stat(pid)) is not None and stat[2] > 0:
         pid = stat[2]
         found.append(pid)
     return found
@@ -65,7 +65,7 @@ def children(pid: int) -> list[int]:
     found = []
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
-            stat = _stat(int(entry.name))
+            stat = proc_stat(int(entry.name))
             if stat is not None and stat[2] == pid and stat[1] != "Z":
                 found.append(int(entry.name))
     return sorted(found)
@@ -119,7 +119,7 @@ class DaemonProcess:
 
     def recorder_pids(self) -> list[int]:
         """PIDs of the daemon's child processes that run a recorder (pw-record, arecord)."""
-        return [pid for pid in children(self.pid) if (_stat(pid) or ("",))[0] in RECORDER_NAMES]
+        return [pid for pid in children(self.pid) if (proc_stat(pid) or ("",))[0] in RECORDER_NAMES]
 
     def running(self) -> bool:
         return self.process.poll() is None

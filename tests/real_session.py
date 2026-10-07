@@ -15,8 +15,8 @@ One session is:
     `play()` plays into the loopback's sink is what the real pw-record (or arecord through PipeWire's
     ALSA plugin) records.
 
-`session.env` holds DISPLAY, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR (PipeWire's socket is there)
-and a private HOME/XDG dirs; pass it to every process under test. Nothing reaches the user's display,
+`session.env` holds DISPLAY, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR (a short directory of its own: the
+bus and PipeWire sockets are there) and a private HOME/XDG dirs; pass it to every process under test. Nothing reaches the user's display,
 bus or audio. Every process runs in its own process group and is gone after the `with` block.
 """
 
@@ -24,8 +24,10 @@ import array
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 import wave
@@ -54,7 +56,7 @@ NOTIFY_CALL = re.compile(
     re.MULTILINE)
 URGENCY_HINT = re.compile(r'string "urgency"\n\s+variant\s+byte (\d)')
 URGENCY_NAMES = {0: "low", 1: "normal", 2: "critical"}
-BARRIER_APP = "votype-test-barrier"  # the app name of the notifications_before_barrier() marker
+BARRIER_APP = "votype-test-barrier"  # the app name of notifications_before_barrier()'s own notifications
 BARRIER_TIMEOUT_S = 10.0
 
 
@@ -153,13 +155,42 @@ class RealSession:
         subprocess.run(["pw-play", "--target", MIC_INPUT, str(wav)], env=self.env, check=True, timeout=60,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    def notifications(self) -> list[Notification]:
-        return parse_notifications(self.notify_log.read_text(encoding="utf-8", errors="replace"))
+    def notify_log_text(self) -> str:
+        """dbus-monitor's log as it is: bytes decoded as UTF-8 (a byte that is not, e.g. a path cut short,
+        becomes U+FFFD) and no newline translation, so a body's "\r\n" stays "\r\n"."""
+        return self.notify_log.read_bytes().decode("utf-8", errors="replace")
 
-    def notify_call_lines(self) -> list[str]:
-        """The raw "member=Notify" lines of dbus-monitor's log, one per Notify call, however it is formatted."""
-        return [line for line in self.notify_log.read_text(encoding="utf-8", errors="replace").splitlines()
-                if "member=Notify" in line]
+    def notifications(self) -> list[Notification]:
+        """Every notification dbus-monitor has logged so far (a call still in flight may be missing: to read
+        what an exited process sent, use notifications_before_barrier())."""
+        return parse_notifications(self.notify_log_text())
+
+    def notifications_before_barrier(self, timeout_s: float = BARRIER_TIMEOUT_S) -> list[Notification]:
+        """Every notification sent before this call (earlier barriers left out), once all of them are surely
+        in the log.
+
+        Sends a barrier notification with the real notify-send and waits until dbus-monitor has recorded
+        it: the bus delivers messages in order, so every Notify call that was sent before (e.g. by a
+        votype process that has exited) is in the log above it. Checks that the parser found every
+        Notify call above the barrier (a call it skipped would make an `== []` check pass for nothing).
+        """
+        marker = f"{BARRIER_APP} {uuid.uuid4().hex}"
+        subprocess.run(["notify-send", "-a", BARRIER_APP, BARRIER_APP, marker], env=self.env, check=True,
+                       timeout=timeout_s, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        def barrier_call():
+            log = self.notify_log_text()
+            for call in NOTIFY_CALL.finditer(log):
+                if call["body"] == marker:
+                    return log[:call.start()]
+            return None
+
+        before = wait_for(barrier_call, timeout_s=timeout_s)
+        found = parse_notifications(before)
+        raw_calls = sum(1 for line in before.split("\n") if line.startswith("method call ") and "member=Notify" in line)
+        assert raw_calls == len(found), (
+            f"{raw_calls} Notify calls in the dbus-monitor log, but {len(found)} parsed:\n{before}")
+        return [notification for notification in found if notification.app_name != BARRIER_APP]
 
     # --- the audio stack, for recorder faults ---------------------------------------------------
     def audio_process(self, name: str) -> subprocess.Popen:
@@ -192,69 +223,38 @@ class RealSession:
             stale.unlink()
         _start_audio(self)
 
-    def notifications_before_barrier(self, timeout_s: float = BARRIER_TIMEOUT_S) -> list[Notification]:
-        """Every notification sent before this call (earlier barriers left out), once all of them are surely
-        in the log.
 
-        Sends a barrier notification with the real notify-send and waits until dbus-monitor has recorded
-        it: the bus delivers messages in order, so every Notify call that was sent before (e.g. by a
-        votype process that has exited) is in the log above it. Checks that the parser found every
-        Notify call above the barrier (a call it skipped would make an `== []` check pass for nothing).
-        """
-        marker = f"{BARRIER_APP} {uuid.uuid4().hex}"
-        subprocess.run(["notify-send", "-a", BARRIER_APP, BARRIER_APP, marker], env=self.env, check=True,
-                       timeout=timeout_s, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
-        def barrier_call():
-            log = self.notify_log.read_text(encoding="utf-8", errors="replace")
-            for call in NOTIFY_CALL.finditer(log):
-                if call["body"] == marker:
-                    return log[:call.start()]
-            return None
-
-        before = wait_for(barrier_call, timeout_s=timeout_s)
-        found = parse_notifications(before)
-        raw_calls = sum(1 for line in before.splitlines() if "member=Notify" in line)
-        assert raw_calls == len(found), (
-            f"{raw_calls} Notify calls in the dbus-monitor log, but {len(found)} parsed:\n{before}")
-        return [notification for notification in found if notification.app_name != BARRIER_APP]
-
-    def notifications_after_barrier(self) -> list[Notification]:
-        """Every notification sent on this session's bus before this call (the barriers excluded).
-
-        For "what did votype report" once votype has exited: a real notify-send returns after the server
-        answered, but dbus-monitor may not have written the call yet. So this sends a barrier notification
-        and waits until the monitor logged it: the bus delivers to the monitor in order, so everything sent
-        before is in the log too. Every raw Notify call in the log must have been parsed: a call the parser
-        cannot read would vanish, and `== []` would pass for nothing.
-        """
-        token = f"barrier-{time.monotonic_ns()}"
-        subprocess.run(["notify-send", f"--app-name={BARRIER_APP}", token, token], env=self.env, check=True,
-                       timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        log = wait_for(lambda: (text := self.notify_log.read_text(encoding="utf-8", errors="replace"))
-                       and any(n.summary == token for n in parse_notifications(text)) and text)
-        parsed = parse_notifications(log)
-        raw = sum(1 for line in log.splitlines() if line.startswith("method call ") and "member=Notify" in line)
-        assert raw == len(parsed), f"{raw} Notify calls on the bus, {len(parsed)} parsed:\n{log}"
-        before = parsed[:next(i for i, n in enumerate(parsed) if n.summary == token)]
-        return [n for n in before if n.app_name != BARRIER_APP]
+SAMPLE_RATE = 16000
 
 
+def tone(seconds: float, amplitude: int = 8000, hz: float = 440, rate: int = SAMPLE_RATE) -> list[int]:
+    """The samples of a sine tone."""
+    return [int(amplitude * math.sin(2 * math.pi * hz * i / rate)) for i in range(int(seconds * rate))]
 
-def tone_wav(path: Path, seconds: float = 1.0, hz: int = 440, amplitude: int = 8000, rate: int = 16000) -> Path:
-    """A mono 16-bit WAV of a sine tone, for play()."""
+
+def write_wav(path: Path, samples: list[int], rate: int = SAMPLE_RATE) -> Path:
+    """A mono 16-bit WAV of these samples."""
     with wave.open(str(path), "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(rate)
-        wav.writeframes(array.array("h", (int(amplitude * math.sin(2 * math.pi * hz * i / rate))
-                                          for i in range(int(seconds * rate)))).tobytes())
+        wav.writeframes(array.array("h", samples).tobytes())
     return path
 
 
+def tone_wav(path: Path, seconds: float = 1.0, hz: float = 440, amplitude: int = 8000,
+             rate: int = SAMPLE_RATE) -> Path:
+    """A mono 16-bit WAV of a sine tone, for play()."""
+    return write_wav(path, tone(seconds, amplitude, hz, rate), rate)
+
+
 def session_env(home: Path) -> dict:
-    runtime = home / "run"
-    runtime.mkdir(parents=True, mode=0o700)
+    """The session's environment: HOME and the XDG dirs under `home` (created), XDG_RUNTIME_DIR a new short
+    directory of its own under the temporary directory, as /run/user/UID is: the bus, PipeWire and Pulse
+    sockets live there, and a socket path has at most 107 bytes (a test's tmp_path, with a Chinese name in
+    it, can be longer). real_session() removes it."""
+    home.mkdir(parents=True, exist_ok=True)
+    runtime = Path(tempfile.mkdtemp(prefix="votype-run-"))
     env = {k: v for k, v in os.environ.items()
            if k not in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "PULSE_SERVER", "PIPEWIRE_REMOTE")}
     env.update(HOME=str(home), XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(home / ".config"),
@@ -273,8 +273,15 @@ def _start_display(session: RealSession) -> None:
         session.env["DISPLAY"] = f":{displayfd.readline().strip()}"
 
 
+def dbus_address_value(text: str) -> str:
+    """`text` escaped for a D-Bus address: every byte outside [-0-9A-Za-z_/.\\*] as %XX (UTF-8). Unescaped, a
+    path with other bytes (a Chinese directory name) is an invalid address: clients refuse to connect."""
+    return "".join(chr(byte) if re.fullmatch(rb"[-0-9A-Za-z_/.\\*]", bytes([byte])) else f"%{byte:02x}"
+                   for byte in text.encode())
+
+
 def _start_bus(session: RealSession) -> None:
-    address = f"unix:path={session.env['XDG_RUNTIME_DIR']}/bus"
+    address = f"unix:path={dbus_address_value(session.env['XDG_RUNTIME_DIR'] + '/bus')}"
     bus = session.start(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={address}",
                          "--print-address=1"], stdout=subprocess.PIPE, text=True)
     with bus.stdout:
@@ -291,7 +298,7 @@ def _has_owner(session: RealSession, name: str) -> bool:
 def _start_notifications(session: RealSession) -> None:
     with open(session.notify_log, "w") as log:
         session.start(["dbus-monitor", "--session", NOTIFY_MATCH], stdout=log, stderr=subprocess.STDOUT)
-    wait_for(lambda: "member=NameLost" in session.notify_log.read_text())  # it became a monitor
+    wait_for(lambda: b"member=NameLost" in session.notify_log.read_bytes())  # it became a monitor
     session.start(["dunst"])
     wait_for(lambda: _has_owner(session, "org.freedesktop.Notifications"))
 
@@ -315,13 +322,6 @@ def start_pulse(session: RealSession) -> str:
     return f"unix:{native}"
 
 
-def notify_fence(session: RealSession) -> None:
-    """Send a notification of the app "probe" and wait until dbus-monitor logged it: every Notify call
-    made before has been logged too."""
-    subprocess.run(["notify-send", "--app-name=probe", "probe", "fence"], env=session.env, check=True, timeout=10)
-    wait_for(lambda: any(n.app_name == "probe" for n in session.notifications()))
-
-
 @contextmanager
 def real_session(home: Path):
     """Start a RealSession under `home` (a new directory); everything it started is stopped afterwards."""
@@ -338,6 +338,7 @@ def real_session(home: Path):
     finally:
         for process in reversed(session.processes):
             stop_process_group(process)
+        shutil.rmtree(session.env["XDG_RUNTIME_DIR"], ignore_errors=True)
 
 
 @pytest.fixture

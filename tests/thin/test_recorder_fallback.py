@@ -16,7 +16,11 @@ import wave
 
 from tests import daemon_protocol
 from tests.blackbox_daemon import children, daemons  # noqa: F401 - fixture
-from tests.dictation import assert_nothing_reported, only_notification, path_without, votypes  # noqa: F401
+from tests.session_daemon import (
+    TYPING_SETUP,
+    dictation,  # noqa: F401 - fixture
+    path_without,
+)
 from tests.exec_trace import ExecTrace
 
 RECORDERS = ("pw-record", "arecord")
@@ -29,9 +33,9 @@ def started_recorders(trace: ExecTrace) -> list[dict]:
     return [{"name": call.name, "argv": list(call.args)} for call in trace.execs() if call.name in RECORDERS]
 
 
-def recording_votype(real_desktop, tmp_path, votypes, *missing):  # noqa: F811
+def recording_votype(real_desktop, tmp_path, dictation, *missing):  # noqa: F811
     env = path_without(real_desktop.env, tmp_path / "bin", *missing)
-    votype = votypes(real_desktop, env=env, trace=ExecTrace(tmp_path / "exec.txt"))
+    votype = dictation(**TYPING_SETUP, env=env, trace=ExecTrace(tmp_path / "exec.txt"))
     votype.say("", primary="")  # the fake primary ASR hears nothing: nothing to polish or type
     return votype
 
@@ -40,37 +44,37 @@ def programs(tmp_path) -> set[str]:
     return {path.name for path in (tmp_path / "bin").iterdir()}
 
 
-def test_arecord_records_when_pw_record_is_missing(real_desktop, tmp_path, votypes):  # noqa: F811
-    votype = recording_votype(real_desktop, tmp_path, votypes, "pw-record")
+def test_arecord_records_when_pw_record_is_missing(real_desktop, tmp_path, dictation):  # noqa: F811
+    votype = recording_votype(real_desktop, tmp_path, dictation, "pw-record")
     assert "arecord" in programs(tmp_path) and "pw-record" not in programs(tmp_path)
 
-    dictation = votype.dictate()  # `votype stop` exits 0: arecord's exit 1 after SIGTERM is a normal stop
+    result = votype.dictate()  # `votype stop` exits 0: arecord's exit 1 after SIGTERM is a normal stop
 
     assert started_recorders(votype.trace) == [
-        {"name": "arecord", "argv": [*ARECORD_ARGS, str(dictation.recording)]},
+        {"name": "arecord", "argv": [*ARECORD_ARGS, str(result.recording)]},
     ]
-    assert sorted(votype.root.glob("recording_*.wav")) == [dictation.recording]
-    with wave.open(str(dictation.recording)) as wav:
+    assert sorted(votype.root.glob("recording_*.wav")) == [result.recording]
+    with wave.open(str(result.recording)) as wav:
         assert wav.getnframes() > 0
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
-def test_pw_record_is_preferred_when_both_are_installed(real_desktop, tmp_path, votypes):  # noqa: F811
+def test_pw_record_is_preferred_when_both_are_installed(real_desktop, tmp_path, dictation):  # noqa: F811
     assert shutil.which("pw-record", path=real_desktop.env["PATH"]) and shutil.which(
         "arecord", path=real_desktop.env["PATH"])
-    votype = recording_votype(real_desktop, tmp_path, votypes)
+    votype = recording_votype(real_desktop, tmp_path, dictation)
 
-    dictation = votype.dictate()
+    result = votype.dictate()
 
     assert started_recorders(votype.trace) == [
-        {"name": "pw-record", "argv": [*PW_RECORD_ARGS, str(dictation.recording)]},
+        {"name": "pw-record", "argv": [*PW_RECORD_ARGS, str(result.recording)]},
     ]
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
-def test_the_recorder_is_chosen_at_each_recording(real_desktop, tmp_path, votypes):  # noqa: F811
+def test_the_recorder_is_chosen_at_each_recording(real_desktop, tmp_path, dictation):  # noqa: F811
     """Old voice_input.py:421: checked at runtime, so installing or removing PipeWire needs no restart."""
-    votype = recording_votype(real_desktop, tmp_path, votypes, "pw-record")
+    votype = recording_votype(real_desktop, tmp_path, dictation, "pw-record")
     traced = votype.daemon
     assert traced.pid in children(traced.process.pid)  # strace's own child (the launcher execs votype)
     assert daemon_protocol.peer_pid(votype.root) == traced.pid
@@ -82,18 +86,18 @@ def test_the_recorder_is_chosen_at_each_recording(real_desktop, tmp_path, votype
     assert [recorder["name"] for recorder in started_recorders(votype.trace)] == ["arecord", "pw-record"]
     assert traced.process.poll() is None
     assert daemon_protocol.peer_pid(votype.root) == traced.pid  # the same daemon process
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
-def test_no_recorder_installed_is_a_clear_error(real_desktop, tmp_path, votypes):  # noqa: F811
-    votype = recording_votype(real_desktop, tmp_path, votypes, *RECORDERS)
+def test_no_recorder_installed_is_a_clear_error(real_desktop, tmp_path, dictation):  # noqa: F811
+    votype = recording_votype(real_desktop, tmp_path, dictation, *RECORDERS)
     assert not set(RECORDERS) & programs(tmp_path) and "notify-send" in programs(tmp_path)
 
     started = votype.run("start")
 
     assert started.returncode == 1, (started.stdout, started.stderr)
     assert started.stdout.startswith("Recording failed to start: ") and NO_RECORDER.search(started.stdout), started
-    reported = only_notification(votype)
+    reported = votype.only_notification()
     assert reported.body.startswith("Recording failed to start: ") and NO_RECORDER.search(reported.body), reported
     assert started_recorders(votype.trace) == []
     assert votype.status() == "idle"

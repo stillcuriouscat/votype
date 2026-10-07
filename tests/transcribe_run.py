@@ -4,7 +4,7 @@
     result = run_transcribe(real_desktop, root, wav, rows=rows,
                             flags=service_flags(primary, secondary, polishing, key_file))
     assert result.stdout == "text\n"
-    assert real_desktop.notifications_after_barrier() == [] and not (root / "errors.log").exists()
+    assert real_desktop.notifications_before_barrier() == [] and not (root / "errors.log").exists()
 
 The settings rows are written to <root>/settings.db first (tests/settings_db.py), then votype runs with the
 session's environment: its real notify-send reaches the session's notification server. stdout and stderr

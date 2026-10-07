@@ -41,3 +41,21 @@ def test_a_real_trace_has_every_child_program(tmp_path):
     subprocess.run(trace.wrap([sys.executable, "-c", script]), check=True, capture_output=True, timeout=30)
 
     assert [(c.name, c.args) for c in trace.execs()] == [("echo", ("one",)), ("echo", ("two",))]
+
+
+def test_detached_and_failed_execs_keep_their_result(tmp_path):
+    """With detach (-b execve) strace lets each new program go ("<detached ...>"); a failed execve stays
+    "failed"; the traced process itself is the one "ok" call."""
+    trace = ExecTrace(tmp_path / "trace.txt", detach=True)
+    script = ("import subprocess\nsubprocess.run(['echo', 'one'], check=True)\n"
+              "try:\n    subprocess.run(['/nonexistent/program'])\nexcept FileNotFoundError:\n    pass\n")
+
+    subprocess.run(trace.wrap([sys.executable, "-c", script]), check=True, capture_output=True, timeout=30)
+
+    calls = trace.calls()
+    assert trace.assert_traced_process_execs_once() == calls[0].pid
+    echoes = [call for call in calls if call.program == "echo"]
+    assert [call.result for call in echoes if call.succeeded] == ["detached"]
+    assert all(call.result == "failed" for call in echoes if not call.succeeded)  # the PATH lookups before it
+    assert [call.result for call in calls if call.path == "/nonexistent/program"] == ["failed"]
+    assert [(call.name, call.args) for call in trace.execs()] == [("echo", ("one",))]

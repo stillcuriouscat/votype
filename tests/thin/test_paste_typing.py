@@ -25,12 +25,12 @@ from pathlib import Path
 
 import pytest
 
-from tests.blackbox_daemon import daemons, start_daemon  # noqa: F401 - fixture
-from tests.dictation import (
-    Votype,
-    assert_nothing_reported,
+from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
+from tests.session_daemon import (
+    SessionDaemon,
+    TYPING_SETUP,
     clipboard,
-    only_notification,
+    dictation,  # noqa: F401 - fixture
     open_gtk_target,
     open_terminal_target,
     path_without,
@@ -38,8 +38,6 @@ from tests.dictation import (
     set_clipboard,
     split_pastes,
     start_kitty,
-    start_votype,
-    votypes,  # noqa: F401 - fixture
 )
 from tests.exec_trace import ExecTrace
 from tests.real_session import real_session, session_processes, wait_for
@@ -58,40 +56,40 @@ LONG_MULTI_LINE_DICTATION = "\n".join(["长段落语音输入测试文本检查�
 
 
 @pytest.fixture
-def votype(real_desktop, votypes) -> Votype:  # noqa: F811 - votypes is a fixture
-    return votypes(real_desktop)
+def votype(real_desktop, dictation) -> SessionDaemon:  # noqa: F811 - dictation is a fixture
+    return dictation(**TYPING_SETUP)
 
 
 @pytest.fixture
-def traced_votype(real_desktop, tmp_path, votypes) -> Votype:  # noqa: F811
+def traced_votype(real_desktop, tmp_path, dictation) -> SessionDaemon:  # noqa: F811
     """The daemon under strace: every program it runs is in votype.trace."""
-    return votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
+    return dictation(**TYPING_SETUP, trace=ExecTrace(tmp_path / "exec.txt"))
 
 
-def assert_arrived_in_time(dictation, window_s: float = ARRIVAL_S) -> None:
-    assert dictation.t_arrived is not None, "the text never arrived"
-    assert dictation.t_arrived <= dictation.t_row + window_s, (dictation.t_arrived - dictation.t_row)
+def assert_arrived_in_time(result, window_s: float = ARRIVAL_S) -> None:
+    assert result.t_arrived is not None, "the text never arrived"
+    assert result.t_arrived <= result.t_row + window_s, (result.t_arrived - result.t_row)
 
 
 def test_dictation_is_pasted_into_a_gui_window_promptly(real_desktop, tmp_path, votype):
     target = open_gtk_target(real_desktop, tmp_path)
 
-    dictation = votype.dictate(DICTATION, arrived=lambda: target.typed() == DICTATION)
+    result = votype.dictate(DICTATION, arrived=lambda: target.typed() == DICTATION)
 
-    assert dictation.typing_s < MAX_TYPING_S, f"typing took {dictation.typing_s:.2f}s"
-    assert_arrived_in_time(dictation)
-    assert_nothing_reported(votype)
+    assert result.typing_s < MAX_TYPING_S, f"typing took {result.typing_s:.2f}s"
+    assert_arrived_in_time(result)
+    votype.nothing_reported()
 
 
 def test_previous_clipboard_is_restored_after_pasting(real_desktop, tmp_path, votype):
     target = open_gtk_target(real_desktop, tmp_path)
     set_clipboard(real_desktop, "the user's own clipboard")
 
-    dictation = votype.dictate(DICTATION, arrived=lambda: target.typed() == DICTATION)
+    result = votype.dictate(DICTATION, arrived=lambda: target.typed() == DICTATION)
 
-    assert_arrived_in_time(dictation)
+    assert_arrived_in_time(result)
     assert clipboard(real_desktop).stdout.decode() == "the user's own clipboard"
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
 def test_back_to_back_dictations_all_arrive(real_desktop, tmp_path, votype):
@@ -103,28 +101,28 @@ def test_back_to_back_dictations_all_arrive(real_desktop, tmp_path, votype):
     for number, part in enumerate(("第一句。", "第二句。", "third.")):
         if number:
             assert clipboard(real_desktop).stdout.decode() == "第一句。"
-        dictation = votype.dictate(part, arrived=lambda: target.typed() == "第一句。第二句。third.")
+        result = votype.dictate(part, arrived=lambda: target.typed() == "第一句。第二句。third.")
 
-    assert_arrived_in_time(dictation)
-    assert_nothing_reported(votype)
+    assert_arrived_in_time(result)
+    votype.nothing_reported()
 
 
 def test_dictation_is_pasted_into_a_terminal(real_desktop, tmp_path, votype):
     terminal = open_terminal_target(real_desktop, tmp_path)
 
-    dictation = votype.dictate(DICTATION, arrived=lambda: terminal.typed() == DICTATION)
+    result = votype.dictate(DICTATION, arrived=lambda: terminal.typed() == DICTATION)
 
-    assert_arrived_in_time(dictation)
-    assert_nothing_reported(votype)
+    assert_arrived_in_time(result)
+    votype.nothing_reported()
 
 
 def test_multi_line_dictation_is_pasted_into_a_gui_window_with_its_line_breaks(real_desktop, tmp_path, votype):
     target = open_gtk_target(real_desktop, tmp_path)
 
-    dictation = votype.dictate(MULTI_LINE_DICTATION, arrived=lambda: target.typed() == MULTI_LINE_DICTATION)
+    result = votype.dictate(MULTI_LINE_DICTATION, arrived=lambda: target.typed() == MULTI_LINE_DICTATION)
 
-    assert_arrived_in_time(dictation)
-    assert_nothing_reported(votype)
+    assert_arrived_in_time(result)
+    votype.nothing_reported()
 
 
 def assert_sent_with_kitty_send_text(execs, kitty) -> None:
@@ -147,26 +145,26 @@ def test_multi_line_dictation_reaches_kitty_as_one_bracketed_paste(real_desktop,
     (`kitty @ send-text --stdin` ends with an empty paste; an empty paste inserts nothing.)"""
     kitty = start_kitty(real_desktop, tmp_path, "kitty-target", bracketed_paste=True)
 
-    dictation = traced_votype.dictate(MULTI_LINE_DICTATION)
+    result = traced_votype.dictate(MULTI_LINE_DICTATION)
 
-    assert_sent_with_kitty_send_text(dictation.execs, kitty)  # not Kitty's own clipboard paste
+    assert_sent_with_kitty_send_text(result.execs, kitty)  # not Kitty's own clipboard paste
     pastes, outside = split_pastes(received_in_full(kitty.first, MULTI_LINE_DICTATION.encode()))
     assert outside == b""
     assert [paste for paste in pastes if paste] == [MULTI_LINE_DICTATION.encode()]
-    assert_nothing_reported(traced_votype)
+    traced_votype.nothing_reported()
 
 
 def test_kitty_program_without_bracketed_paste_gets_the_plain_text(real_desktop, tmp_path, traced_votype):
     """A program that did not ask for bracketed paste must not get the bracket escape codes as input."""
     kitty = start_kitty(real_desktop, tmp_path, "kitty-target", bracketed_paste=False)
 
-    dictation = traced_votype.dictate(DICTATION, arrived=lambda: kitty.first.received_bytes() == DICTATION.encode(),
+    result = traced_votype.dictate(DICTATION, arrived=lambda: kitty.first.received_bytes() == DICTATION.encode(),
                                       window_s=KITTY_ARRIVAL_S)
 
-    assert_sent_with_kitty_send_text(dictation.execs, kitty)
-    assert_arrived_in_time(dictation, KITTY_ARRIVAL_S)
+    assert_sent_with_kitty_send_text(result.execs, kitty)
+    assert_arrived_in_time(result, KITTY_ARRIVAL_S)
     assert kitty.first.received_bytes() == DICTATION.encode()
-    assert_nothing_reported(traced_votype)
+    traced_votype.nothing_reported()
 
 
 def test_special_characters_are_pasted_as_is_into_a_gui_window(real_desktop, tmp_path, votype):
@@ -174,35 +172,35 @@ def test_special_characters_are_pasted_as_is_into_a_gui_window(real_desktop, tmp
     byte for byte; nothing passes through a shell or an escape-interpreting layer."""
     target = open_gtk_target(real_desktop, tmp_path)
 
-    dictation = votype.dictate(SPECIAL, arrived=lambda: target.typed() == SPECIAL)
+    result = votype.dictate(SPECIAL, arrived=lambda: target.typed() == SPECIAL)
 
-    assert_arrived_in_time(dictation)
-    assert_nothing_reported(votype)
+    assert_arrived_in_time(result)
+    votype.nothing_reported()
 
 
 def test_special_characters_are_pasted_as_is_into_a_terminal(real_desktop, tmp_path, votype):
     terminal = open_terminal_target(real_desktop, tmp_path)
 
-    dictation = votype.dictate(SPECIAL, arrived=lambda: terminal.typed() == SPECIAL)
+    result = votype.dictate(SPECIAL, arrived=lambda: terminal.typed() == SPECIAL)
 
-    assert_arrived_in_time(dictation)
-    assert_nothing_reported(votype)
+    assert_arrived_in_time(result)
+    votype.nothing_reported()
 
 
 def test_special_characters_reach_kitty_as_is(real_desktop, tmp_path, votype):
     """`kitty @ send-text --stdin`: no escape interpretation, so backslashes and $ arrive unchanged."""
     kitty = start_kitty(real_desktop, tmp_path, "kitty-target", bracketed_paste=False)
 
-    dictation = votype.dictate(SPECIAL, arrived=lambda: kitty.first.received_bytes() == SPECIAL.encode(),
+    result = votype.dictate(SPECIAL, arrived=lambda: kitty.first.received_bytes() == SPECIAL.encode(),
                                window_s=KITTY_ARRIVAL_S)
 
-    assert_arrived_in_time(dictation, KITTY_ARRIVAL_S)
+    assert_arrived_in_time(result, KITTY_ARRIVAL_S)
     assert kitty.first.received_bytes() == SPECIAL.encode()
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
 @pytest.mark.alone  # it looks at every process in the sandbox
-def test_private_desktop_leaves_no_process_behind(tmp_path, fake_service):
+def test_private_desktop_leaves_no_process_behind(tmp_path, dictation):  # noqa: F811
     """Regression (2026-10-05): each private desktop left its session bus services (dbus-daemon,
     dconf-service, xfconfd) running and its children as zombies (pytest is PID 1 in the sandbox and
     never reaps orphans). They piled up until the sandbox's process limit made unrelated tests fail
@@ -213,15 +211,12 @@ def test_private_desktop_leaves_no_process_behind(tmp_path, fake_service):
     with real_session(tmp_path / "session") as session:
         open_terminal_target(session, tmp_path)
         target = open_gtk_target(session, tmp_path)
-        started = []
-        votype = start_votype(session, tmp_path, lambda root, **args: started.append(start_daemon(root, **args))
-                              or started[-1], fake_service)
+        votype = dictation(**TYPING_SETUP, session=session)
         try:
             votype.dictate(DICTATION, arrived=lambda: target.typed() == DICTATION)
             assert target.typed() == DICTATION
         finally:
-            for daemon in started:
-                daemon.stop()
+            votype.daemon.stop()
 
     def left_behind() -> dict[int, str]:
         return {pid: state for pid, state in session_processes().items() if pid not in before}
@@ -234,7 +229,7 @@ def test_private_desktop_leaves_no_process_behind(tmp_path, fake_service):
 
 
 @pytest.mark.parametrize("missing", ["xclip", "xdotool"])
-def test_missing_typing_tool_fails_fast_with_a_typing_error(real_desktop, tmp_path, votypes, missing):  # noqa: F811
+def test_missing_typing_tool_fails_fast_with_a_typing_error(real_desktop, tmp_path, dictation, missing):  # noqa: F811
     """Old TestEnvironmentChecks (2026-01-24) and bd e4k ("xclip timed out", 2026-10-02): without a
     typing tool, typing fails at once and is reported with the tool's name and the full text; it never
     hangs and never types half."""
@@ -242,17 +237,17 @@ def test_missing_typing_tool_fails_fast_with_a_typing_error(real_desktop, tmp_pa
     env = path_without(real_desktop.env, tmp_path / "bin", missing)
     programs = {path.name for path in (tmp_path / "bin").iterdir()}
     assert missing not in programs and {"pw-record", "notify-send", "xprop"} <= programs
-    votype = votypes(real_desktop, env=env)
+    votype = dictation(**TYPING_SETUP, env=env)
 
-    dictation = votype.dictate(DICTATION)
+    result = votype.dictate(DICTATION)
 
-    reported = only_notification(votype)
+    reported = votype.only_notification()
     logged = votype.errors_log().splitlines()
     assert len(logged) == 1, logged
     for text in (reported.body, logged[0].split(" ", 2)[2]):
         assert text.startswith("Could not type the text ("), text
         assert f"{missing} is not installed" in text and DICTATION in text, text
-    assert dictation.typing_s < MAX_TYPING_S
+    assert result.typing_s < MAX_TYPING_S
     assert target.typed() == ""
 
 
@@ -271,7 +266,7 @@ def test_long_multi_line_dictation_reaches_kitty_whole_inside_paste_brackets(rea
     assert b"".join(pastes) == text
     assert "�" not in got.decode("utf-8", errors="replace")
     assert not [paste for paste in pastes if "�" in paste.decode("utf-8", errors="replace")]
-    assert_nothing_reported(votype)
+    votype.nothing_reported()
 
 
 def test_long_dictation_reaches_kitty_byte_identical_without_bracketed_paste(real_desktop, tmp_path, votype):
@@ -281,4 +276,4 @@ def test_long_dictation_reaches_kitty_byte_identical_without_bracketed_paste(rea
     votype.dictate(LONG_MULTI_LINE_DICTATION)
 
     assert received_in_full(kitty.first, text) == text
-    assert_nothing_reported(votype)
+    votype.nothing_reported()

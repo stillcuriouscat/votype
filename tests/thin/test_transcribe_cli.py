@@ -194,7 +194,7 @@ def test_multi_line_primary_text_becomes_one_line_when_polish_fails(services, re
 
     assert result.returncode == 0
     assert result.stdout == "第一段说的是部署 第二段说的是测试\n"
-    notifications = real_desktop.notifications_after_barrier()
+    notifications = real_desktop.notifications_before_barrier()
     assert len(notifications) == 1 and "length guard" in notifications[0].body, notifications
     assert csv_rows(config_root)[1][4] == "第一段说的是部署 第二段说的是测试"
 

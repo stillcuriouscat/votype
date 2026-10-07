@@ -1,4 +1,6 @@
-"""tests/session_daemon.py and the RealSession audio controls: what they record is what happened."""
+"""tests/session_daemon.py and the RealSession audio controls: what they record is what happened.
+
+The notification barrier is tested in test_real_session.py."""
 
 import array
 import math
@@ -7,17 +9,8 @@ import subprocess
 import time
 import wave
 
-from tests.real_session import MIC_SOURCE, RealSession, wait_for
-from tests.session_daemon import (
-    SYSTEM_PYTHON,
-    TARGET_SCRIPT,
-    TARGET_TITLE,
-    open_paste_target,
-    read_jsonl,
-    settled_notifications,
-    tone,
-    write_wav,
-)
+from tests.real_session import MIC_SOURCE, RealSession, tone, wait_for, write_wav
+from tests.session_daemon import open_paste_target, paste_target_argv, read_jsonl
 
 
 def paste(session: RealSession, text: str) -> None:
@@ -29,7 +22,7 @@ def paste(session: RealSession, text: str) -> None:
 def test_one_paste_is_one_record_of_the_paste_target(real_desktop: RealSession, tmp_path):
     """typed() counts pastes: one paste, with a line break and many characters, is one insertion."""
     log = tmp_path / "typed.jsonl"
-    open_paste_target(real_desktop, [SYSTEM_PYTHON, str(TARGET_SCRIPT), TARGET_TITLE, str(log)])
+    open_paste_target(real_desktop, paste_target_argv(tmp_path, log))
     first, second = "第一段：先停掉服务。\n第二段：重新构建。" * 20, "打好的字。"
 
     paste(real_desktop, first)
@@ -39,15 +32,7 @@ def test_one_paste_is_one_record_of_the_paste_target(real_desktop: RealSession, 
     time.sleep(0.5)  # nothing else arrives
 
     assert read_jsonl(log) == [{"text": first}, {"text": second}]
-
-
-def test_the_notification_barrier_reads_every_notification_sent_before_it(real_desktop: RealSession):
-    for body in ("one", "two\nlines"):
-        subprocess.run(["notify-send", "-a", "Votype", "Votype", body], env=real_desktop.env, check=True, timeout=10)
-
-    notified = settled_notifications(real_desktop)  # no waiting: the barrier is behind both
-
-    assert [(n.app_name, n.body) for n in notified] == [("Votype", "one"), ("Votype", "two\nlines")]
+    assert (tmp_path / "typed.txt").read_text(encoding="utf-8") == first + second  # the mirror of the box
 
 
 def goertzel_power(samples, hz: float, rate: int = 16000) -> float:

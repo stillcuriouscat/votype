@@ -19,7 +19,6 @@ or a Python traceback / Rust panic on stderr.
 
 import functools
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -88,13 +87,15 @@ def child_env(env: dict | None = None, *, keep_pythonpath: bool = False) -> dict
 
 @dataclass(frozen=True)
 class Fault:
-    """One syscall fault for strace to inject: `syscall` fails with `errno` (a name such as ENOSPC), or,
-    with errno None, succeeds but returns only after `delay_exit_us` microseconds (strace's delay_exit=).
+    """One syscall fault for strace to inject: `syscall` fails with `errno` (a name such as ENOSPC), or
+    succeeds but only after a delay: `delay_enter_us` microseconds before it runs (strace's delay_enter=)
+    or `delay_exit_us` before it returns (delay_exit=). Exactly one of the three is given.
 
     `syscall` may name several syscalls ("open,openat"). `when` is strace's when= (the Nth matching call;
     "N+" from the Nth on); `path` limits the matching calls to the ones that touch that path (strace -P),
     `more_paths` adds further paths to that limit (a call touching any of them matches). strace's trace
-    goes to `trace_file`.
+    goes to `trace_file`. `seccomp_bpf` stops the traced processes only at the traced syscalls (strace
+    --seccomp-bpf): much less slow-down for a long-running daemon.
     """
 
     syscall: str
@@ -104,22 +105,26 @@ class Fault:
     path: Path | str | None = None
     delay_exit_us: int | None = None
     more_paths: tuple[Path | str, ...] = ()
+    delay_enter_us: int | None = None
+    seccomp_bpf: bool = False
 
     def __post_init__(self) -> None:
-        if (self.errno is None) == (self.delay_exit_us is None):
-            raise ValueError("a Fault has either an errno or a delay_exit_us")
+        if [self.errno, self.delay_exit_us, self.delay_enter_us].count(None) != 2:
+            raise ValueError("a Fault has exactly one of errno, delay_exit_us and delay_enter_us")
 
     def wrap(self, argv: list[str]) -> list[str]:
         """argv run under strace (strace starts the process and follows its children)."""
-        strace = shutil.which("strace")
-        if strace is None:
-            raise RuntimeError("strace is not installed")
-        effect = f"error={self.errno}" if self.errno is not None else f"delay_exit={self.delay_exit_us}"
+        if self.errno is not None:
+            effect = f"error={self.errno}"
+        elif self.delay_exit_us is not None:
+            effect = f"delay_exit={self.delay_exit_us}"
+        else:
+            effect = f"delay_enter={self.delay_enter_us}"
         injection = f"inject={self.syscall}:{effect}:when={self.when}"
         paths = ([self.path] if self.path is not None else []) + list(self.more_paths)
         limit = [arg for path in paths for arg in ("-P", str(path))]
-        return [strace, "-f", "-o", str(self.trace_file), "-e", f"trace={self.syscall}", "-e", injection,
-                *limit, "--", *argv]
+        return [strace_path(), "-f", *(["--seccomp-bpf"] if self.seccomp_bpf else []), "-o", str(self.trace_file),
+                "-e", f"trace={self.syscall}", "-e", injection, *limit, "--", *argv]
 
     def injected(self) -> int:
         """How many calls strace made fail or delayed."""
@@ -142,7 +147,7 @@ class SignalFault:
     def wrap(self, argv: list[str]) -> list[str]:
         """argv run under strace (strace starts the process and follows its children)."""
         when = f":when={self.when}" if self.when is not None else ""
-        return [_strace(), "-f", "-o", str(self.trace_file), "-e", f"trace={self.syscall}",
+        return [strace_path(), "-f", "-o", str(self.trace_file), "-e", f"trace={self.syscall}",
                 "-e", f"inject={self.syscall}:signal={self.signal}{when}", "--", *argv]
 
     def lines(self) -> list[str]:
@@ -150,114 +155,20 @@ class SignalFault:
 
 
 @dataclass(frozen=True)
-class ExecCall:
-    """One execve in an ExecTrace. `result` is "ok" (= 0: the process strace started), "detached" (it
-    succeeded and strace let the new program go, -b execve) or "failed" (= -1 ENOENT, ...)."""
-
-    pid: int
-    path: str
-    argv: tuple[str, ...]
-    result: str
-
-    @property
-    def succeeded(self) -> bool:
-        return self.result in ("ok", "detached")
-
-    @property
-    def program(self) -> str:
-        return os.path.basename(self.path)
-
-
-_EXEC_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"(?:\.\.\.)?')
-_EXEC_LINE = re.compile(r"^(\d+)\s+(.*)$")
-_C_ESCAPES = {"n": b"\n", "t": b"\t", "r": b"\r", "v": b"\v", "f": b"\f", "\\": b"\\", '"': b'"', "'": b"'"}
-
-
-def _c_string(text: str) -> str:
-    """A string as strace prints it (C escapes, octal or hex bytes), decoded as UTF-8."""
-    out, i = bytearray(), 0
-    while i < len(text):
-        char = text[i]
-        if char != "\\":
-            out += char.encode()
-            i += 1
-            continue
-        nxt = text[i + 1]
-        if nxt in _C_ESCAPES:
-            out += _C_ESCAPES[nxt]
-            i += 2
-        elif nxt == "x":
-            out.append(int(text[i + 2:i + 4], 16))
-            i += 4
-        else:
-            digits = re.match(r"[0-7]{1,3}", text[i + 1:])[0]
-            out.append(int(digits, 8))
-            i += 1 + len(digits)
-    return out.decode("utf-8", "replace")
-
-
-@dataclass(frozen=True)
-class ExecTrace:
-    """`strace -f -b execve -s 4096 -e trace=execve`: every program the process and its children run.
-
-    With -b execve strace lets a child go the moment it runs a new program (its line ends in
-    "<detached ...>"), so it never follows a started daemon for long, and a command that starts a detached
-    daemon still ends when the command does. The process strace starts itself shows one line ending in
-    "= 0"; a second line for that PID means the votype command exec'ed another program (a wrapper).
-    Usable wherever a Fault is (votype_cmd.run, popen, blackbox_daemon.start_daemon).
-    """
+class ExitTrace:
+    """strace notes only how each traced process ends ("PID +++ exited with N +++", "+++ killed by ..."):
+    `strace -f --seccomp-bpf -e trace=none`, so the processes never stop at a syscall."""
 
     trace_file: Path
 
     def wrap(self, argv: list[str]) -> list[str]:
-        return [_strace(), "-f", "-b", "execve", "-s", "4096", "-e", "trace=execve", "-o", str(self.trace_file),
-                "--", *argv]
+        return [strace_path(), "-f", "--seccomp-bpf", "-o", str(self.trace_file), "-e", "trace=none", "--", *argv]
 
-    def calls(self) -> list[ExecCall]:
-        """Every execve in the trace, in order (a call strace printed in two parts is joined)."""
-        if not self.trace_file.exists():
-            return []
-        unfinished: dict[int, str] = {}
-        found = []
-        for line in self.trace_file.read_text(errors="replace").splitlines():
-            matched = _EXEC_LINE.match(line)
-            if not matched:
-                continue
-            pid, text = int(matched[1]), matched[2]
-            if text.startswith("<... execve resumed>"):
-                text = unfinished.pop(pid, "") + text.removeprefix("<... execve resumed>")
-            elif not text.startswith("execve("):
-                continue
-            if text.endswith("<unfinished ...>"):
-                unfinished[pid] = text.removesuffix("<unfinished ...>")
-                continue
-            strings = [_c_string(s) for s in _EXEC_STRING.findall(text.split("/*", 1)[0])]
-            if text.endswith("<detached ...>"):
-                result = "detached"
-            elif re.search(r"\)\s*= 0$", text):
-                result = "ok"
-            else:
-                result = "failed"
-            found.append(ExecCall(pid, strings[0], tuple(strings[1:]), result))
-        return found
-
-    def started(self) -> list[ExecCall]:
-        """The execve calls that succeeded, in order."""
-        return [call for call in self.calls() if call.succeeded]
-
-    def assert_traced_process_execs_once(self) -> int:
-        """The process strace started ran exactly one program (VOTYPE_CMD execs votype itself); its PID."""
-        calls = self.calls()
-        assert calls, f"no execve in {self.trace_file}"
-        first = calls[0].pid
-        own = [call for call in calls if call.pid == first]
-        assert [call.result for call in own] == ["ok"], (
-            f"the traced votype process {first} ran {len(own)} programs ({[c.path for c in own]}): "
-            f"VOTYPE_CMD must exec votype itself, not through another program")
-        return first
+    def text(self) -> str:
+        return self.trace_file.read_text(errors="replace") if self.trace_file.exists() else ""
 
 
-def _strace() -> str:
+def strace_path() -> str:
     strace = shutil.which("strace")
     if strace is None:
         raise RuntimeError("strace is not installed")

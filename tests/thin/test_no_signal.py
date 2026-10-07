@@ -69,7 +69,7 @@ def test_all_zero_recording_is_reported_once_and_sends_nothing(polish, tmp_path,
     assert result.returncode != 0  # and no crash (Traceback, panic): votype_cmd.run checks it
     assert result.stdout == ""
     assert requests_made(services) == 0
-    notifications = real_desktop.notifications_after_barrier()
+    notifications = real_desktop.notifications_before_barrier()
     assert len(notifications) == 1, notifications
     body = notifications[0].body
     assert NO_SIGNAL_MESSAGE in body and "Nothing was typed" in body
@@ -90,7 +90,7 @@ def test_low_noise_silence_is_not_no_signal(tmp_path, config_root, api_key_file,
 
     assert result.returncode == 0
     assert result.stdout.strip() == ""
-    assert real_desktop.notifications_after_barrier() == []
+    assert real_desktop.notifications_before_barrier() == []
     assert not (config_root / ERRORS_LOG).exists()
     assert len(primary.requests) == 1 and len(secondary.requests) == 1
     assert polishing.requests == []
@@ -106,6 +106,6 @@ def test_a_single_non_zero_sample_counts_as_signal(tmp_path, config_root, api_ke
 
     assert result.returncode == 0
     assert result.stdout.strip() == "润色。"
-    assert real_desktop.notifications_after_barrier() == []
+    assert real_desktop.notifications_before_barrier() == []
     assert not (config_root / ERRORS_LOG).exists()
     assert requests_made(services) == 3

@@ -31,9 +31,10 @@ import pytest
 
 from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import RECORDER_NAMES, daemons, wait_until  # noqa: F401 - daemons: fixture
+from tests.exec_trace import ExecTrace
 from tests.fake_http import asr_reply, polish_reply
 from tests.real_session import tone_wav
-from tests.thin.test_daemon import start_daemon  # noqa: F401 - fixture of the test left as it was
+from tests.thin.legacy_daemon_fixture import start_daemon  # noqa: F401 - fixture of the test left as it was
 from votype import cli, daemon
 
 REPO_ROOT = votype_cmd.REPO_ROOT
@@ -148,8 +149,7 @@ def test_start_then_stop_types_the_text(real_desktop, daemons, dictation_root, p
     assert status_while_recording == "recording"
     assert stopped[0] == 0, stopped
     assert_typed_once(mirror)
-    assert real_desktop.notifications() == []
-    assert real_desktop.notify_call_lines() == []
+    assert real_desktop.notifications_before_barrier() == []  # also: every Notify call on the bus was parsed
 
 
 def test_start_while_recording_is_refused_and_keeps_the_recording(real_desktop, daemons, dictation_root,
@@ -169,9 +169,8 @@ def test_start_while_recording_is_refused_and_keeps_the_recording(real_desktop, 
     assert cli_run(under_test, "stop")[0] == 0
     idle_then_settle(under_test)
     assert_typed_once(mirror)
-    notified = real_desktop.notifications()
+    notified = real_desktop.notifications_before_barrier()  # also: every Notify call on the bus was parsed
     assert len(notified) == 1 and "already recording" in notified[0].body.lower(), notified
-    assert len(real_desktop.notify_call_lines()) == 1
 
 
 def test_stop_without_a_recording_is_refused(real_desktop, daemons, dictation_root, paste_target):
@@ -185,9 +184,8 @@ def test_stop_without_a_recording_is_refused(real_desktop, daemons, dictation_ro
     assert under_test.status() == "idle"
     wait_until(lambda: real_desktop.notifications(), 5, "the refusal's notification")
     time.sleep(SETTLE_S)
-    notified = real_desktop.notifications()
+    notified = real_desktop.notifications_before_barrier()  # also: every Notify call on the bus was parsed
     assert len(notified) == 1 and "no recording in progress" in notified[0].body.lower(), notified
-    assert len(real_desktop.notify_call_lines()) == 1
     assert window_text(mirror) == ""
 
 
@@ -391,7 +389,7 @@ def test_daemon_on_a_machine_without_pipewire_records_with_arecord(real_desktop,
     virtual microphone through PipeWire's ALSA plugin."""
     path = path_of_real_tools(tmp_path / "bin", "arecord", "notify-send", "xdotool", "xclip", "xprop")
     env = {**real_desktop.env, "PATH": str(path)}
-    trace = votype_cmd.ExecTrace(tmp_path / "exec.log")
+    trace = ExecTrace(tmp_path / "exec.log", detach=True)
     under_test = daemons(dictation_root(), env=env, fault=trace)
     assert trace.assert_traced_process_execs_once() == under_test.pid
     mirror = paste_target()
@@ -405,8 +403,7 @@ def test_daemon_on_a_machine_without_pipewire_records_with_arecord(real_desktop,
 
     assert recorder_names == ["arecord"], recorder_names
     assert_typed_once(mirror)
-    assert real_desktop.notifications() == []
-    assert real_desktop.notify_call_lines() == []
+    assert real_desktop.notifications_before_barrier() == []  # also: every Notify call on the bus was parsed
     ran = [call.program for call in trace.started() if call.result == "detached" and call.program in RECORDER_NAMES]
     assert ran == ["arecord"], trace.calls()
     [recording] = sorted(under_test.root.glob("recording_*.wav"))
