@@ -35,7 +35,6 @@ STILL_IMPORTING = {
     "thin/test_package.py",
     "thin/test_phoneme_polish.py",
     "thin/test_polish_off.py",
-    "thin/test_recorder_fallback.py",
     "thin/test_settings_checks.py",
     "thin/test_settings_cli.py",
     "thin/test_settings_db.py",
