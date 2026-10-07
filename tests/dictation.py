@@ -16,12 +16,16 @@ import array
 import csv
 import json
 import math
+import os
 import re
+import signal
 import subprocess
 import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import pytest
 
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import DaemonProcess, wait_until
@@ -32,6 +36,7 @@ from tests.real_session import Notification, RealSession, wait_for
 THIN = Path(__file__).resolve().parent / "thin"
 TARGET_SCRIPT = THIN / "paste_target.py"
 RECORDER_SCRIPT = THIN / "paste_recorder.py"
+RC_GATE_SCRIPT = THIN / "kitty_rc_gate.py"
 SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject; the test runner's Python does not
 SHORT_TRANSCRIPT_CHARS = 15  # a primary text with fewer characters is typed without Polish
 LENGTH_GUARD_RATIO = 2  # a Polish output longer than this times the primary text is refused
@@ -39,6 +44,7 @@ PRIMARY_CHAR = "这"
 TONE_S = 0.5
 SAMPLE_RATE = 16000
 POLL_S = 0.05
+WAV_HEADER_BYTES = 44
 IDLE_TIMEOUT_S = 30.0
 KITTY_SOCKET = "/tmp/kitty-socket-{pid}"  # where votype (and the user's kitty.conf) put Kitty's socket
 CANARY = "votype-test-canary"
@@ -135,6 +141,8 @@ class Votype:
             self.say(text)
         rows_before = len(self.rows())
         recording = self.start_recording()
+        # the recorder streams from the microphone (its file grows past the WAV header) before the tone plays
+        wait_for(lambda: recording.exists() and recording.stat().st_size > WAV_HEADER_BYTES, timeout_s=10)
         self.session.play(self.tone)
         mark = self.trace.position() if self.trace else 0
         self.stop_recording()
@@ -151,11 +159,26 @@ class Votype:
             if idle and t_row is not None and (arrived is None or t_arrived is not None or now > t_row + window_s):
                 break
             if now > deadline:
-                raise AssertionError(f"not idle with a new row within {idle_timeout_s} s (status {self.status()})")
+                raise AssertionError(f"not idle with a new row within {idle_timeout_s} s (status {self.status()}, "
+                                     f"rows {len(self.rows())} of {rows_before + 1})\n{self.daemon.stderr()[-3000:]}")
             time.sleep(POLL_S)
         row = self.rows()[rows_before]
         assert row["audio_path"] == str(recording), row
         return Dictation(recording, row, self.trace.execs(since=mark) if self.trace else [], t_row, t_arrived)
+
+    def stop(self) -> None:
+        """SIGTERM the daemon. Under strace, also end the clipboard owner it left (xclip's child serves the
+        selection until another program takes it): strace follows it and exits only when it is gone."""
+        if self.daemon.process.poll() is not None:
+            return
+        try:
+            os.kill(self.daemon.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if self.trace is not None:
+            wait_for(lambda: not Path(f"/proc/{self.daemon.pid}").exists(), timeout_s=10)
+            set_clipboard(self.session, "")
+        self.daemon.process.wait(timeout=10)
 
     def errors_log(self) -> str | None:
         path = self.root / "errors.log"
@@ -183,6 +206,22 @@ def start_votype(session: RealSession, tmp_path: Path, daemons, fake_service, *,
     daemon = daemons(root, env=session.env if env is None else env, fault=trace, out_dir=tmp_path / name / "out")
     tone = write_tone(tmp_path / name / "tone.wav")
     return Votype(session, root, daemon, asr, polish, tone, trace, replies)
+
+
+@pytest.fixture
+def votypes(tmp_path, daemons, fake_service):
+    """Factory: votypes(session, **start_votype_args) -> a Votype (see start_votype); each is stopped
+    afterwards (Votype.stop), before the `daemons` fixture checks its exit."""
+    started: list[Votype] = []
+
+    def start(session: RealSession, **start_args) -> Votype:
+        start_args.setdefault("name", f"votype-{len(started)}" if started else "votype")
+        started.append(start_votype(session, tmp_path, daemons, fake_service, **start_args))
+        return started[-1]
+
+    yield start
+    for votype in started:
+        votype.stop()
 
 
 def notify_calls(session: RealSession) -> int:
@@ -353,6 +392,15 @@ def start_kitty(session: RealSession, tmp_path: Path, name: str, *, bracketed_pa
         focus_window(session, window)
     public_key = key_file.read_text() if key_file is not None else None
     return KittyTarget(session, process, window, KittyWindow(None, received), public_key, env)
+
+
+def rc_gate_kitty(session: RealSession, tmp_path: Path, name: str, cut_on: str, **start_args) -> "KittyTarget":
+    """A Kitty whose remote control needs the password RC_PASSWORD and whose socket path disappears on the
+    first `cut_on` command (kitty_rc_gate.py); its public key is saved for the clients."""
+    options = ("allow_remote_control=password", f"remote_control_password={RC_PASSWORD} {RC_GATE_SCRIPT}",
+               f"listen_on=unix:{KITTY_SOCKET.format(pid='{kitty_pid}')}", *start_args.pop("options", ()))
+    return start_kitty(session, tmp_path, name, options=options, kitty_env={"RC_GATE_CUT_ON": cut_on},
+                       save_public_key=True, **start_args)
 
 
 def focus_window(session: RealSession, window: str | int) -> None:

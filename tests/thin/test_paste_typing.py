@@ -39,6 +39,7 @@ from tests.dictation import (
     split_pastes,
     start_kitty,
     start_votype,
+    votypes,  # noqa: F401 - fixture
 )
 from tests.exec_trace import ExecTrace
 from tests.real_session import real_session, session_processes, wait_for
@@ -57,14 +58,14 @@ LONG_MULTI_LINE_DICTATION = "\n".join(["长段落语音输入测试文本检查�
 
 
 @pytest.fixture
-def votype(real_desktop, tmp_path, daemons, fake_service) -> Votype:  # noqa: F811 - daemons is a fixture
-    return start_votype(real_desktop, tmp_path, daemons, fake_service)
+def votype(real_desktop, votypes) -> Votype:  # noqa: F811 - votypes is a fixture
+    return votypes(real_desktop)
 
 
 @pytest.fixture
-def traced_votype(real_desktop, tmp_path, daemons, fake_service) -> Votype:  # noqa: F811
+def traced_votype(real_desktop, tmp_path, votypes) -> Votype:  # noqa: F811
     """The daemon under strace: every program it runs is in votype.trace."""
-    return start_votype(real_desktop, tmp_path, daemons, fake_service, trace=ExecTrace(tmp_path / "exec.txt"))
+    return votypes(real_desktop, trace=ExecTrace(tmp_path / "exec.txt"))
 
 
 def assert_arrived_in_time(dictation, window_s: float = ARRIVAL_S) -> None:
@@ -233,8 +234,7 @@ def test_private_desktop_leaves_no_process_behind(tmp_path, fake_service):
 
 
 @pytest.mark.parametrize("missing", ["xclip", "xdotool"])
-def test_missing_typing_tool_fails_fast_with_a_typing_error(real_desktop, tmp_path, daemons, fake_service,  # noqa: F811
-                                                            missing):
+def test_missing_typing_tool_fails_fast_with_a_typing_error(real_desktop, tmp_path, votypes, missing):  # noqa: F811
     """Old TestEnvironmentChecks (2026-01-24) and bd e4k ("xclip timed out", 2026-10-02): without a
     typing tool, typing fails at once and is reported with the tool's name and the full text; it never
     hangs and never types half."""
@@ -242,7 +242,7 @@ def test_missing_typing_tool_fails_fast_with_a_typing_error(real_desktop, tmp_pa
     env = path_without(real_desktop.env, tmp_path / "bin", missing)
     programs = {path.name for path in (tmp_path / "bin").iterdir()}
     assert missing not in programs and {"pw-record", "notify-send", "xprop"} <= programs
-    votype = start_votype(real_desktop, tmp_path, daemons, fake_service, env=env)
+    votype = votypes(real_desktop, env=env)
 
     dictation = votype.dictate(DICTATION)
 

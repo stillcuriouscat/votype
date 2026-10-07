@@ -24,7 +24,7 @@ STRING_LIMIT = 1 << 20  # strace -s: no argument is cut short
 # "PID   execve("path", ["argv0", ...], 0x... /* N vars */) = 0", maybe split into "<unfinished ...>" and
 # "<... execve resumed>) = 0" when another process writes a line in between.
 EXECVE_CALL = re.compile(r'^(\d+)\s+execve\("((?:\\x[0-9a-f]{2})*)", \[(.*?)\], ')
-EXECVE_RESULT = re.compile(r'^(\d+)\s+(?:<\.\.\. execve resumed>.*|execve\(.*)\) = (-?\d+)')
+EXECVE_RESULT = re.compile(r'^(\d+)\s+(?:<\.\.\. execve resumed>.*|execve\(.*)\)\s+= (-?\d+)')  # padded to a column
 HEX_STRING = re.compile(r'"((?:\\x[0-9a-f]{2})*)"')
 
 
@@ -91,7 +91,7 @@ class ExecTrace:
                 if result[2] == "0":
                     found.append(Exec(int(result[1]), path, argv, at))
             offset += len(line.encode("ascii"))
-        return found
+        return sorted(found, key=lambda found_call: found_call.offset)  # in the order they started
 
     def execs(self, since: int = 0) -> list[Exec]:
         """The programs started from `since` on (a position()), one per process (its first successful
