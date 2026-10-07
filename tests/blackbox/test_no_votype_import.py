@@ -42,7 +42,6 @@ STILL_IMPORTING = {
     "thin/test_settings_db.py",
     "thin/test_settings_page.py",
     "thin/test_settings_store.py",
-    "thin/test_short_transcript.py",
     "thin/test_step_times.py",
 }
 
