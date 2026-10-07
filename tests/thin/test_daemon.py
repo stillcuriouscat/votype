@@ -34,8 +34,6 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     execve_delay,
     fail_recorder_as_it_is_stopped,
     fixture_wav,
-    is_alive,
-    live_recorders,
     open_paste_target,
     path_without_pw_record,
     proc_stat,
@@ -46,18 +44,15 @@ from tests.session_daemon import (  # noqa: F401 - dictation and fixture_wav are
     wait_gone,
     write_wav,
 )
+# The modules not yet converted (test_cli_commands.py, test_phoneme_polish.py) import the old fixture from here.
+from tests.thin.legacy_daemon_fixture import (  # noqa: F401 - start_daemon is a fixture
+    is_alive,
+    live_recorders,
+    start_daemon,
+    toggle_round,
+    wait_for,
+)
 
-STARTUP_TIMEOUT_S = 10.0
-
-
-def wait_for(predicate, timeout=10.0, interval=0.02):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = predicate()
-        if value:
-            return value
-        time.sleep(interval)
-    raise AssertionError(f"condition not met within {timeout}s")
 
 
 def numbered_text(sentence: str, length: int) -> str:
