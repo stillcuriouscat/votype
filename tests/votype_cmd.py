@@ -62,11 +62,10 @@ def votype_argv(*args: str | os.PathLike) -> list[str]:
     return [*VOTYPE, *map(str, args)]
 
 
-def candidate_argv(extracted: Path, *args: str | os.PathLike) -> list[str]:
-    """The command line running an extracted .deb's own /usr/bin/votype (any build) with these arguments.
-
-    It must sit on a file system that allows exec: the sandbox's /tmp is noexec, $VOTYPE_TEST_EXEC_DIR is not."""
-    return [str(Path(extracted) / "usr" / "bin" / "votype"), *map(str, args)]
+def candidate_argv(extracted_root: Path | str, *args: str | os.PathLike) -> list[str]:
+    """The command line running the votype of a .deb extracted into EXTRACTED_ROOT (dpkg-deb -x) with these
+    arguments: <root>/usr/bin/votype ARGS. The installed package is the one extracted into "/"."""
+    return [str(Path(extracted_root) / "usr" / "bin" / "votype"), *map(str, args)]
 
 
 @functools.cache

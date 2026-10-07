@@ -1,0 +1,7 @@
+{
+  "primary-asr": "http://127.0.0.1:8040/v1",
+  "secondary-asr": "http://127.0.0.1:8050/v1",
+  "polishing-endpoint": "http://127.0.0.1:8317/v1",
+  "phoneme-service": "http://127.0.0.1:8060/v1",
+  "api-key-file": "~/.config/cli-proxy-api/client_api_key"
+}

@@ -7,7 +7,9 @@
 # dconf and at-spi; Kitty, Google Chrome and a GTK window are the typing targets. Midscene
 # (@midscene/computer) drives the virtual screen. No audio server runs here: paplay and
 # pw-record are clients of the host's sockets (mounted by scripts/pre-release-check), so the host
-# microphone is open only while a Recording runs.
+# microphone is open only while a Recording runs. The one exception is a private PipeWire
+# (pipewire, wireplumber, a pw-loopback virtual microphone) that tests/gate/desktop_gate.py starts as
+# plain processes for the recorder-failure and paste steps; pipewire-alsa is the arecord fallback's.
 #
 # Built by scripts/pre-release-check with the build context tests/ ; everything comes from the
 # Ubuntu archive except Google Chrome (Google's signed apt repository) and the Midscene packages
@@ -30,7 +32,7 @@ RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,shari
         xvfb xauth gnome-shell gnome-shell-extension-appindicator gnome-settings-daemon \
         gjs librsvg2-common at-spi2-core dconf-cli libgl1-mesa-dri fonts-dejavu-core fonts-wqy-microhei \
         kitty xdotool xclip x11-utils x11-xserver-utils imagemagick libnotify-bin \
-        pipewire-bin pulseaudio-utils \
+        pipewire pipewire-bin wireplumber pipewire-alsa pulseaudio-utils \
         python3 python3-pexpect python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libopencc1.1 libopencc-data \
         libglib2.0-bin init-system-helpers sudo lintian \
         nodejs npm socat curl ca-certificates \
