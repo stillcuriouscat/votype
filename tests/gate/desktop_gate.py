@@ -105,10 +105,20 @@ PRIVATE_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/60-gate-pr
 MIC_SOURCE = "votype-test-mic"  # the private PipeWire's default source: what votype records
 MIC_INPUT = "votype-test-mic-input"  # the sink feeding it: where the fixture is played
 RECORDERS = ("pw-record", "arecord")
-# pw-record's stderr when its PipeWire server stops mid-Recording (pw-record 1.0.5 in this image, the
-# server stopped with SIGTERM or SIGKILL; measured 2026-10-07, the same in 5 of 5 runs). pw-record keeps
-# running, silent, when only the microphone node or the loopback goes away.
-SERVER_GONE = "remote error: id=0 seq:37 res:-32 (Broken pipe): connection error"
+# pw-record's whole stderr (stripped; a regular expression that must match all of it) when its PipeWire
+# server stops mid-Recording after a tone was played into the private microphone (recorder_died), by the
+# libpipewire version pw-record links. Measured 2026-10-07 with private_pipewire() and votype's
+# pw-record argv, the server stopped 0.5-5 s after the start with SIGTERM or SIGKILL, the same in 6 of 6
+# runs each: 1.0.5 in the gate image (votype-gate:6e327fde6b1b, outside a gate run), 1.4.2 in the
+# sandbox image (checked on every sandbox run by tests/blackbox/test_release_scripts.py). Only 1.4.2's
+# node id varies (46 alone, 48 in the parallel suite). "seq" counts pw-record's messages: without the
+# tone it is 37 (1.0.5) / 35 (1.4.2). pw-record keeps running, silent, when only the microphone node or
+# the loopback goes away, so the server is what stops.
+SERVER_GONE = {
+    "1.0.5": r"remote error: id=0 seq:42 res:-32 \(Broken pipe\): connection error",
+    "1.4.2": r"remote error: id=0 seq:40 res:-32 \(Broken pipe\): connection error\nstream node \d+ unconnected",
+}
+TONE = Path("/tmp/gate-tone.wav")  # what the recorder hears before it dies (the old stand-in wrote a tone too)
 CHROME_PROFILE = Path("/tmp/gate-chrome")
 # The page mirrors its textarea into the window title, which xdotool reads back.
 CHROME_PAGE = ("data:text/html;charset=utf-8,<title>empty</title><textarea id=t autofocus "
@@ -116,6 +126,10 @@ CHROME_PAGE = ("data:text/html;charset=utf-8,<title>empty</title><textarea id=t 
                "<script>setInterval(()=>{if(!document.title.startsWith('GOT:'))document.title="
                "'FOCUS:'+(document.hasFocus()&&document.activeElement.id==='t')},100)</script>")
 SESSION_NAMES = ("org.gnome.Shell", "org.kde.StatusNotifierWatcher", "org.gnome.SettingsDaemon.MediaKeys")
+# How the tray check knows Votype's item, whatever registers it (libayatana's object path now, another
+# path with a Rust SNI crate): its Title, or one of its icons (votype/resources/icons).
+TRAY_TITLE = "Votype"
+TRAY_ICONS = ("mic-idle", "mic-recording", "mic-processing", "mic-polishing")
 KITTY_TITLE = "gate-target"
 REPO = Path("/gate")
 # What the user answers in `votype setup` (tests/drivers/setup_driver.py): the suggested services
@@ -287,6 +301,15 @@ def process_table() -> dict[int, tuple[int, str]]:
             name, rest = stat[stat.index("(") + 1:stat.rindex(")")], stat[stat.rindex(")") + 2:].split()
             table[int(entry.name)] = (int(rest[1]), name)
     return table
+
+
+def running(pid: int) -> bool:
+    """Whether the process exists and has not exited (a zombie has exited, its parent has not reaped it yet)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat[stat.rindex(")") + 2:].split()[0] != "Z"
 
 
 def children_of(pid: int | str) -> list[str]:
@@ -567,6 +590,31 @@ def cer(ref: str, out: str) -> float:
     return prev[-1] / len(a)
 
 
+def write_tone(path: Path, seconds: float = 1.0, hz: float = 440.0, amplitude: int = 3000) -> Path:
+    """A 16 kHz mono 16-bit WAV of a sine tone."""
+    frames = int(seconds * CAPTURE_RATE)
+    samples = (round(amplitude * math.sin(2 * math.pi * hz * i / CAPTURE_RATE)) for i in range(frames))
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(CAPTURE_RATE)
+        wav.writeframes(struct.pack(f"<{frames}h", *samples))
+    return path
+
+
+def pipewire_version() -> str:
+    """The libpipewire version pw-record links ("" when unknown)."""
+    found = re.search(r"^Linked with libpipewire (\S+)$", run("pw-record", "--version", check=False).stdout, re.M)
+    return found.group(1) if found else ""
+
+
+def interrupted_message(recorder_stderr: str) -> re.Pattern:
+    """What votype reports when pw-record died mid-Recording and the Recording holds audio; RECORDER_STDERR
+    is a SERVER_GONE pattern."""
+    return re.compile(re.escape("Recording interrupted: pw-record stopped while recording (exit code 1): ")
+                      + recorder_stderr + re.escape(". Typing what was recorded."))
+
+
 def wav_rms(path: Path) -> int | None:
     """RMS of a 16-bit WAV (how loud the microphone heard the fixture), None if unreadable."""
     try:
@@ -592,12 +640,39 @@ def tray_items() -> list[str]:
     return re.findall(r"'([^']+)'", out)
 
 
+def tray_item_address(item: str) -> tuple[str, str]:
+    """(bus name, object path) of a registered item: "BUSNAME/PATH", or a bare bus name serving the
+    default path /StatusNotifierItem."""
+    bus_name, slash, path = item.partition("/")
+    return bus_name, f"/{path}" if slash else "/StatusNotifierItem"
+
+
+def tray_item_texts(item: str) -> dict[str, str]:
+    """The string properties of a registered item ({} when it does not answer: gone, or not an item)."""
+    bus_name, path = tray_item_address(item)
+    out = run("gdbus", "call", "--session", "--dest", bus_name, "--object-path", path, "--method",
+              "org.freedesktop.DBus.Properties.GetAll", "org.kde.StatusNotifierItem", check=False, timeout=10).stdout
+    return dict(re.findall(r"'(\w+)': <'((?:[^'\\]|\\.)*)'>", out))
+
+
+def is_votype_item(texts: dict[str, str]) -> bool:
+    """Votype's item, of any build: its Title or its IconName says so. An item that does not answer counts
+    too: it may be a Votype item left behind by an earlier daemon."""
+    return not texts or texts.get("Title") == TRAY_TITLE or texts.get("IconName") in TRAY_ICONS
+
+
 def bus_name_pid(name: str) -> str:
     """PID of the process owning NAME on the session bus ("" when unknown)."""
     out = run("gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus",
               "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID", name, check=False).stdout
     found = re.search(r"uint32 (\d+)", out)
     return found.group(1) if found else ""
+
+
+def votype_tray_items() -> dict[str, dict[str, str]]:
+    """{item: its string properties} of every registered item that is (or may be) Votype's."""
+    found = {item: tray_item_texts(item) for item in tray_items()}
+    return {item: texts for item, texts in found.items() if is_votype_item(texts)}
 
 
 def unused_port_url() -> str:
@@ -722,14 +797,17 @@ class Gate:
                    required=True)
 
     def tray(self) -> None:
-        wait(lambda: len(tray_items()) == 1, 20, 0.5)  # the restarted daemon's old item goes away asynchronously
+        # The restarted daemon's old item goes away asynchronously.
+        wait(lambda: len(votype_tray_items()) == 1, 20, 0.5)
         time.sleep(2)
         self.screenshot("desktop")
-        items, main_pid = tray_items(), unit_prop("MainPID")
-        owners = {item: bus_name_pid(item.split("/", 1)[0]) for item in items}
+        ours, main_pid = votype_tray_items(), unit_prop("MainPID")
+        owners = {item: bus_name_pid(tray_item_address(item)[0]) for item in ours}
+        titles = [texts.get("Title") for texts in ours.values()]
         self.check("tray_one_item_registered_with_gnome_shell",
-                   len(items) == 1 and list(owners.values()) == [main_pid],
-                   f"items and their owner PIDs {owners}, daemon MainPID {main_pid}")
+                   len(ours) == 1 and titles == [TRAY_TITLE] and list(owners.values()) == [main_pid],
+                   f"Votype items {ours} owned by PIDs {owners}, daemon MainPID {main_pid}; "
+                   f"all registered items {tray_items()}")
         ok, output = self.midscene("tray-page", "desktop-session.mjs", "tray-page")
         self.check("tray_menu_settings_opens_settings_page", ok, "Midscene: Settings... opens the page in a browser")
         # The user's browser (the default profile) is the only Chrome running now; close it, so the
@@ -912,19 +990,31 @@ class Gate:
         self.check("dead_mic_notification_sent", message in notified and '"Votype"' in notified, notified[-300:])
 
     def recorder_died(self) -> None:
+        version = pipewire_version()
+        reason = SERVER_GONE.get(version)
+        self.check("recorder_died_stderr_measured_for_this_pipewire", reason is not None,
+                   f"pw-record links libpipewire {version!r}; SERVER_GONE is measured for {sorted(SERVER_GONE)}")
+        if reason is None:
+            return
+        tone = write_tone(TONE)
+
         def server_stops(audio: PrivateAudio, found: list[int]) -> None:
+            audio.play(tone)  # the Recording holds sound when its recorder dies
             audio.stop_server()
-            wait(lambda: not any(Path(f"/proc/{pid}").exists() for pid in found), 10, 0.1)
+            wait(lambda: not any(running(pid) for pid in found), 10, 0.1)  # it exits; the daemon reaps it later
 
         r, notified = self.private_mic_recording("recorder_died", "<<GATE-RECORDER-DIED>>", server_stops)
-        reason = SERVER_GONE
+        message = interrupted_message(reason)
+        row = r["rows"][-1] if r["rows"] else {}
         # Decision 8a (approved 2026-10-05): what was recorded is transcribed as usual, so the Recording
         # gets its Training data row; what it types depends on the ASR services, so it is not checked.
         self.check("recorder_death_reported_with_its_stderr",
-                   r["idle"] and "stopped while recording" in r["errors"] and reason in r["errors"]
-                   and "Recording interrupted" in r["errors"] and not r["orphans"] and len(r["rows"]) == 1,
-                   f"{r['errors'][:160]} typed={r['typed'][:40]!r} rows={len(r['rows'])}")
-        self.check("recorder_death_notification_sent", reason in notified, notified[-300:])
+                   r["idle"] and message.search(r["errors"]) is not None and not r["orphans"] and len(r["rows"]) == 1
+                   and row.get("failed_step") != "no_signal",
+                   f"want {message.pattern!r}; got {r['errors'][:240]!r} typed={r['typed'][:40]!r} "
+                   f"rows={len(r['rows'])} failed_step={row.get('failed_step')!r} orphans={r['orphans']}")
+        self.check("recorder_death_notification_sent",
+                   re.search(reason, notified) is not None and '"Votype"' in notified, notified[-300:])
 
     def paste_by_hotkey(self, step: str, focus_check: str, focus) -> dict:
         """Super+R twice into the window FOCUS activates, with Polish off and the fixture played into the
