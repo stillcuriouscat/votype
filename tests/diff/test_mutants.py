@@ -36,6 +36,7 @@ class Mutant:
     old: str
     new: str
     equivalent: bool = False  # True: must NOT be flagged
+    more: tuple = ()  # further (file, old, new) edits of the same mistake made everywhere it matters
 
 
 MUTANTS = [
@@ -50,7 +51,13 @@ MUTANTS = [
     Mutant("csv-line-ending-lf", "training_data.py", "writer = csv.writer(f)",
            'writer = csv.writer(f, lineterminator="\\n")'),
     Mutant("kitty-piece-1023-bytes", "desktop.py", "KITTY_CHUNK_BYTES = 1024", "KITTY_CHUNK_BYTES = 1023"),
-    Mutant("strip-rust-whitespace", "asr.py", "return text.strip()", f'return text.strip("{RUST_WHITESPACE}")'),
+    # Rust's trim() at every strip that decides the primary text (votype strips the ASR text twice, in asr.py and
+    # in join_texts: changing only the first changes nothing anyone can observe, as the mutation run showed)
+    Mutant("strip-rust-whitespace", "asr.py", "return text.strip()", f'return text.strip("{RUST_WHITESPACE}")',
+           more=(("pipeline.py", "for text in (text.strip() for text in texts)",
+                  f'for text in (text.strip("{RUST_WHITESPACE}") for text in texts)'),
+                 ("pipeline.py", "len(primary_text.strip()) < SHORT_TRANSCRIPT_CHARS",
+                  f'len(primary_text.strip("{RUST_WHITESPACE}")) < SHORT_TRANSCRIPT_CHARS'))),
     Mutant("lines-rust-line-breaks", "pipeline.py", "for line in text.splitlines() if line.strip())",
            'for line in text.replace("\\r\\n", "\\n").split("\\n") if line.strip())'),
     Mutant("silence-ignores-digits", "pipeline.py", "char.isalnum() for char in text", "char.isalpha() for char in text"),
@@ -95,10 +102,11 @@ def mutant_build(reference: Build, mutant: Mutant, directory) -> Build:
     assert reference.argv[-2:] == ("-m", "votype"), f"build A must be the Python package, not {reference}"
     shutil.copytree(votype_cmd.REPO_ROOT / "votype", directory / "votype",
                     ignore=shutil.ignore_patterns("__pycache__"))
-    source = directory / "votype" / mutant.file
-    text = source.read_text(encoding="utf-8")
-    assert text.count(mutant.old) == 1, f"{mutant.name}: {mutant.old!r} occurs {text.count(mutant.old)} times"
-    source.write_text(text.replace(mutant.old, mutant.new), encoding="utf-8")
+    for file, old, new in ((mutant.file, mutant.old, mutant.new), *mutant.more):
+        source = directory / "votype" / file
+        text = source.read_text(encoding="utf-8")
+        assert text.count(old) == 1, f"{mutant.name}: {old!r} occurs {text.count(old)} times in {file}"
+        source.write_text(text.replace(old, new), encoding="utf-8")
     return replace(reference, label=mutant.name, cwd=directory)
 
 
