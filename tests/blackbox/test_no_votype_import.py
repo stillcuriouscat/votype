@@ -11,7 +11,6 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
 STILL_IMPORTING = {
-    "features/conftest.py",
     "real/asr_contract.py",
     "real/long_recordings.py",
     "real/phoneme_polish.py",

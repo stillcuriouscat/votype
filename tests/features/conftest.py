@@ -3,8 +3,11 @@
 Everything runs in a private world per scenario: a temporary HOME and config root, fake
 HTTP services (on the suggested ports 8040/8050/8317/8060 where a scenario says so; the
 sandbox has its own network namespace), the real `votype setup` driven through a pty
-(tests/drivers/setup_driver.py), a real daemon (tests/thin/daemon_harness.py) and a real
+(tests/drivers/setup_driver.py), the real `votype daemon` (tests/blackbox_daemon.py) and a real
 headless Chromium driven by Playwright.
+
+Black-box: votype runs only as a process (tests/votype_cmd.py); settings.db is read and written with
+plain sqlite3 (tests/settings_db.py). The steps only daemon.feature uses are in test_daemon.py.
 """
 
 import io
@@ -13,8 +16,6 @@ import os
 import re
 import shutil
 import socket
-import subprocess
-import sys
 import threading
 import time
 import wave
@@ -28,20 +29,21 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 from pytest_bdd import given, parsers, step, then, when
 
+from tests import settings_db, votype_cmd
+from tests.blackbox_daemon import kill_process_group, start_daemon
 from tests.drivers.setup_driver import CLEAR, CTRL_C, ENTER, drive, votype_command
-from tests.thin.conftest import RecordedRequest
-from votype import daemon, settings
-from votype.config import ConfigRoot
+from tests.fake_http import RecordedRequest
+from tests.settings_page_client import page_url
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 CHROMIUM = shutil.which("chromium") or "/usr/bin/chromium"
-SUGGESTED_PORTS = {settings.PRIMARY_ASR: 8040, settings.SECONDARY_ASR: 8050,
-                   settings.POLISHING_ENDPOINT: 8317, settings.PHONEME_SERVICE: 8060}
+SUGGESTED_PORTS = {settings_db.PRIMARY_ASR: 8040, settings_db.SECONDARY_ASR: 8050,
+                   settings_db.POLISHING_ENDPOINT: 8317, settings_db.PHONEME_SERVICE: 8060}
 SUGGESTED_MODELS = ["gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"]
 KEY_FILE = ".config/cli-proxy-api/client_api_key"
 API_KEY = "feature-test-key"
 UI_TIMEOUT_MS = 15_000
-STARTUP_TIMEOUT_S = 15.0
+CLI_TIMEOUT_S = 60.0
+NO_SESSION_BUS = "unix:path=/nonexistent/votype-test-no-session-bus"
 
 # The words the scenarios use -> the prompt ids of the setup driver.
 QUESTIONS = {
@@ -59,22 +61,22 @@ QUESTIONS = {
 }
 ANSWERS = {"按回车": ENTER, "清空后回车": CLEAR, "按 Ctrl-C": CTRL_C}
 SETTINGS = {
-    "主语音识别服务": settings.PRIMARY_ASR,
-    "副语音识别服务": settings.SECONDARY_ASR,
-    "副语音识别服务开关": settings.SECONDARY_ASR_STATE,
-    "润色服务": settings.POLISHING_ENDPOINT,
-    "润色服务开关": settings.POLISH,
-    "润色模型": settings.POLISHING_MODEL,
-    "密钥文件": settings.API_KEY_FILE,
-    "音素服务": settings.PHONEME_SERVICE,
-    "音素服务开关": settings.PHONEME_SERVICE_STATE,
-    "不润色时用的语音识别": settings.SINGLE_ASR,
+    "主语音识别服务": settings_db.PRIMARY_ASR,
+    "副语音识别服务": settings_db.SECONDARY_ASR,
+    "副语音识别服务开关": settings_db.SECONDARY_ASR_STATE,
+    "润色服务": settings_db.POLISHING_ENDPOINT,
+    "润色服务开关": settings_db.POLISH,
+    "润色模型": settings_db.POLISHING_MODEL,
+    "密钥文件": settings_db.API_KEY_FILE,
+    "音素服务": settings_db.PHONEME_SERVICE,
+    "音素服务开关": settings_db.PHONEME_SERVICE_STATE,
+    "不润色时用的语音识别": settings_db.SINGLE_ASR,
 }
-VALUES = {"开": settings.ON, "关": settings.OFF,
-          "主语音识别服务": settings.PRIMARY_ASR, "副语音识别服务": settings.SECONDARY_ASR}
+VALUES = {"开": settings_db.ON, "关": settings_db.OFF,
+          "主语音识别服务": settings_db.PRIMARY_ASR, "副语音识别服务": settings_db.SECONDARY_ASR}
 SWITCHES = {"副语音识别服务": "secondary-asr-state", "润色服务": "polish", "音素服务": "phoneme-service-state"}
-SERVICE_WORDS = {"主语音识别服务": settings.PRIMARY_ASR, "副语音识别服务": settings.SECONDARY_ASR,
-                 "润色服务": settings.POLISHING_ENDPOINT, "音素服务": settings.PHONEME_SERVICE}
+SERVICE_WORDS = {"主语音识别服务": settings_db.PRIMARY_ASR, "副语音识别服务": settings_db.SECONDARY_ASR,
+                 "润色服务": settings_db.POLISHING_ENDPOINT, "音素服务": settings_db.PHONEME_SERVICE}
 
 
 # --- fake services ------------------------------------------------------------------------
@@ -194,38 +196,45 @@ def chromium(tmp_path_factory):
     browser.close()
 
 
+@pytest.fixture(autouse=True)
+def no_session_bus(monkeypatch):
+    """A session bus address nobody listens on, so a real notify-send outside a RealSession fails at once
+    instead of autolaunching a bus (as in tests/blackbox/conftest.py)."""
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
+
+
 @pytest.fixture
 def world(tmp_path, chromium):
     home = tmp_path / "home"
     home.mkdir()
     state = SimpleNamespace(
-        home=home, root=ConfigRoot(tmp_path / "root"), out_dir=tmp_path / "daemon", fakes={},
+        home=home, root=tmp_path / "root", out_dir=tmp_path / "daemon", fakes={},
         other=None, result=None, before=None, command=None, daemon=None, page_url=None,
         chromium=chromium, context=None, page=None, pending_routes=[],
     )
-    state.out_dir.mkdir()
     yield state
     for fake in list(state.fakes.values()) + ([state.other] if state.other else []):
         fake.stop()
     if state.context is not None:
         state.context.close()
     if state.daemon is not None:
-        state.daemon.terminate()
-        try:
-            state.daemon.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            state.daemon.kill()
-            state.daemon.wait(timeout=5)
+        state.daemon.stop()
+        kill_process_group(state.daemon.process)
+        state.daemon.assert_no_crash()
 
 
 def child_env(world) -> dict:
+    """What a votype process of this world gets on top of the test's environment: the world's HOME."""
     return {"HOME": str(world.home), "PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def votype_cli(world, *args) -> subprocess.CompletedProcess:
-    env = {**_base_env(), **child_env(world)}
-    return subprocess.run([sys.executable, "-m", "votype", "--root", str(world.root.path), *args],
-                          cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=60)
+def votype_env(world) -> dict:
+    return {**_base_env(), **child_env(world)}
+
+
+def votype_cli(world, *args):
+    """Run `votype --root R ARGS...` (the votype under test, tests/votype_cmd.py) to its end."""
+    return votype_cmd.run("--root", world.root, *args, env=votype_env(world), timeout=CLI_TIMEOUT_S)
 
 
 def _base_env() -> dict:
@@ -247,23 +256,30 @@ def expand(world, text: str) -> str:
     return str(world.home / text[2:]) if text.startswith("~/") else text
 
 
+def settings_file(world) -> Path:
+    return settings_db.db_path(world.root)
+
+
 def stored_rows(world) -> dict | None:
-    current = settings.load(world.root)
-    return None if current is None else current.as_rows()
+    """The raw rows of settings.db ({key: value}), None when there is no settings.db."""
+    return settings_db.read_rows(world.root)
 
 
 def remember_settings(world) -> None:
-    world.before = stored_rows(world)
+    """Remember the raw rows, with the time each was written, to compare with later."""
+    world.before = settings_db.read_rows_with_times(world.root)
 
 
-def store(world, current: settings.Settings) -> None:
-    settings.save(world.root, current)
+def store(world, rows: dict) -> None:
+    """Store these settings as votype's save does (missing switches off, single-asr primary-asr)."""
+    settings_db.write_rows(world.root, rows)
     remember_settings(world)
 
 
-def change_stored(world, **fields) -> None:
-    current = settings.load(world.root)
-    store(world, settings.Settings(**{**current.__dict__, **fields}))
+def change_stored(world, changes: dict) -> None:
+    """Change only these rows of the stored settings."""
+    settings_db.update_rows(world.root, changes)
+    remember_settings(world)
 
 
 def table_rows(datatable) -> list[list[str]]:
@@ -282,14 +298,14 @@ def is_silent_second(request: RecordedRequest) -> bool:
 
 @given("这个配置目录里还没有任何设置")
 def no_settings(world):
-    world.root.settings_db.unlink(missing_ok=True)
+    settings_file(world).unlink(missing_ok=True)
     remember_settings(world)
 
 
 @given("建议的地址上都有正常工作的服务")
 def suggested_services(world):
     for key, port in SUGGESTED_PORTS.items():
-        kind = "polishing" if key == settings.POLISHING_ENDPOINT else "asr"
+        kind = "polishing" if key == settings_db.POLISHING_ENDPOINT else "asr"
         world.fakes[key] = start_fake(kind, port, SUGGESTED_MODELS if kind == "polishing" else ())
     write_key_file(world)
 
@@ -321,38 +337,35 @@ DAMAGED_BYTES = b"this is not an SQLite database, it was damaged" * 100
 
 @given("设置库文件坏了，不是一个能读的数据库")
 def damaged_settings(world):
-    world.root.path.mkdir(parents=True, exist_ok=True)
-    world.root.settings_db.write_bytes(DAMAGED_BYTES)
+    world.root.mkdir(parents=True, exist_ok=True)
+    settings_file(world).write_bytes(DAMAGED_BYTES)
 
 
 @then("坏掉的设置库文件原样留在旁边")
 def damaged_file_kept(world):
-    kept = list(world.root.path.glob("settings.db.damaged-*"))
+    kept = list(world.root.glob("settings.db.damaged-*"))
     assert len(kept) == 1 and kept[0].read_bytes() == DAMAGED_BYTES
 
 
 @given("已经保存过这样的设置:")
 def stored_settings(world, datatable):
     rows = {SETTINGS[name]: VALUES.get(value, expand(world, value)) for name, value in table_rows(datatable)}
-    store(world, settings.from_rows(rows))
+    store(world, rows)
 
 
 @given(parsers.parse("主、副语音识别服务和润色服务都在正常工作，润色服务提供模型 {models}"))
 def running_services(world, models):
-    world.fakes[settings.PRIMARY_ASR] = start_fake("asr")
-    world.fakes[settings.SECONDARY_ASR] = start_fake("asr")
-    world.fakes[settings.POLISHING_ENDPOINT] = start_fake("polishing", models=models.split("、"))
+    world.fakes[settings_db.PRIMARY_ASR] = start_fake("asr")
+    world.fakes[settings_db.SECONDARY_ASR] = start_fake("asr")
+    world.fakes[settings_db.POLISHING_ENDPOINT] = start_fake("polishing", models=models.split("、"))
     write_key_file(world)
 
 
 @given(parsers.parse("设置里三个服务都打开，润色模型是 {model}"))
 def three_services_on(world, model):
-    store(world, settings.Settings(
-        primary_asr=world.fakes[settings.PRIMARY_ASR].url,
-        secondary_asr=world.fakes[settings.SECONDARY_ASR].url, secondary_asr_on=True,
-        polishing_endpoint=world.fakes[settings.POLISHING_ENDPOINT].url, polish_enabled=True,
-        polishing_model=model, api_key_file=str(key_file(world)),
-    ))
+    store(world, settings_db.all_on_rows(
+        world.fakes[settings_db.PRIMARY_ASR].url, world.fakes[settings_db.SECONDARY_ASR].url,
+        world.fakes[settings_db.POLISHING_ENDPOINT].url, key_file(world), model))
 
 
 @given(parsers.parse("{service}停了"))
@@ -362,22 +375,22 @@ def service_stopped(world, service):
 
 @given(parsers.parse("设置里的润色模型是 {model}"))
 def stored_model(world, model):
-    change_stored(world, polishing_model=model)
+    change_stored(world, {settings_db.POLISHING_MODEL: model})
 
 
 @given("设置里润色是关的，不润色时只用副语音识别服务")
 def polish_off_secondary(world):
-    change_stored(world, polish_enabled=False, single_asr=settings.SECONDARY_ASR)
+    change_stored(world, {settings_db.POLISH: settings_db.OFF, settings_db.SINGLE_ASR: settings_db.SECONDARY_ASR})
 
 
 @given(parsers.parse("设置里润色是关的，润色模型是 {model}"))
 def polish_off_with_model(world, model):
-    change_stored(world, polish_enabled=False, polishing_model=model)
+    change_stored(world, {settings_db.POLISH: settings_db.OFF, settings_db.POLISHING_MODEL: model})
 
 
 @given(parsers.parse("主语音识别服务报告的模型名是 {model}"))
 def primary_reports(world, model):
-    world.fakes[settings.PRIMARY_ASR].models = [model]
+    world.fakes[settings_db.PRIMARY_ASR].models = [model]
 
 
 @given(parsers.parse("浏览器读取设置时会慢 {seconds:d} 秒"))
@@ -387,7 +400,7 @@ def slow_settings_read(world, seconds):
 
 @given(parsers.parse("润色服务列出模型要 {seconds:d} 秒"))
 def slow_models(world, seconds):
-    world.fakes[settings.POLISHING_ENDPOINT].delay_s = seconds
+    world.fakes[settings_db.POLISHING_ENDPOINT].delay_s = seconds
 
 
 @given(parsers.parse("用户在命令行运行 votype settings set {key} {value}"))
@@ -398,12 +411,9 @@ def cli_set_before(world, key, value):
 
 @given("后台程序正在运行")
 def daemon_running(world):
-    argv = [sys.executable, "-m", "tests.thin.daemon_harness", "--root", str(world.root.path),
-            "--out-dir", str(world.out_dir), "--no-settings"]
-    world.daemon = subprocess.Popen(argv, cwd=REPO_ROOT, env={**_base_env(), **child_env(world)},
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    assert world.daemon.stdout.readline().strip() == "ready", world.daemon.stderr.read()
-    world.page_url = (world.out_dir / "settings_page_url").read_text()
+    """The real `votype --root R daemon --no-tray`; the page URL is what `votype settings page` prints."""
+    world.daemon = start_daemon(world.root, world.out_dir, env=votype_cmd.child_env(votype_env(world)))
+    world.page_url = page_url(world.root, env=votype_env(world))
     remember_settings(world)
 
 
@@ -413,7 +423,7 @@ def daemon_running(world):
 @when("用户运行 votype setup，并这样回答:")
 def run_setup(world, datatable):
     answers = [(QUESTIONS[question], ANSWERS.get(answer, answer)) for question, answer in table_rows(datatable)]
-    world.result = drive(votype_command(world.root.path), answers, env=child_env(world))
+    world.result = drive(votype_command(world.root), answers, env=child_env(world))
 
 
 @when(parsers.parse("用户运行 votype settings set {key} {value}"))
@@ -421,11 +431,6 @@ def run_settings_set(world, key, value):
     value = value.replace("<另一个地址>", world.other.url if world.other else "")
     value = value.replace("<没有服务的地址>", unused_port_url())
     world.command = votype_cli(world, "settings", "set", key, value)
-
-
-@when("用户按 Super+R")
-def press_hotkey(world):
-    world.command = votype_cli(world, "toggle")
 
 
 def _browser(world):
@@ -498,7 +503,7 @@ def endpoint_to_dead_port(world):
 
 @when('用户在 "ASR when Polish is off" 下拉框里选副语音识别服务')
 def choose_secondary(world):
-    world.page.select_option("#single-asr", settings.SECONDARY_ASR)
+    world.page.select_option("#single-asr", settings_db.SECONDARY_ASR)
 
 
 @when(parsers.parse('用户在 "{field}" 一栏填 {value}'))
@@ -508,7 +513,7 @@ def fill_field(world, field, value):
 
 @when('用户在 "主语音识别服务" 一栏填上正常工作的主语音识别服务地址')
 def fill_primary(world):
-    world.page.fill("#primary-asr", world.fakes[settings.PRIMARY_ASR].url)
+    world.page.fill("#primary-asr", world.fakes[settings_db.PRIMARY_ASR].url)
     world.page.press("#primary-asr", "Tab")
     expect(world.page.locator("#save")).to_be_enabled()
 
@@ -519,14 +524,15 @@ def fill_primary(world):
 @then("设置成功保存")
 def setup_saved(world):
     assert world.result.exit_code == 0, world.result.transcript
-    assert settings.load(world.root) is not None
+    assert settings_db.configured(world.root), stored_rows(world)
 
 
 @then("保存的设置是:")
 def saved_settings_are(world, datatable):
     rows = stored_rows(world)
     expected = {SETTINGS[name]: VALUES.get(value, expand(world, value)) for name, value in table_rows(datatable)}
-    assert {key: rows[key] for key in expected} == expected, world.result and world.result.transcript
+    assert rows is not None, world.result and world.result.transcript
+    assert {key: rows.get(key, "") for key in expected} == expected, world.result and world.result.transcript
 
 
 @then("问题预先填好的值是:")
@@ -549,17 +555,19 @@ def setup_failed(world, text):
 
 @then("什么设置都没有保存")
 def nothing_saved(world):
-    assert not world.root.settings_db.exists()
+    assert not settings_file(world).exists()
 
 
 @then("保存的设置和运行前一样")
 def settings_unchanged_by_setup(world):
-    assert stored_rows(world) == world.before
+    """The same rows and values (Setup saved them again, so the times are newer)."""
+    assert world.before is not None
+    assert stored_rows(world) == {key: value for key, (value, _written) in world.before.items()}
 
 
 @then("主语音识别服务收到了一段 1 秒、16 kHz 的静音录音")
 def primary_got_silence(world):
-    posts = world.fakes[settings.PRIMARY_ASR].posts()
+    posts = world.fakes[settings_db.PRIMARY_ASR].posts()
     assert [r.path for r in posts] == ["/v1/audio/transcriptions"] and is_silent_second(posts[0])
 
 
@@ -571,7 +579,7 @@ def other_got_silence(world):
 
 @then("润色服务没有收到任何生成文字的请求")
 def no_generation(world):
-    assert world.fakes[settings.POLISHING_ENDPOINT].posts() == []
+    assert world.fakes[settings_db.POLISHING_ENDPOINT].posts() == []
 
 
 # --- Then: CLI and daemon -------------------------------------------------------------------------
@@ -590,7 +598,9 @@ def command_failed(world, text):
 
 @then("设置库没有变化")
 def settings_unchanged(world):
-    assert stored_rows(world) == world.before
+    """Not one row added, removed, changed or written again."""
+    assert world.before is not None
+    assert settings_db.read_rows_with_times(world.root) == world.before
 
 
 @step(parsers.parse('命令 votype settings show 显示 "{line}"'))
@@ -606,24 +616,6 @@ def status_shows(world, line):
     assert line in result.stdout.splitlines(), result.stdout + result.stderr
 
 
-@then(parsers.parse('用户收到一条通知 "{message}"'))
-def one_notification(world, message):
-    lines = (world.out_dir / "notified.jsonl").read_text(encoding="utf-8").splitlines()
-    assert [json.loads(line)["message"] for line in lines] == [message]
-
-
-@then("没有开始录音，也没有留下录音文件")
-def nothing_recorded(world):
-    assert world.command.returncode != 0
-    assert daemon.send_command(world.root.path, "status")["recorder_pid"] is None
-    assert list(world.root.path.glob("*.wav")) == []
-
-
-@then("后台程序的状态仍然是空闲")
-def still_idle(world):
-    assert daemon.send_command(world.root.path, "status")["status"] == "idle"
-
-
 # --- Then: the settings page ----------------------------------------------------------------------
 
 
@@ -636,13 +628,19 @@ def form_rows(page) -> dict:
             rows[id] = document.getElementById(id).checked ? "on" : "off";
         rows["polishing-model"] = document.getElementById("polishing-model").value;
         rows["single-asr"] = document.getElementById("single-asr").value;
+        for (const id of ["asr-timeout-s", "asr-timeout-s-per-audio-s", "polish-timeout-s", "long-polish-base-s",
+                          "long-polish-s-per-char"])
+            rows[id] = document.getElementById(id).value;
         return rows;
     }""")
 
 
 @then("网页上显示的设置和设置库里的一模一样")
 def page_matches_db(world):
-    assert form_rows(world.page) == stored_rows(world)
+    """Every setting (the timeouts too) shows its raw row; a setting with no row shows empty."""
+    rows = stored_rows(world)
+    assert rows is not None and set(rows) <= set(settings_db.KEYS), rows
+    assert form_rows(world.page) == {key: rows.get(key, "") for key in settings_db.KEYS}
 
 
 @then("超时的格子都是空的，灰字写着:")
@@ -654,7 +652,7 @@ def timeout_placeholders(world, datatable):
 
 @then("网页上显示三个服务的地址，开关都是打开的")
 def page_shows_urls(world):
-    for key in (settings.PRIMARY_ASR, settings.SECONDARY_ASR, settings.POLISHING_ENDPOINT):
+    for key in (settings_db.PRIMARY_ASR, settings_db.SECONDARY_ASR, settings_db.POLISHING_ENDPOINT):
         expect(world.page.locator(f"#{key}")).to_have_value(world.fakes[key].url)
     expect(world.page.locator("#secondary-asr-state")).to_be_checked()
     expect(world.page.locator("#polish")).to_be_checked()
@@ -693,7 +691,7 @@ def no_model_selected(world):
 def refused(world):
     assert world.response.status == 403
     assert "Votype Settings" not in world.page.content()
-    assert world.fakes[settings.PRIMARY_ASR].url not in world.page.content()
+    assert world.fakes[settings_db.PRIMARY_ASR].url not in world.page.content()
 
 
 @then('"Save" 按钮是灰的，点不了')
@@ -718,7 +716,7 @@ def switch_is_off(world, service):
 
 @then('"ASR when Polish is off" 下拉框选中的是副语音识别服务')
 def secondary_selected(world):
-    expect(world.page.locator("#single-asr")).to_have_value(settings.SECONDARY_ASR)
+    expect(world.page.locator("#single-asr")).to_have_value(settings_db.SECONDARY_ASR)
 
 
 @then(parsers.parse("润色模型下拉框是灰的，里面仍然列着 {model}"))
@@ -730,7 +728,7 @@ def model_list_greyed(world, model):
 
 @then('"ASR when Polish is off" 下拉框里的选项是:')
 def single_asr_options(world, datatable):
-    secondary_url = world.fakes[settings.SECONDARY_ASR].url
+    secondary_url = world.fakes[settings_db.SECONDARY_ASR].url
     expected = [row[0].replace("<副语音识别服务地址>", secondary_url) for row in table_rows(datatable)]
     texts = world.page.locator("#single-asr option").all_inner_texts()
     assert texts == expected
