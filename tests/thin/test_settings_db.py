@@ -6,8 +6,8 @@ sqlite3 (tests/settings_db.py). The save paths check every service that is on, s
 test the services that are on are fakes that pass their checks.
 """
 
-import ast
 import os
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -18,10 +18,10 @@ import pytest
 
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
+from tests.fake_http import LONG_PRIMARY, asr_reply, openai_endpoint
+from tests.real_session import tone_wav, wait_for
 from tests.settings_page_client import settings_page
-from tests.fake_http import asr_reply, openai_endpoint
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
 # Every setting but the timeouts (no rows: their defaults), with service addresses nobody answers (only for
 # states no save checks). As stored rows: {key: value} of the rows that exist.
@@ -97,28 +97,100 @@ def test_nothing_is_configured_without_a_database(root):
     assert not root.exists()
 
 
-def code_strings(path: Path) -> list[str]:
-    """The string values a module uses: every string constant except docstrings (notes may name a model)."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    docstrings = {id(node.body[0].value) for node in ast.walk(tree)
-                  if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                  and node.body and isinstance(node.body[0], ast.Expr)
-                  and isinstance(node.body[0].value, ast.Constant)}
-    return [node.value for node in ast.walk(tree)
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings]
+# The addresses `votype setup` suggests (prompts only, never a fallback; tests/features/conftest.py).
+SUGGESTED_PORTS = (8040, 8050, 8060, 8317)
+URL_KEYS = ("primary-asr", "secondary-asr", "polishing-endpoint", "phoneme-service")
+# Every command that ends by itself and needs no terminal (setup is left out: it suggests the addresses).
+COMMANDS = (("--version",), ("--help",), ("status",), ("settings", "show"), ("settings", "asr"),
+            ("settings", "models"), ("settings", "page"), ("settings", "set", "polish", "on"),
+            ("settings", "set", "secondary-asr-state", "on"), ("settings", "set", "phoneme-service-state", "on"),
+            ("start",), ("stop",), ("kill",))
 
 
-def test_the_code_holds_no_service_address():
-    """Settings live only in settings.db: no value in the package names a service port, model or key file.
+class Listener:
+    """A TCP listener on 127.0.0.1:port that accepts and counts every connection (it never answers)."""
 
-    Unchanged (it reads the Python source, not a build): it cannot be ported to a black-box test; the
-    replacement waits for the user's decision (local/rust-port/test-mapping.md, Q6).
-    """
-    strings = [text for path in (REPO_ROOT / "votype").glob("*.py")
-               if path.name != "setup.py"  # Setup's suggestions are prompts, never fallbacks
-               for text in code_strings(path)]
-    for needle in ("8040", "8050", "8060", "8317", "gpt-5", "client_api_key"):
-        assert not [text for text in strings if needle in text], needle
+    def __init__(self, port: int):
+        self.port = port
+        self.connections: list[tuple] = []
+        self.socket = socket.create_server(("127.0.0.1", port))
+        self.socket.settimeout(0.2)
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    def _accept(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                connection, peer = self.socket.accept()
+            except (TimeoutError, OSError):
+                continue
+            self.connections.append(peer)
+            connection.close()
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.thread.join(timeout=5)
+        self.socket.close()
+
+
+@pytest.fixture
+def suggested_ports():
+    """Listeners on the four addresses `votype setup` suggests; each first proves it sees a connection."""
+    listeners = [Listener(port) for port in SUGGESTED_PORTS]
+    for listener in listeners:
+        socket.create_connection(("127.0.0.1", listener.port), timeout=5).close()
+        wait_for(lambda: len(listener.connections) == 1, timeout_s=5)  # noqa: B023 - called at once
+        listener.connections.clear()
+    yield listeners
+    for listener in listeners:
+        listener.close()
+
+
+@pytest.mark.xdist_group("suggested-ports")  # the Setup scenarios run fake services on these ports too
+def test_no_command_contacts_or_names_the_addresses_setup_suggests(root, real_desktop, daemons, fake_service,
+                                                                  suggested_ports, tmp_path):
+    """Settings live only in settings.db (R6): no built-in default address. On an empty root and on a root
+    with only a primary ASR service, every command, the daemon with one dictation and its settings page
+    neither contact the four addresses `votype setup` suggests nor name them (a default would show as a
+    connection or in the output)."""
+    recording = tone_wav(tmp_path / "tone.wav", 0.5, amplitude=3000)
+    primary = fake_service(asr_reply(LONG_PRIMARY))
+    outputs = []
+
+    def run_all(env) -> None:
+        for command in (*COMMANDS, ("transcribe", recording)):
+            result = votype_cmd.run("--root", root, *command, env=env, timeout=60)
+            outputs.append(result.stdout + result.stderr)
+        daemon = daemons(root, env=env)
+        page = settings_page(daemon)
+        status, _headers, html = page.request("GET", f"/?token={page.token}", token=False)
+        assert status == 200
+        outputs.append(html.decode("utf-8", errors="replace") + repr(page.settings()))
+        for _ in range(2):
+            outputs.append(votype_cmd.run("--root", root, "toggle", env=env).stdout)
+            if daemon.status() == "recording":
+                real_desktop.play(recording)
+        daemon.wait_status("idle", timeout_s=30)
+        assert daemon.stop() == 0
+        outputs.append(daemon.stdout() + daemon.stderr() + daemon.errors_log())
+
+    run_all(real_desktop.env)  # the empty root
+    configured = votype_cmd.run("--root", root, "settings", "set", "primary-asr", primary.base_url,
+                                env=real_desktop.env)
+    assert configured.returncode == 0, configured.stderr
+    rows = settings_db.read_rows(root)  # minimal: one service, nothing else with an address
+    assert rows["primary-asr"] == primary.base_url and not [key for key in URL_KEYS if key != "primary-asr"
+                                                             and rows.get(key)], rows
+    run_all(real_desktop.env)
+
+    assert primary.requests  # control: the commands did reach the configured service
+    assert [(listener.port, listener.connections) for listener in suggested_ports] == [
+        (port, []) for port in SUGGESTED_PORTS]
+    notified = real_desktop.notifications_before_barrier()
+    assert any("not set up" in n.body.lower() for n in notified), notified  # control: the empty root's toggle
+    shown = "\n".join(outputs + [f"{n.summary}\n{n.body}" for n in notified])
+    assert not [port for port in SUGGESTED_PORTS if f":{port}" in shown], shown
 
 
 def test_a_database_without_the_primary_asr_url_is_not_configured(root):
