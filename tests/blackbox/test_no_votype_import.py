@@ -30,7 +30,6 @@ STILL_IMPORTING = {
     "thin/test_hotkey.py",
     "thin/test_kitty_chunks.py",
     "thin/test_long_recordings.py",
-    "thin/test_no_signal.py",
     "thin/test_package.py",
     "thin/test_paste_typing.py",
     "thin/test_phoneme_polish.py",
