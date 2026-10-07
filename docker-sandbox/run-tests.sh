@@ -54,7 +54,9 @@ fi
 
 # The votype the black-box tests run (tests/votype_cmd.py): by default the package under the system Python,
 # as the .deb runs it (python3-gi, so also with its tray).
+# /tmp is noexec: an extracted .deb runs from a second tmpfs that allows exec (tests/thin/test_package.py).
 sandbox_run "$image" \
+    --tmpfs /exec:rw,exec,nosuid,nodev,size=64m,mode=1777 --env VOTYPE_TEST_EXEC_DIR=/exec \
     --volume "$git_files":/git-files:ro --env VOTYPE_GIT_FILES=/git-files \
     --env VOTYPE_EXPECTED_VERSION="$expected_version" \
     --env VOTYPE_CMD="${VOTYPE_CMD:-/usr/bin/python3 -m votype}" -- \

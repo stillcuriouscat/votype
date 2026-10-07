@@ -4,7 +4,8 @@
 # (~/.config/voice-input, ~/.local/share/voice-input, the running daemon/socket):
 #   - non-root user, read-only root filesystem, source mounted read-only
 #   - no network (loopback only), all capabilities dropped, no-new-privileges
-#   - no host home/config mounts; the only writable path is a tmpfs at /tmp
+#   - no host home/config mounts; the only writable path is a tmpfs at /tmp (noexec; run-tests.sh adds
+#     a second tmpfs, /exec, where the tests run an extracted .deb)
 #   - an init process (--init) reaps orphaned children, so zombies never fill the process limit
 
 SANDBOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
