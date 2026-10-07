@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Protocol
+from typing import NoReturn, Protocol
 
 from votype import __version__, pipeline, recordings, settings
 from votype.config import DEFAULT_CONFIG_ROOT, PACKAGE_DIR, ConfigRoot
@@ -666,3 +666,17 @@ def serve(listener: socket.socket, core: Daemon, main_loop: Callable[[], None]) 
         core.shutdown()
         listener.close()
     return 0
+
+
+def exit_at_once(code: int) -> NoReturn:
+    """End the daemon process now; call it after serve() stopped the recorder and released the socket.
+
+    A stop drops the Recording being processed: its pipeline thread and the ASR and Polish requests in
+    flight are abandoned, never awaited, so nothing is typed and no Training data row is written for it.
+    A normal interpreter exit would wait for them: it joins the pipeline's ThreadPoolExecutor workers
+    (concurrent.futures does so at exit), up to the ASR timeout. Only the log and the output are flushed.
+    """
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
