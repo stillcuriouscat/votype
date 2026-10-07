@@ -150,6 +150,37 @@ class RealSession:
     def notifications(self) -> list[Notification]:
         return parse_notifications(self.notify_log.read_text(encoding="utf-8", errors="replace"))
 
+    # --- the audio stack, for recorder faults ---------------------------------------------------
+    def audio_process(self, name: str) -> subprocess.Popen:
+        """The running process this session started as `name` (pipewire, wireplumber, pw-loopback)."""
+        running = [p for p in self.processes if Path(p.args[0]).name == name and p.poll() is None]
+        assert running, f"no {name} is running in this session"
+        return running[-1]
+
+    def signal_audio_server(self, signum: int) -> None:
+        """Send a signal to PipeWire (SIGSTOP freezes it, SIGCONT thaws it, SIGKILL crashes it)."""
+        server = self.audio_process("pipewire")
+        os.kill(server.pid, signum)
+        if signum == signal.SIGKILL:
+            server.wait(timeout=10)
+
+    def unplug_microphone(self) -> None:
+        """Stop the virtual microphone (pw-loopback); returns once PipeWire has no default source any more."""
+        stop_process_group(self.audio_process("pw-loopback"))
+        wait_for(lambda: subprocess.run(["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"], env=self.env,
+                                        capture_output=True, timeout=5).returncode != 0)
+
+    def restart_audio(self) -> None:
+        """After PipeWire was killed: stop what is left of the audio stack and start it again (PipeWire,
+        WirePlumber, the virtual microphone as the default source)."""
+        for name in ("pw-loopback", "wireplumber", "pipewire"):
+            for process in [p for p in self.processes if Path(p.args[0]).name == name and p.poll() is None]:
+                stop_process_group(process)
+        runtime = Path(self.env["XDG_RUNTIME_DIR"])
+        for stale in runtime.glob("pipewire-0*"):  # the killed server's socket and lock
+            stale.unlink()
+        _start_audio(self)
+
 
 def session_env(home: Path) -> dict:
     runtime = home / "run"
