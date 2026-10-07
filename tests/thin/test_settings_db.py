@@ -22,15 +22,16 @@ from tests.thin.conftest import asr_reply, openai_endpoint
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
-# Every setting, with service addresses nobody answers (only for states no save checks).
-FULL = settings_db.full_rows({
+# Every setting but the timeouts (no rows: their defaults), with service addresses nobody answers (only for
+# states no save checks). As stored rows: {key: value} of the rows that exist.
+FULL = {key: value for key, value in settings_db.full_rows({
     "primary-asr": "http://10.0.0.1:8040/v1",
     "secondary-asr": "http://10.0.0.2:8050/v1", "secondary-asr-state": "on",
     "polishing-endpoint": "http://10.0.0.3:8317/v1", "polish": "on",
     "polishing-model": "gpt-x", "api-key-file": "/keys/client_api_key",
     "phoneme-service": "http://10.0.0.4:8060/v1", "phoneme-service-state": "off",
     "single-asr": "primary-asr",
-})
+}).items() if value}
 
 
 @pytest.fixture
