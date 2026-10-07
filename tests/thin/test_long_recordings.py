@@ -12,6 +12,10 @@ with HTTP 413 (before pieces existed, every Recording over 5 minutes was rejecte
 nothing was typed). The synthetic Recordings are "sentences" (square-wave bursts) separated by quiet
 pauses. Each sentence encodes its number in its waveform, so a fake ASR service can say which
 sentences a piece holds, in order, and whether a cut split one of them (it touches the piece's edge).
+
+Black-box: `votype transcribe` runs as a process (tests/votype_cmd.py) inside a RealSession, so failures
+reach dunst through the real notify-send and are read back from the session bus. The retry delays are
+the real ones (1 + 2 + 4 s); short timeouts are settings rows.
 """
 
 import array
@@ -26,9 +30,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.thin.conftest import SAMPLE_RATE, all_on, store, store_services
-from votype import asr, chinese, cli, pipeline, polish, settings
-from votype.config import ConfigRoot
+from tests import settings_db, votype_cmd
+from tests.thin.conftest import SAMPLE_RATE
 
 PIECE_MAX_S = 290.0
 SERVICE_LIMIT_S = 300.0  # sensevoice.service --max-audio-seconds 300
@@ -40,6 +43,16 @@ SPLIT_MARK = "<split>"
 HALLUCINATION = "謝謝觀看"  # what Whisper says in a pause
 SPAN = re.compile(r"(?:(\d+):)?(\d+):(\d\d)-(?:(\d+):)?(\d+):(\d\d)")
 SHORT_TIMEOUT_S = 1.0
+# votype runs with the real retry delays (1 + 2 + 4 s per piece that fails): the default 30 s limit of a run
+# is too short on a busy host.
+ONE_PIECE_RETRIES_RUN_S = 60.0  # one piece retried (+7 s)
+TWO_PIECES_RETRIES_RUN_S = 90.0  # two pieces retried (+14 s)
+HOUR_RUN_S = 120.0  # the 60 minute Recording
+
+
+def run_limit(run_s: float):
+    """pytest's own limit for a test whose votype run may take `run_s`."""
+    return pytest.mark.timeout(run_s + 60)
 
 
 def sentence_text(k: int) -> str:
@@ -48,11 +61,6 @@ def sentence_text(k: int) -> str:
 
 def secondary_text(k: int) -> str:
     return f"sentence {k}."
-
-
-@pytest.fixture(autouse=True)
-def no_retry_delay(monkeypatch):
-    monkeypatch.setattr(pipeline, "PIECE_RETRY_DELAYS_S", (0.0, 0.0, 0.0), raising=False)  # absent before retries
 
 
 # --- synthetic Recordings -------------------------------------------------------
@@ -248,14 +256,36 @@ def services(fake_service):
     return start
 
 
-def run_cli(recording, config_root, api_key_file, primary, secondary, polishing) -> int:
-    store_services(config_root, primary[1].base_url, secondary[1].base_url, polishing[1].base_url, api_key_file)
-    return cli.main([
-        "--root", str(config_root), "transcribe", str(recording),
-        "--primary-asr", primary[1].base_url, "--secondary-asr", secondary[1].base_url,
-        "--polishing-endpoint", polishing[1].base_url, "--polishing-model", "test-model",
-        "--api-key-file", str(api_key_file),
-    ])
+@pytest.fixture
+def session(real_desktop):
+    return real_desktop
+
+
+def setting_rows(**named: str) -> dict[str, str]:
+    """{"asr-timeout-s": "1.0"} from asr_timeout_s="1.0"."""
+    return {name.replace("_", "-"): value for name, value in named.items()}
+
+
+@pytest.fixture
+def run_cli(session, config_root, api_key_file):
+    """Factory: run_cli(recording, primary, secondary, polishing, timeout=30, flags=True, **rows) ->
+    CompletedProcess of `votype transcribe` in the RealSession.
+
+    The three services are stored as on, with `rows` (e.g. asr_timeout_s="1.0") on top; with flags they
+    are also given on the command line, else the stored Settings alone apply."""
+
+    def run(recording, primary, secondary, polishing, timeout=votype_cmd.DEFAULT_TIMEOUT_S, flags=True,
+            **rows: str):
+        settings_db.write_rows(config_root, settings_db.all_on_rows(
+            primary[1].base_url, secondary[1].base_url, polishing[1].base_url, api_key_file))
+        settings_db.update_rows(config_root, setting_rows(**rows))
+        flag_args = ["--primary-asr", primary[1].base_url, "--secondary-asr", secondary[1].base_url,
+                     "--polishing-endpoint", polishing[1].base_url, "--polishing-model", "test-model",
+                     "--api-key-file", api_key_file] if flags else []
+        return votype_cmd.run("--root", config_root, "transcribe", recording, *flag_args, env=session.env,
+                              timeout=timeout)
+
+    return run
 
 
 def numbers_in(text: str) -> list[int]:
@@ -286,18 +316,29 @@ def whole(numbers) -> str:
     return "".join(sentence_text(k) for k in numbers)
 
 
+def bodies(session) -> list[str]:
+    """The bodies of every notification sent so far (read after a barrier notification)."""
+    return [notification.body for notification in session.notifications_before_barrier()]
+
+
+def assert_nothing_reported(session, config_root) -> None:
+    """No notification on the session bus and no errors.log."""
+    assert session.notifications_before_barrier() == []
+    assert not (config_root / "errors.log").exists()
+
+
 # --- cutting at pauses, order, one Polish request -----------------------------------
 
-def test_long_recording_is_typed_in_full_with_one_polish_request(services, long_recording, config_root,
-                                                                 api_key_file, notifications, capsys):
+def test_long_recording_is_typed_in_full_with_one_polish_request(session, services, long_recording, run_cli,
+                                                                 config_root):
     recording = long_recording(sentences(60))  # 60 x 5.6 s + 1 s = 337 s: over the 300 s service limit
     primary, secondary, polishing = services()
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing)
 
-    typed = capsys.readouterr().out
-    assert typed == f"【{whole(range(60))}】\n"  # SPLIT_MARK absent: every cut fell in a pause
-    assert notifications == []
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(60))}】\n"  # SPLIT_MARK absent: every cut fell in a pause
+    assert_nothing_reported(session, config_root)
     for fake in (primary[0], secondary[0]):
         assert len(fake.durations) == 2
         assert all(d <= PIECE_MAX_S for d in fake.durations)
@@ -305,23 +346,22 @@ def test_long_recording_is_typed_in_full_with_one_polish_request(services, long_
     assert len(polishing[1].requests) == 1
 
 
-def test_the_polish_request_holds_the_whole_joined_transcript(services, long_recording, config_root,
-                                                              api_key_file, capsys):
+def test_the_polish_request_holds_the_whole_joined_transcript(services, long_recording, run_cli):
     recording = long_recording(sentences(110))  # 617 s: 3 pieces
     primary, secondary, polishing = services()
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    assert run_cli(recording, primary, secondary, polishing).returncode == 0
 
     (request,) = polishing[1].requests
     assert user_message(request) == (f"Chinese ASR: {whole(range(110))}\n"
                                      f"English ASR: {' '.join(secondary_text(k) for k in range(110))}")
 
 
-def test_recording_of_290_s_or_less_is_sent_whole(services, long_recording, config_root, api_key_file, capsys):
+def test_recording_of_290_s_or_less_is_sent_whole(services, long_recording, run_cli):
     recording = long_recording(sentences(50, speech_s=5.0, pause_s=0.76))  # 289 s
     primary, secondary, polishing = services()
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    assert run_cli(recording, primary, secondary, polishing).returncode == 0
 
     for service in (primary[1], secondary[1]):
         assert len(service.requests) == 1
@@ -329,37 +369,38 @@ def test_recording_of_290_s_or_less_is_sent_whole(services, long_recording, conf
     assert len(polishing[1].requests) == 1
 
 
-def test_a_recording_of_one_piece_is_not_retried(services, long_recording, config_root, api_key_file,
-                                                 notifications, capsys):
+def test_a_recording_of_one_piece_is_not_retried(session, services, long_recording, run_cli):
     recording = long_recording(sentences(10))  # 57 s
     primary, secondary, polishing = services(primary=FakeAsr(fail_first={3: 1}))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 1
+    result = run_cli(recording, primary, secondary, polishing)  # run() fails on a Traceback
 
+    assert result.returncode == 1
     assert len(primary[1].requests) == 1
-    assert capsys.readouterr().out == ""
-    assert len(notifications) == 1 and "piece hiccup" in notifications[0][1]
-    assert "pieces" not in notifications[0][1]  # reported exactly as before pieces existed
+    assert result.stdout == ""
+    reported = bodies(session)
+    assert len(reported) == 1 and "piece hiccup" in reported[0]
+    assert "pieces" not in reported[0]  # reported exactly as before pieces existed
 
 
-def test_cut_lands_in_the_only_pause(services, long_recording, config_root, api_key_file, capsys):
+def test_cut_lands_in_the_only_pause(services, long_recording, run_cli):
     parts = [("speech", 0, 269.5), ("pause", 0.6), ("speech", 1, 40.0)]  # the pause is at 270.0-270.6 s
     recording = long_recording(parts)
     primary, secondary, polishing = services()
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing)
 
+    assert result.returncode == 0
     first, _second = sorted(primary[0].durations, reverse=True)
     assert 270.0 <= first <= 270.6
-    assert capsys.readouterr().out.strip() == f"【{sentence_text(0)}{sentence_text(1)}】"
+    assert result.stdout.strip() == f"【{sentence_text(0)}{sentence_text(1)}】"
 
 
-def test_speech_without_any_pause_is_still_cut_into_pieces_of_at_most_290_s(services, long_recording,
-                                                                           config_root, api_key_file, capsys):
+def test_speech_without_any_pause_is_still_cut_into_pieces_of_at_most_290_s(services, long_recording, run_cli):
     recording = long_recording([("speech", 0, 600.0)])
     primary, secondary, polishing = services()
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    assert run_cli(recording, primary, secondary, polishing).returncode == 0
 
     assert len(primary[0].durations) == 3
     assert all(d <= PIECE_MAX_S for d in primary[0].durations)
@@ -367,7 +408,7 @@ def test_speech_without_any_pause_is_still_cut_into_pieces_of_at_most_290_s(serv
 
 
 def test_texts_are_joined_in_recording_order_when_later_pieces_answer_first(fake_service, long_recording,
-                                                                            config_root, api_key_file, capsys):
+                                                                            run_cli):
     class EarlyPiecesSlow(FakeAsr):
         def __call__(self, request):
             _duration, found = decode(wav_of(request))
@@ -378,43 +419,44 @@ def test_texts_are_joined_in_recording_order_when_later_pieces_answer_first(fake
     fakes = [EarlyPiecesSlow(), EarlyPiecesSlow(text=secondary_text, separator=" "), FakePolish()]
     primary, secondary, polishing = [(fake, fake_service(fake)) for fake in fakes]
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing)
 
-    assert numbers_in(capsys.readouterr().out) == list(range(110))
+    assert result.returncode == 0
+    assert numbers_in(result.stdout) == list(range(110))
 
 
-def test_english_words_at_a_cut_are_kept_apart(services, long_recording, config_root, api_key_file, capsys):
+def test_english_words_at_a_cut_are_kept_apart(services, long_recording, run_cli, config_root):
     recording = long_recording(sentences(60))  # 2 pieces
     primary, secondary, polishing = services(primary=FakeAsr(text=lambda k: f"word{k}"))
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(recording, primary, secondary, polishing)
 
     assert re.search(r"word\d+ word\d+", records(config_root)[0]["primary_asr"])  # a space at the cut
 
 
-def test_one_hour_recording_is_typed_in_full(services, long_recording, config_root, api_key_file,
-                                             notifications, capsys):
+@run_limit(HOUR_RUN_S)
+def test_one_hour_recording_is_typed_in_full(session, services, long_recording, run_cli, config_root):
     recording = long_recording(sentences(640))  # 640 x 5.6 s + 1 s = 3585 s, just under 60 minutes
     primary, secondary, polishing = services()
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, timeout=HOUR_RUN_S)
 
-    assert capsys.readouterr().out == f"【{whole(range(640))}】\n"
-    assert notifications == []
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(640))}】\n"  # one line of about 17 000 characters
+    assert_nothing_reported(session, config_root)
     assert len(primary[0].durations) >= 13
     assert all(d <= PIECE_MAX_S for d in primary[0].durations)
     assert len(polishing[1].requests) == 1
     assert len(records(config_root)) == 1
 
 
-def test_one_piece_in_flight_per_asr_service_both_services_at_once(services, long_recording, config_root,
-                                                                    api_key_file, capsys):
+def test_one_piece_in_flight_per_asr_service_both_services_at_once(services, long_recording, run_cli):
     total = InFlight()
     recording = long_recording(sentences(110))  # 3 pieces
     primary, secondary, polishing = services(FakeAsr(delay_s=0.2, total=total),
                                              secondary_asr(delay_s=0.2, total=total))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    assert run_cli(recording, primary, secondary, polishing).returncode == 0
 
     assert primary[0].in_flight.max == 1  # a second ~5 minute piece in flight only doubles each request
     assert secondary[0].in_flight.max == 1
@@ -423,217 +465,232 @@ def test_one_piece_in_flight_per_asr_service_both_services_at_once(services, lon
 
 # --- retries and failures -------------------------------------------------------------
 
-def test_a_failed_piece_request_is_retried_until_it_succeeds(services, long_recording, config_root,
-                                                             api_key_file, notifications, capsys):
+@run_limit(ONE_PIECE_RETRIES_RUN_S)
+def test_a_failed_piece_request_is_retried_until_it_succeeds(session, services, long_recording, run_cli,
+                                                             config_root):
     recording = long_recording(sentences(110))  # 3 pieces
     primary, secondary, polishing = services(primary=FakeAsr(fail_first={60: TRIES_PER_PIECE - 1}),
                                              secondary=secondary_asr(fail_first={5: 2}))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, timeout=ONE_PIECE_RETRIES_RUN_S)
 
-    assert capsys.readouterr().out == f"【{whole(range(110))}】\n"
-    assert notifications == []
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(110))}】\n"
+    assert_nothing_reported(session, config_root)
     assert primary[0].tries_of(60) == TRIES_PER_PIECE
     assert secondary[0].tries_of(5) == 3
     assert len(primary[1].requests) == 3 + TRIES_PER_PIECE - 1
 
 
-def test_primary_failing_for_one_piece_after_its_retries(services, long_recording, config_root, api_key_file,
-                                                         notifications, capsys):
+@run_limit(ONE_PIECE_RETRIES_RUN_S)
+def test_primary_failing_for_one_piece_after_its_retries(session, services, long_recording, run_cli, config_root):
     parts = sentences(110)  # 617 s: 3 pieces
     recording = long_recording(parts)
     primary, secondary, polishing = services(primary=FakeAsr(fail_for={60}))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, timeout=ONE_PIECE_RETRIES_RUN_S)
 
+    assert result.returncode == 0
     assert primary[0].tries_of(60) == TRIES_PER_PIECE
-    assert len(notifications) == 1
-    message = notifications[0][1]
+    reported = bodies(session)
+    assert len(reported) == 1
+    message = reported[0]
     assert "primary ASR service failed for 1 of 3 pieces (each tried 4 times)" in message
     assert "piece boom" in message and "Their text is missing; typing the other pieces." in message
     (start, end), = spans(message)
     assert start <= sentence_start_s(parts, 60) < end  # names the failed piece's time range
     assert (config_root / "errors.log").read_text(encoding="utf-8").count("piece boom") == 1
-    numbers = numbers_in(capsys.readouterr().out)
+    numbers = numbers_in(result.stdout)
     assert 60 not in numbers and numbers == sorted(numbers) and numbers[0] == 0 and numbers[-1] == 109
     assert len(polishing[1].requests) == 1
     assert records(config_root)[0]["failed_step"] == "primary_asr_pieces"
 
 
-def test_primary_failing_for_every_piece_types_nothing(services, long_recording, config_root, api_key_file,
-                                                       notifications, capsys):
+@run_limit(TWO_PIECES_RETRIES_RUN_S)
+def test_primary_failing_for_every_piece_types_nothing(session, services, long_recording, run_cli, config_root):
     recording = long_recording(sentences(60))  # 2 pieces
     primary, secondary, polishing = services(primary=FakeAsr(fail_for=set(range(60))))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 1
+    result = run_cli(recording, primary, secondary, polishing, timeout=TWO_PIECES_RETRIES_RUN_S)  # no Traceback
 
-    assert capsys.readouterr().out == ""
+    assert result.returncode == 1
+    assert result.stdout == ""
     assert len(primary[1].requests) == 2 * TRIES_PER_PIECE
     assert polishing[1].requests == []
-    assert len(notifications) == 1
-    assert "failed for 2 of 2 pieces (each tried 4 times): HTTP 500" in notifications[0][1]
-    assert "(all pieces)" in notifications[0][1] and "Nothing was typed." in notifications[0][1]
+    reported = bodies(session)
+    assert len(reported) == 1
+    assert "failed for 2 of 2 pieces (each tried 4 times): HTTP 500" in reported[0]
+    assert "(all pieces)" in reported[0] and "Nothing was typed." in reported[0]
     assert records(config_root)[0]["failed_step"] == "primary_asr"
 
 
-def test_primary_timing_out_for_one_piece(services, long_recording, config_root, api_key_file, notifications,
-                                          capsys, monkeypatch):
-    monkeypatch.setattr(asr, "ASR_TIMEOUT_S", SHORT_TIMEOUT_S)
-    monkeypatch.setattr(asr, "ASR_TIMEOUT_S_PER_AUDIO_S", 0.0, raising=False)
+@run_limit(ONE_PIECE_RETRIES_RUN_S)
+def test_primary_timing_out_for_one_piece(session, services, long_recording, run_cli):
     parts = sentences(60)  # 2 pieces
     recording = long_recording(parts)
     primary, secondary, polishing = services(primary=FakeAsr(slow_for={2}))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, timeout=ONE_PIECE_RETRIES_RUN_S,
+                     asr_timeout_s=f"{SHORT_TIMEOUT_S}", asr_timeout_s_per_audio_s="0")
 
+    assert result.returncode == 0
     assert primary[0].tries_of(2) == TRIES_PER_PIECE
-    assert len(notifications) == 1
-    message = notifications[0][1]
+    reported = bodies(session)
+    assert len(reported) == 1
+    message = reported[0]
     assert f"no response within {SHORT_TIMEOUT_S:g} s" in message
     (start, end), = spans(message)
     assert start <= sentence_start_s(parts, 2) < end
-    numbers = numbers_in(capsys.readouterr().out)
+    numbers = numbers_in(result.stdout)
     assert numbers and 2 not in numbers and numbers[-1] == 59
 
 
-def test_secondary_failing_for_one_piece_polishes_without_its_secondary_text(
-        services, long_recording, config_root, api_key_file, notifications, capsys):
+@run_limit(ONE_PIECE_RETRIES_RUN_S)
+def test_secondary_failing_for_one_piece_polishes_without_its_secondary_text(session, services, long_recording,
+                                                                             run_cli):
     recording = long_recording(sentences(60))  # 2 pieces
     primary, secondary, polishing = services(secondary=secondary_asr(fail_for={55}))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, timeout=ONE_PIECE_RETRIES_RUN_S)
 
-    assert capsys.readouterr().out == f"【{whole(range(60))}】\n"
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(60))}】\n"
     (request,) = polishing[1].requests
     english = user_message(request).split("\n")[1]
     assert english.startswith("English ASR: sentence 0.") and secondary_text(55) not in english
-    assert len(notifications) == 1
-    assert "secondary ASR service failed for 1 of 2 pieces" in notifications[0][1]
-    assert "Polishing without the secondary ASR text of those pieces." in notifications[0][1]
+    reported = bodies(session)
+    assert len(reported) == 1
+    assert "secondary ASR service failed for 1 of 2 pieces" in reported[0]
+    assert "Polishing without the secondary ASR text of those pieces." in reported[0]
 
 
-def test_polish_failing_types_the_whole_primary_text(services, long_recording, config_root, api_key_file,
-                                                     notifications, capsys):
+def test_polish_failing_types_the_whole_primary_text(session, services, long_recording, run_cli, config_root):
     recording = long_recording(sentences(60))
     primary, secondary, polishing = services(polishing=FakePolish(status=500))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing)
 
-    assert capsys.readouterr().out == whole(range(60)) + "\n"
+    assert result.returncode == 0
+    assert result.stdout == whole(range(60)) + "\n"
     assert len(polishing[1].requests) == 1  # Polish is not retried
-    assert len(notifications) == 1
-    assert notifications[0][1].startswith("Polishing endpoint failed: HTTP 500")
+    reported = bodies(session)
+    assert len(reported) == 1
+    assert reported[0].startswith("Polishing endpoint failed: HTTP 500")
     assert records(config_root)[0]["failed_step"] == "polish"
 
 
-def test_adjacent_failed_pieces_are_named_as_one_range(services, long_recording, config_root, api_key_file,
-                                                       notifications, capsys):
+@run_limit(TWO_PIECES_RETRIES_RUN_S)
+def test_adjacent_failed_pieces_are_named_as_one_range(session, services, long_recording, run_cli):
     parts = sentences(220)  # 1233 s: 5 pieces
     recording = long_recording(parts)
     primary, secondary, polishing = services(primary=FakeAsr(fail_for={60, 110}))  # pieces 2 and 3
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    run_cli(recording, primary, secondary, polishing, timeout=TWO_PIECES_RETRIES_RUN_S)
 
-    (start, end), = spans(notifications[0][1])
+    (start, end), = spans(bodies(session)[0])
     assert start <= sentence_start_s(parts, 60) and sentence_start_s(parts, 110) < end
 
 
 # --- timeouts -----------------------------------------------------------------------
 
-def test_asr_timeout_grows_with_the_audio(services, long_recording, config_root, api_key_file, notifications,
-                                          capsys, monkeypatch):
-    monkeypatch.setattr(asr, "ASR_TIMEOUT_S", SHORT_TIMEOUT_S)
-    monkeypatch.setattr(asr, "ASR_TIMEOUT_S_PER_AUDIO_S", 0.015, raising=False)  # a 289 s piece: 4.3 s
+ASR_TIMEOUT_ROWS = {"asr_timeout_s": f"{SHORT_TIMEOUT_S}", "asr_timeout_s_per_audio_s": "0.015"}  # 289 s: 4.3 s
+# The Polish timeout of a Recording sent whole, and of a long one: 0.5 s + 0.002 s per primary character.
+POLISH_TIMEOUT_ROWS = {"polish_timeout_s": "0.5", "long_polish_base_s": "0.5", "long_polish_s_per_char": "0.002"}
+
+
+def test_asr_timeout_grows_with_the_audio(session, services, long_recording, run_cli, config_root):
     recording = long_recording(sentences(50, speech_s=5.0, pause_s=0.76))  # 289 s, sent whole
     primary, secondary, polishing = services(primary=FakeAsr(slow_for={3}))  # answers after 3 s
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, **ASR_TIMEOUT_ROWS)
 
-    assert notifications == []
-    assert capsys.readouterr().out == f"【{whole(range(50))}】\n"
+    assert result.returncode == 0
+    assert_nothing_reported(session, config_root)
+    assert result.stdout == f"【{whole(range(50))}】\n"
 
 
-def test_short_recording_keeps_the_normal_asr_timeout(services, long_recording, config_root, api_key_file,
-                                                      notifications, capsys, monkeypatch):
-    monkeypatch.setattr(asr, "ASR_TIMEOUT_S", SHORT_TIMEOUT_S)
-    monkeypatch.setattr(asr, "ASR_TIMEOUT_S_PER_AUDIO_S", 0.015, raising=False)  # 57 s: still 1 s
-    recording = long_recording(sentences(10))
+def test_short_recording_keeps_the_normal_asr_timeout(session, services, long_recording, run_cli):
+    recording = long_recording(sentences(10))  # 57 s: still 1 s
     primary, secondary, polishing = services(primary=FakeAsr(slow_for={3}))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 1
+    result = run_cli(recording, primary, secondary, polishing, **ASR_TIMEOUT_ROWS)  # run() fails on a Traceback
 
-    assert len(notifications) == 1 and f"no response within {SHORT_TIMEOUT_S:g} s" in notifications[0][1]
+    assert result.returncode == 1
+    reported = bodies(session)
+    assert len(reported) == 1 and f"no response within {SHORT_TIMEOUT_S:g} s" in reported[0]
 
 
-def test_long_recording_polish_timeout_grows_with_the_text(services, long_recording, config_root, api_key_file,
-                                                           notifications, capsys, monkeypatch):
-    monkeypatch.setattr(polish, "POLISH_TIMEOUT_S", 0.5)
-    monkeypatch.setattr(polish, "LONG_POLISH_BASE_S", 0.5, raising=False)
-    monkeypatch.setattr(polish, "LONG_POLISH_S_PER_CHAR", 0.002, raising=False)  # 960 primary characters: 2.4 s in all
-    recording = long_recording(sentences(60))  # 2 pieces
+def test_long_recording_polish_timeout_grows_with_the_text(session, services, long_recording, run_cli, config_root):
+    recording = long_recording(sentences(60))  # 2 pieces, 950 primary characters: 0.5 + 1.9 s
     primary, secondary, polishing = services(polishing=FakePolish(delay_s=1.5))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, **POLISH_TIMEOUT_ROWS)
 
-    assert capsys.readouterr().out == f"【{whole(range(60))}】\n"
-    assert notifications == []
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(60))}】\n"
+    assert_nothing_reported(session, config_root)
 
 
-def test_recording_of_one_piece_keeps_the_normal_polish_timeout(services, long_recording, config_root,
-                                                                api_key_file, notifications, capsys, monkeypatch):
-    monkeypatch.setattr(polish, "POLISH_TIMEOUT_S", 0.5)
-    monkeypatch.setattr(polish, "LONG_POLISH_BASE_S", 0.5, raising=False)
-    monkeypatch.setattr(polish, "LONG_POLISH_S_PER_CHAR", 0.002, raising=False)
+def test_long_recording_polish_timeout_reads_the_per_character_setting(session, services, long_recording, run_cli,
+                                                                       config_root):
+    """The reverse of the test above: with 0.0005 s per character the same Recording gets 0.5 + 0.475 s,
+    less than the 1.5 s Polish takes, so Polish times out: both long-Recording rows are read and used."""
+    recording = long_recording(sentences(60))
+    primary, secondary, polishing = services(polishing=FakePolish(delay_s=1.5))
+
+    result = run_cli(recording, primary, secondary, polishing,
+                     **{**POLISH_TIMEOUT_ROWS, "long_polish_s_per_char": "0.0005"})
+
+    assert result.returncode == 0
+    assert result.stdout == whole(range(60)) + "\n"
+    reported = bodies(session)
+    assert len(reported) == 1 and "no response within" in reported[0]
+    assert records(config_root)[0]["failed_step"] == "polish"
+
+
+def test_recording_of_one_piece_keeps_the_normal_polish_timeout(session, services, long_recording, run_cli):
     recording = long_recording(sentences(50))  # 281 s: one piece
     primary, secondary, polishing = services(polishing=FakePolish(delay_s=1.5))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing, **POLISH_TIMEOUT_ROWS)
 
-    assert capsys.readouterr().out == whole(range(50)) + "\n"
-    assert len(notifications) == 1 and "no response within 0.5 s" in notifications[0][1]
-
-
-def run_cli_with_stored_timeouts(recording, config_root, api_key_file, primary, secondary, polishing,
-                                 **timeouts) -> int:
-    """`votype transcribe` with only the stored Settings, timeouts included (R9)."""
-    store(config_root, all_on(primary[1].base_url, secondary[1].base_url, polishing[1].base_url, api_key_file,
-                              **timeouts))
-    return cli.main(["--root", str(config_root), "transcribe", str(recording)])
+    assert result.returncode == 0
+    assert result.stdout == whole(range(50)) + "\n"
+    reported = bodies(session)
+    assert len(reported) == 1 and "no response within 0.5 s" in reported[0]
 
 
-def test_long_recording_polish_timeout_comes_from_the_stored_settings(services, long_recording, config_root,
-                                                                     api_key_file, notifications, capsys):
-    recording = long_recording(sentences(60))  # 2 pieces, 960 primary characters: 0.5 + 1.92 s
+def test_long_recording_polish_timeout_comes_from_the_stored_settings(session, services, long_recording, run_cli):
+    recording = long_recording(sentences(60))  # 2 pieces, 950 primary characters: 0.5 + 1.9 s
     primary, secondary, polishing = services(polishing=FakePolish(delay_s=1.5))
 
-    assert run_cli_with_stored_timeouts(recording, config_root, api_key_file, primary, secondary, polishing,
-                                        polish_timeout_s=0.5, long_polish_base_s=0.5,
-                                        long_polish_s_per_char=0.002) == 0
+    result = run_cli(recording, primary, secondary, polishing, flags=False, **POLISH_TIMEOUT_ROWS)
 
-    assert capsys.readouterr().out == f"【{whole(range(60))}】\n"
-    assert notifications == []
+    assert result.returncode == 0
+    assert result.stdout == f"【{whole(range(60))}】\n"
+    assert session.notifications_before_barrier() == []
 
 
-def test_long_recording_polish_times_out_by_the_stored_settings(services, long_recording, config_root,
-                                                                api_key_file, notifications, capsys):
+def test_long_recording_polish_times_out_by_the_stored_settings(session, services, long_recording, run_cli):
     recording = long_recording(sentences(60))  # 2 pieces
     primary, secondary, polishing = services(polishing=FakePolish(delay_s=1.5))
 
-    assert run_cli_with_stored_timeouts(recording, config_root, api_key_file, primary, secondary, polishing,
-                                        long_polish_base_s=0.5, long_polish_s_per_char=0.0) == 0
+    result = run_cli(recording, primary, secondary, polishing, flags=False, long_polish_base_s="0.5",
+                     long_polish_s_per_char="0")
 
-    assert capsys.readouterr().out == whole(range(60)) + "\n"
-    assert len(notifications) == 1 and "no response within 0.5 s" in notifications[0][1]
+    assert result.returncode == 0
+    assert result.stdout == whole(range(60)) + "\n"
+    reported = bodies(session)
+    assert len(reported) == 1 and "no response within 0.5 s" in reported[0]
 
 
 # --- Training data and Short Transcript ---------------------------------------------
 
-def test_one_csv_row_per_recording_with_the_joined_texts(services, long_recording, config_root, api_key_file,
-                                                         capsys):
+def test_one_csv_row_per_recording_with_the_joined_texts(services, long_recording, run_cli, config_root):
     recording = long_recording(sentences(110))
     primary, secondary, polishing = services()
 
-    run_cli(recording, config_root, api_key_file, primary, secondary, polishing)
+    result = run_cli(recording, primary, secondary, polishing)
 
     rows = records(config_root)
     assert len(rows) == 1
@@ -641,89 +698,92 @@ def test_one_csv_row_per_recording_with_the_joined_texts(services, long_recordin
     assert row["audio_path"] == str(recording.resolve())
     assert row["primary_asr"] == whole(range(110))
     assert row["secondary_asr"] == " ".join(secondary_text(k) for k in range(110))
-    assert row["polished"] == capsys.readouterr().out.strip()
+    assert row["polished"] == result.stdout.strip()
     assert (row["post_processor"], row["failed_step"], row["polish"]) == ("test-model", "", "on")
 
 
-def test_long_recording_with_a_short_primary_text_is_a_short_transcript(services, long_recording, config_root,
-                                                                       api_key_file, capsys):
+def test_long_recording_with_a_short_primary_text_is_a_short_transcript(services, long_recording, run_cli,
+                                                                       config_root):
     recording = long_recording([("speech", 0, 1.0), ("pause", 300.0), ("speech", 1, 1.0)])
     primary, secondary, polishing = services(primary=FakeAsr(text=lambda k: "好"))
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing)
 
-    assert capsys.readouterr().out == "好好\n"
+    assert result.returncode == 0
+    assert result.stdout == "好好\n"
     assert polishing[1].requests == []
     assert records(config_root)[0]["polish"] == "short"
 
 
-def test_silent_piece_adds_nothing_to_either_text(services, long_recording, config_root, api_key_file, capsys):
+def test_silent_piece_adds_nothing_to_either_text(services, long_recording, run_cli, config_root):
     parts = sentences(10) + [("pause", 600.0)] + sentences(10, first=10)  # the middle piece hears only a pause
     recording = long_recording(parts)
     primary, secondary, polishing = services()
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing)
 
+    assert result.returncode == 0
     assert len(primary[0].durations) == 3
-    assert capsys.readouterr().out == f"【{whole(range(20))}】\n"  # no "。" from the pause
+    assert result.stdout == f"【{whole(range(20))}】\n"  # no "。" from the pause
     assert HALLUCINATION not in records(config_root)[0]["secondary_asr"]  # Whisper's pause sentence is dropped
 
 
-def test_short_piece_inside_a_long_recording_is_polished_with_the_rest(services, long_recording, config_root,
-                                                                       api_key_file, capsys):
+def test_short_piece_inside_a_long_recording_is_polished_with_the_rest(services, long_recording, run_cli):
     parts = sentences(50) + [("pause", 20.0), ("speech", 99, 1.0)]  # the last piece holds only sentence 99
     recording = long_recording(parts)
     short_last = FakeAsr(text=lambda k: "好的" if k == 99 else sentence_text(k))
     primary, secondary, polishing = services(primary=short_last)
 
-    assert run_cli(recording, config_root, api_key_file, primary, secondary, polishing) == 0
+    result = run_cli(recording, primary, secondary, polishing)
 
+    assert result.returncode == 0
     assert len(primary[0].durations) == 2
-    assert capsys.readouterr().out == f"【{whole(range(50))}好的】\n"
+    assert result.stdout == f"【{whole(range(50))}好的】\n"
     assert len(polishing[1].requests) == 1
 
 
 # --- Polish off ---------------------------------------------------------------------
 
 @pytest.fixture
-def polish_off(config_root, monkeypatch):
-    """Factory: polish_off(single_url, other_url) stores Polish off with the primary as the single ASR."""
-    monkeypatch.setattr(chinese, "to_simplified", lambda text: text)  # the sandbox has no libopencc
+def polish_off(session, config_root):
+    """Factory: polish_off(single_url, other_url, recording, timeout=30) stores Polish off with the primary
+    as the single ASR (the secondary on) and runs `votype transcribe` with the stored Settings alone."""
 
-    def store(single_url, other_url):
-        settings.save(ConfigRoot(config_root), settings.Settings(
-            primary_asr=single_url, secondary_asr=other_url, secondary_asr_on=True))  # Polish off
+    def run(single_url, other_url, recording, timeout=votype_cmd.DEFAULT_TIMEOUT_S):
+        settings_db.write_rows(config_root, primary_asr=single_url, secondary_asr=other_url,
+                               secondary_asr_state=settings_db.ON, polish=settings_db.OFF,
+                               phoneme_service_state=settings_db.OFF, single_asr=settings_db.PRIMARY_ASR)
+        return votype_cmd.run("--root", config_root, "transcribe", recording, env=session.env, timeout=timeout)
 
-    return store
-
-
-def run_polish_off(recording, config_root) -> int:
-    return cli.main(["--root", str(config_root), "transcribe", str(recording)])
+    return run
 
 
-def test_polish_off_long_recording_is_typed_in_full(fake_service, polish_off, long_recording, config_root,
-                                                    notifications, capsys):
+def test_polish_off_long_recording_is_typed_in_full(session, fake_service, polish_off, long_recording,
+                                                    config_root):
     single, other = FakeAsr(), FakeAsr()
-    polish_off(fake_service(single).base_url, fake_service(other).base_url)
     recording = long_recording(sentences(60) + [("pause", 600.0)] + sentences(5, first=60))  # piece 3: a pause
 
-    assert run_polish_off(recording, config_root) == 0
+    result = polish_off(fake_service(single).base_url, fake_service(other).base_url, recording)
 
-    assert capsys.readouterr().out == whole(range(65)) + "\n"  # the silent piece adds no "。"
+    assert result.returncode == 0
+    assert result.stdout == whole(range(65)) + "\n"  # the silent piece adds no "。"; the real OpenCC kept it
     assert len(single.durations) == 4 and other.durations == []
-    assert notifications == []
+    assert_nothing_reported(session, config_root)
 
 
-def test_polish_off_single_asr_failing_for_one_piece(fake_service, polish_off, long_recording, config_root,
-                                                     notifications, capsys):
+@run_limit(ONE_PIECE_RETRIES_RUN_S)
+def test_polish_off_single_asr_failing_for_one_piece(session, fake_service, polish_off, long_recording,
+                                                     config_root):
     single = FakeAsr(fail_for={3})
-    polish_off(fake_service(single).base_url, fake_service(FakeAsr()).base_url)
     recording = long_recording(sentences(60))  # 2 pieces
 
-    assert run_polish_off(recording, config_root) == 0
+    result = polish_off(fake_service(single).base_url, fake_service(FakeAsr()).base_url, recording,
+                        timeout=ONE_PIECE_RETRIES_RUN_S)
 
+    assert result.returncode == 0
     assert single.tries_of(3) == TRIES_PER_PIECE
-    assert len(notifications) == 1 and "failed for 1 of 2 pieces (each tried 4 times)" in notifications[0][1]
-    numbers = numbers_in(capsys.readouterr().out)
+    reported = bodies(session)
+    assert len(reported) == 1 and "failed for 1 of 2 pieces (each tried 4 times)" in reported[0]
+    numbers = numbers_in(result.stdout)
     assert numbers and 3 not in numbers and numbers[-1] == 59
     assert records(config_root)[0]["failed_step"] == "single_asr_pieces"
