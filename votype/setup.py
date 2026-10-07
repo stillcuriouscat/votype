@@ -12,22 +12,23 @@ The timeouts are not asked (R9): a first Setup stores none, so their defaults ap
 later Setup keeps the stored ones.
 """
 
+import json
 import readline
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import resources
 
 from votype import checks, settings
 from votype.config import ConfigRoot
 from votype.settings import Settings
 
-SUGGESTED_URLS = {
-    settings.PRIMARY_ASR: "http://127.0.0.1:8040/v1",
-    settings.SECONDARY_ASR: "http://127.0.0.1:8050/v1",
-    settings.POLISHING_ENDPOINT: "http://127.0.0.1:8317/v1",
-    settings.PHONEME_SERVICE: "http://127.0.0.1:8060/v1",
-}
-SUGGESTED_API_KEY_FILE = "~/.config/cli-proxy-api/client_api_key"
+# The suggestions live in a resource file (setting key -> value) that the real-service scripts
+# (tests/real/services.py) read too, so their defaults are always what Setup suggests.
+SUGGESTIONS_FILE = "setup-suggestions.json"
+_SUGGESTED = json.loads(resources.files("votype.resources").joinpath(SUGGESTIONS_FILE).read_text(encoding="utf-8"))
+SUGGESTED_URLS = {service: _SUGGESTED[service] for service in settings.URL_KEYS}
+SUGGESTED_API_KEY_FILE = _SUGGESTED[settings.API_KEY_FILE]
 LABELS = {
     settings.PRIMARY_ASR: "Primary ASR service",
     settings.SECONDARY_ASR: "Secondary ASR service",

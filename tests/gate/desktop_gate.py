@@ -25,14 +25,16 @@ services. In order:
     Super+R stops it, and the text appears in the focused Kitty window: 1 Polish call;
   - the settings page flow (tests/gui/settings-page.test.mjs) on the installed launcher;
   - error notification: primary ASR on an unused port -> errors.log + (Midscene) GNOME Shell shows it;
-  - recorder failures, with tests/thin/fake_recorder.py standing in for pw-record (a drop-in puts it
-    first on the service's PATH): a dead microphone (digital zero) -> nothing typed; a recorder that dies
-    mid-Recording -> "Recording interrupted" and what it recorded is processed (one Training data row);
-    both: errors.log and a Votype notification sent to the session's notification daemon;
+  - recorder failures with the real recorder: a private PipeWire in the container (pipewire, wireplumber,
+    a pw-loopback virtual microphone that plays nothing) and a drop-in after 50-gate-host-pipewire.conf
+    that points the daemon at it. A dead microphone (digital zero) -> nothing typed; the recorder's
+    PipeWire server stops mid-Recording -> "Recording interrupted" with pw-record's own error, and what
+    it recorded is processed (one Training data row); both: errors.log and a Votype notification sent
+    to the session's notification daemon;
   - clipboard paste into GUI windows that are not Kitty, a GTK text box (tests/thin/paste_target.py)
-    and Google Chrome: Super+R with the stand-in delivering the fixture and Polish off (no Polish
-    call), the text must arrive in the window (regression: every paste into Chrome/Obsidian timed
-    out on 2026-10-02);
+    and Google Chrome: Super+R with the fixture played into the private virtual microphone and Polish
+    off (no Polish call), the text must arrive in the window (regression: every paste into
+    Chrome/Obsidian timed out on 2026-10-02);
   - `sudo dpkg -r votype` stops the daemon and removes the files, `sudo dpkg -P votype` removes the
     enable link; the user's config root is untouched by both;
   - fresh install on a desktop that never had votype: `sudo dpkg -i` enables and starts the daemon,
@@ -40,6 +42,8 @@ services. In order:
   - downgrade (rollback) to the Production .deb with `sudo dpkg -i`: the Production daemon runs (restarted
     by hand when that package has no maintainer scripts, as the README says), Settings and Training data
     are unchanged, and Super+R starts a Recording.
+votype runs as the installed package (tests/votype_cmd.candidate_argv of "/": /usr/bin/votype); the daemon's
+status reply is read with the socket protocol written down in tests/daemon_protocol.py.
 Results (JSON, logs, screenshots): /tmp/gate-results, copied out by scripts/pre-release-check.
 """
 
@@ -50,8 +54,8 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -59,9 +63,12 @@ import time
 import wave
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from tests import daemon_protocol, settings_db
 from tests.quota import is_quota_error
+from tests.votype_cmd import candidate_argv
 
 RESULTS = Path("/tmp/gate-results")
 # A writable copy of tests/ (the GUI scripts need node_modules next to them): tests/gui/votype.mjs
@@ -85,14 +92,33 @@ MEDIA_KEYS = "org.gnome.settings-daemon.plugins.media-keys"
 CUSTOM_DIR = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
 USER_HOTKEY = f"{CUSTOM_DIR}custom0/"
 VOTYPE_HOTKEY = f"{CUSTOM_DIR}votype/"  # the one the daemon adds (votype/hotkey.py)
-# Not under /tmp: the container's /tmp is a noexec tmpfs, and an unexecutable stub is silently
-# skipped in favour of the next pw-record on PATH (the real one).
-STUB_BIN = Path.home() / ".cache/votype-gate/stub-bin"
-FAKE_RECORDER = Path("/gate/tests/thin/fake_recorder.py")
+INSTALLED_ROOT = Path("/")  # votype_cmd.candidate_argv of the installed package: /usr/bin/votype
 PASTE_TARGET = Path("/gate/tests/thin/paste_target.py")
 PASTE_TITLE = "gate-paste-target"
 PASTE_OUT = Path("/tmp/gate-paste.txt")
-STUB_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/gate-stub-recorder.conf"
+# The recorder-failure and paste steps record from a private PipeWire: its socket directory (short, not
+# /run/user/61003, where the user's own would be), and a drop-in that sorts after the image's
+# 50-gate-host-pipewire.conf, so its PIPEWIRE_REMOTE wins.
+PRIVATE_AUDIO = Path("/tmp/gate-mic")
+PRIVATE_REMOTE = PRIVATE_AUDIO / "pipewire-0"
+PRIVATE_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/60-gate-private-mic.conf"
+MIC_SOURCE = "votype-test-mic"  # the private PipeWire's default source: what votype records
+MIC_INPUT = "votype-test-mic-input"  # the sink feeding it: where the fixture is played
+RECORDERS = ("pw-record", "arecord")
+# pw-record's whole stderr (stripped; a regular expression that must match all of it) when its PipeWire
+# server stops mid-Recording after a tone was played into the private microphone (recorder_died), by the
+# libpipewire version pw-record links. Measured 2026-10-07 with private_pipewire() and votype's
+# pw-record argv, the server stopped 0.5-5 s after the start with SIGTERM or SIGKILL, the same in 6 of 6
+# runs each: 1.0.5 in the gate image (votype-gate:6e327fde6b1b, outside a gate run), 1.4.2 in the
+# sandbox image (checked on every sandbox run by tests/blackbox/test_release_scripts.py). Only 1.4.2's
+# node id varies (46 alone, 48 in the parallel suite). "seq" counts pw-record's messages: without the
+# tone it is 37 (1.0.5) / 35 (1.4.2). pw-record keeps running, silent, when only the microphone node or
+# the loopback goes away, so the server is what stops.
+SERVER_GONE = {
+    "1.0.5": r"remote error: id=0 seq:42 res:-32 \(Broken pipe\): connection error",
+    "1.4.2": r"remote error: id=0 seq:40 res:-32 \(Broken pipe\): connection error\nstream node \d+ unconnected",
+}
+TONE = Path("/tmp/gate-tone.wav")  # what the recorder hears before it dies (the old stand-in wrote a tone too)
 CHROME_PROFILE = Path("/tmp/gate-chrome")
 # The page mirrors its textarea into the window title, which xdotool reads back.
 CHROME_PAGE = ("data:text/html;charset=utf-8,<title>empty</title><textarea id=t autofocus "
@@ -100,6 +126,10 @@ CHROME_PAGE = ("data:text/html;charset=utf-8,<title>empty</title><textarea id=t 
                "<script>setInterval(()=>{if(!document.title.startsWith('GOT:'))document.title="
                "'FOCUS:'+(document.hasFocus()&&document.activeElement.id==='t')},100)</script>")
 SESSION_NAMES = ("org.gnome.Shell", "org.kde.StatusNotifierWatcher", "org.gnome.SettingsDaemon.MediaKeys")
+# How the tray check knows Votype's item, whatever registers it (libayatana's object path now, another
+# path with a Rust SNI crate): its Title, or one of its icons (votype/resources/icons).
+TRAY_TITLE = "Votype"
+TRAY_ICONS = ("mic-idle", "mic-recording", "mic-processing", "mic-polishing")
 KITTY_TITLE = "gate-target"
 REPO = Path("/gate")
 # What the user answers in `votype setup` (tests/drivers/setup_driver.py): the suggested services
@@ -177,26 +207,28 @@ def unit_prop(name: str) -> str:
     return unit_prop_of("votype.service", name)
 
 
+def votype(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+    """The installed votype with these arguments."""
+    return run(*candidate_argv(INSTALLED_ROOT, *args), check=check)
+
+
 def votype_status() -> tuple[str, str]:
-    out = run("votype", "status", check=False).stdout
+    out = votype("status").stdout
     daemon = re.search(r"^Daemon: (\S+)", out, re.M)
     return (out.splitlines()[0] if out else ""), (daemon.group(1) if daemon else "unknown")
 
 
 def daemon_status_reply() -> dict:
-    """The running daemon's raw status reply, read through the installed package's own client."""
-    code = ("import json; from votype import daemon, config; "
-            "print(json.dumps(daemon.send_command(config.DEFAULT_CONFIG_ROOT.expanduser(), 'status')))")
-    out = run("/usr/bin/python3", "-s", "-P", "-c", code, check=False, PYTHONPATH="/usr/share/votype").stdout
+    """The running daemon's raw status reply on the Production root's socket ({} when there is none)."""
     try:
-        return json.loads(out)
-    except ValueError:
+        return daemon_protocol.send(PROD_ROOT, "status")
+    except (OSError, ValueError):
         return {}
 
 
 def daemon_version() -> str:
     """What `votype status` says about the code the running daemon loaded."""
-    line = re.search(r"^Daemon version: (.*)$", run("votype", "status", check=False).stdout, re.M)
+    line = re.search(r"^Daemon version: (.*)$", votype("status").stdout, re.M)
     return line.group(1) if line else ""
 
 
@@ -239,12 +271,13 @@ def tree_digest(root: Path) -> str:
 
 def settings_values() -> dict[str, str]:
     """`votype settings show` of the installed version as {key: value}, without its "(default)" marks."""
-    out = run("votype", "settings", "show", check=False).stdout
+    out = votype("settings", "show").stdout
     return {key: value.removesuffix(" (default)") for key, value in re.findall(r"^(\S+) = (.*)$", out, re.M)}
 
 
 def daemon_processes() -> list[str]:
-    return run("pgrep", "-af", "--", "-m votype daemon", check=False).stdout.splitlines()
+    """Every votype daemon process, of any build ("/usr/bin/python3 -s -P -m votype daemon", "/usr/bin/votype daemon")."""
+    return run("pgrep", "-af", "--", "votype daemon", check=False).stdout.splitlines()
 
 
 def daemon_is(wanted: str, timeout_s: float) -> bool:
@@ -252,51 +285,151 @@ def daemon_is(wanted: str, timeout_s: float) -> bool:
 
 
 def recorders() -> list[str]:
-    return run("pgrep", "-a", "pw-record", check=False).stdout.splitlines()
+    """Every recorder process (pw-record or arecord) in the container."""
+    return run("pgrep", "-a", "-x", "|".join(RECORDERS), check=False).stdout.splitlines()
 
 
-def stub_recorders() -> list[str]:
-    return run("pgrep", "-af", FAKE_RECORDER.name, check=False).stdout.splitlines()
+def process_table() -> dict[int, tuple[int, str]]:
+    """{pid: (ppid, name)} of every process."""
+    table = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                stat = (entry / "stat").read_text()
+            except OSError:
+                continue
+            name, rest = stat[stat.index("(") + 1:stat.rindex(")")], stat[stat.rindex(")") + 2:].split()
+            table[int(entry.name)] = (int(rest[1]), name)
+    return table
+
+
+def running(pid: int) -> bool:
+    """Whether the process exists and has not exited (a zombie has exited, its parent has not reaped it yet)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat[stat.rindex(")") + 2:].split()[0] != "Z"
+
+
+def children_of(pid: int | str) -> list[str]:
+    """"PID NAME" of every process whose parent is PID."""
+    try:
+        parent = int(pid)
+    except ValueError:
+        return []
+    return [f"{child} {name}" for child, (ppid, name) in process_table().items() if ppid == parent and parent > 0]
+
+
+def recorder_children(pid: int | str) -> list[int]:
+    """The recorder processes (pw-record, arecord) PID started."""
+    return [int(line.split()[0]) for line in children_of(pid) if line.split(maxsplit=1)[1] in RECORDERS]
+
+
+def recorders_left(daemon_pid: int | str) -> list[str]:
+    """Recorders anywhere, and any process the daemon (DAEMON_PID) started that is still there."""
+    return recorders() + children_of(daemon_pid)
 
 
 def paste_windows() -> list[str]:
     return run("xdotool", "search", "--name", f"^{PASTE_TITLE}$", check=False).stdout.split()
 
 
-@contextmanager
-def stub_recorder(mode: str, source: Path | None = None):
-    """Restart votype with a pw-record stand-in (fake_recorder.py in MODE) first on its PATH; undo after.
-
-    A drop-in sets the service's own PATH (the user manager's environment does not reach it).
-    """
-    STUB_BIN.mkdir(parents=True, exist_ok=True)
-    stub = STUB_BIN / "pw-record"
-    source_arg = f"--source {source} " if source else ""
-    stub.write_text(f'#!/bin/sh\nfor arg; do out="$arg"; done\n'
-                    f'exec python3 {FAKE_RECORDER} --mode {mode} {source_arg}"$out"\n')
-    stub.chmod(0o755)
-    STUB_DROPIN.parent.mkdir(parents=True, exist_ok=True)
-    STUB_DROPIN.write_text(f"[Service]\nEnvironment=PATH={STUB_BIN}:/usr/local/bin:/usr/bin:/bin\n")
-    run("systemctl", "--user", "daemon-reload")
-    run("systemctl", "--user", "restart", "votype")
-    try:
-        yield (daemon_is("idle", 20) and service_path().startswith(f"{STUB_BIN}:")
-               and os.access(stub, os.X_OK))
-    finally:
-        STUB_DROPIN.unlink()
-        run("systemctl", "--user", "daemon-reload")
-        run("systemctl", "--user", "restart", "votype")
-        daemon_is("idle", 20)
-
-
-def service_path() -> str:
-    """PATH of the running votype daemon, read from its process environment."""
-    pid = unit_prop("MainPID")
+def process_env(pid: int | str, name: str) -> str:
+    """NAME in the process's environment ("" when it is not set or the process is gone)."""
     try:
         environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
     except OSError:
         return ""
-    return next((v[5:].decode() for v in environ if v.startswith(b"PATH=")), "")
+    prefix = f"{name}=".encode()
+    return next((v[len(prefix):].decode() for v in environ if v.startswith(prefix)), "")
+
+
+def daemon_env(name: str) -> str:
+    """NAME in the running votype daemon's environment."""
+    return process_env(unit_prop("MainPID"), name)
+
+
+def restart_daemon() -> bool:
+    """Reload the units (a drop-in changed) and restart votype; whether it is idle again."""
+    run("systemctl", "--user", "daemon-reload")
+    run("systemctl", "--user", "restart", "votype")
+    return daemon_is("idle", 20)
+
+
+@dataclass
+class PrivateAudio:
+    """A private PipeWire server (with WirePlumber and its own D-Bus) whose default source is a virtual
+    microphone (pw-loopback) that hears only what play() plays into it: digital zero otherwise."""
+
+    env: dict
+    processes: list = field(default_factory=list)
+    server: subprocess.Popen | None = None
+
+    def start(self, *argv: str, **popen) -> subprocess.Popen:
+        popen.setdefault("stdout", subprocess.DEVNULL)
+        popen.setdefault("stderr", subprocess.DEVNULL)
+        process = subprocess.Popen(list(argv), env=self.env, stdin=subprocess.DEVNULL, start_new_session=True,
+                                   **popen)
+        self.processes.append(process)
+        return process
+
+    def client(self, *argv: str, timeout: float = 30) -> subprocess.CompletedProcess:
+        """Run a PipeWire client of this server (exactly this environment) to its end."""
+        return subprocess.run(list(argv), env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=timeout, check=False)
+
+    def default_source(self) -> str:
+        found = re.search(r'node\.name = "([^"]*)"', self.client("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@").stdout)
+        return found.group(1) if found else ""
+
+    def play(self, wav: Path) -> None:
+        """Play WAV into the microphone; returns once it has been played."""
+        self.client("pw-play", "--target", MIC_INPUT, str(wav), timeout=120).check_returncode()
+
+    def stop_server(self) -> None:
+        """Stop the PipeWire server (SIGTERM): its clients lose their connection."""
+        self.server.send_signal(signal.SIGTERM)
+
+    def stop(self) -> None:
+        for process in reversed(self.processes):
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=10)
+
+
+@contextmanager
+def private_pipewire():
+    """Start a PrivateAudio (user units of PipeWire are masked in this image: plain processes); stop it after."""
+    shutil.rmtree(PRIVATE_AUDIO, ignore_errors=True)
+    PRIVATE_AUDIO.mkdir(mode=0o700, parents=True)
+    env = {key: value for key, value in os.environ.items() if key not in ("PIPEWIRE_REMOTE", "PULSE_SERVER")}
+    env.update(PIPEWIRE_RUNTIME_DIR=str(PRIVATE_AUDIO), XDG_STATE_HOME=str(PRIVATE_AUDIO / "state"),
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path={PRIVATE_AUDIO / 'bus'}")
+    audio = PrivateAudio(env)
+    try:
+        bus = audio.start("dbus-daemon", "--session", "--nofork", "--nopidfile",
+                          f"--address={env['DBUS_SESSION_BUS_ADDRESS']}", "--print-address=1",
+                          stdout=subprocess.PIPE, text=True)
+        with bus.stdout:
+            bus.stdout.readline()  # printed once it listens
+        audio.server = audio.start("pipewire")
+        wait(PRIVATE_REMOTE.is_socket, 10, 0.1)
+        audio.start("wireplumber")
+        audio.start("pw-loopback",
+                    f"--capture-props=media.class=Audio/Sink node.name={MIC_INPUT} audio.position=[MONO]",
+                    f"--playback-props=media.class=Audio/Source node.name={MIC_SOURCE} audio.position=[MONO]")
+        wait(lambda: audio.default_source() == MIC_SOURCE, 20, 0.2)
+        yield audio
+    finally:
+        audio.stop()
 
 
 @contextmanager
@@ -457,6 +590,31 @@ def cer(ref: str, out: str) -> float:
     return prev[-1] / len(a)
 
 
+def write_tone(path: Path, seconds: float = 1.0, hz: float = 440.0, amplitude: int = 3000) -> Path:
+    """A 16 kHz mono 16-bit WAV of a sine tone."""
+    frames = int(seconds * CAPTURE_RATE)
+    samples = (round(amplitude * math.sin(2 * math.pi * hz * i / CAPTURE_RATE)) for i in range(frames))
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(CAPTURE_RATE)
+        wav.writeframes(struct.pack(f"<{frames}h", *samples))
+    return path
+
+
+def pipewire_version() -> str:
+    """The libpipewire version pw-record links ("" when unknown)."""
+    found = re.search(r"^Linked with libpipewire (\S+)$", run("pw-record", "--version", check=False).stdout, re.M)
+    return found.group(1) if found else ""
+
+
+def interrupted_message(recorder_stderr: str) -> re.Pattern:
+    """What votype reports when pw-record died mid-Recording and the Recording holds audio; RECORDER_STDERR
+    is a SERVER_GONE pattern."""
+    return re.compile(re.escape("Recording interrupted: pw-record stopped while recording (exit code 1): ")
+                      + recorder_stderr + re.escape(". Typing what was recorded."))
+
+
 def wav_rms(path: Path) -> int | None:
     """RMS of a 16-bit WAV (how loud the microphone heard the fixture), None if unreadable."""
     try:
@@ -469,10 +627,52 @@ def wav_rms(path: Path) -> int | None:
 
 def store_primary_asr(url: str) -> str:
     """Write the primary ASR URL straight into the Production settings.db; returns the old one."""
-    with sqlite3.connect(PROD_ROOT / "settings.db") as db:
-        (old,) = db.execute("SELECT value FROM settings WHERE key = 'primary-asr'").fetchone()
-        db.execute("UPDATE settings SET value = ? WHERE key = 'primary-asr'", (url,))
+    old = (settings_db.read_rows(PROD_ROOT) or {})[settings_db.PRIMARY_ASR]
+    settings_db.update_rows(PROD_ROOT, {settings_db.PRIMARY_ASR: url})
     return old
+
+
+def tray_items() -> list[str]:
+    """Every item registered with the session's StatusNotifierWatcher ("BUSNAME[/PATH]"), of any application."""
+    out = run("gdbus", "call", "--session", "--dest", "org.kde.StatusNotifierWatcher", "--object-path",
+              "/StatusNotifierWatcher", "--method", "org.freedesktop.DBus.Properties.Get",
+              "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems", check=False).stdout
+    return re.findall(r"'([^']+)'", out)
+
+
+def tray_item_address(item: str) -> tuple[str, str]:
+    """(bus name, object path) of a registered item: "BUSNAME/PATH", or a bare bus name serving the
+    default path /StatusNotifierItem."""
+    bus_name, slash, path = item.partition("/")
+    return bus_name, f"/{path}" if slash else "/StatusNotifierItem"
+
+
+def tray_item_texts(item: str) -> dict[str, str]:
+    """The string properties of a registered item ({} when it does not answer: gone, or not an item)."""
+    bus_name, path = tray_item_address(item)
+    out = run("gdbus", "call", "--session", "--dest", bus_name, "--object-path", path, "--method",
+              "org.freedesktop.DBus.Properties.GetAll", "org.kde.StatusNotifierItem", check=False, timeout=10).stdout
+    return dict(re.findall(r"'(\w+)': <'((?:[^'\\]|\\.)*)'>", out))
+
+
+def is_votype_item(texts: dict[str, str]) -> bool:
+    """Votype's item, of any build: its Title or its IconName says so. An item that does not answer counts
+    too: it may be a Votype item left behind by an earlier daemon."""
+    return not texts or texts.get("Title") == TRAY_TITLE or texts.get("IconName") in TRAY_ICONS
+
+
+def bus_name_pid(name: str) -> str:
+    """PID of the process owning NAME on the session bus ("" when unknown)."""
+    out = run("gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus",
+              "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID", name, check=False).stdout
+    found = re.search(r"uint32 (\d+)", out)
+    return found.group(1) if found else ""
+
+
+def votype_tray_items() -> dict[str, dict[str, str]]:
+    """{item: its string properties} of every registered item that is (or may be) Votype's."""
+    found = {item: tray_item_texts(item) for item in tray_items()}
+    return {item: texts for item, texts in found.items() if is_votype_item(texts)}
 
 
 def unused_port_url() -> str:
@@ -590,23 +790,24 @@ class Gate:
              "--root", str(PROD_ROOT), *answers],
             cwd=REPO, capture_output=True, text=True, timeout=300)
         (RESULTS / "setup.log").write_text(result.stdout + result.stderr)
-        shown = run("votype", "settings", "show", check=False).stdout
+        shown = votype("settings", "show").stdout
         self.check("setup_driver_fills_settings",
                    result.returncode == 0 and "polishing-model = gpt-5.6-terra" in shown
                    and "primary-asr = http://127.0.0.1:8040/v1" in shown, shown.replace("\n", "; ")[:300],
                    required=True)
 
     def tray(self) -> None:
-        def items() -> list[str]:
-            out = run("gdbus", "call", "--session", "--dest", "org.kde.StatusNotifierWatcher", "--object-path",
-                      "/StatusNotifierWatcher", "--method", "org.freedesktop.DBus.Properties.Get",
-                      "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems", check=False).stdout
-            return re.findall(r"'([^']*/org/ayatana/NotificationItem/[^']*)'", out)
-
-        wait(lambda: len(items()) == 1, 20, 0.5)  # the restarted daemon's old item goes away asynchronously
+        # The restarted daemon's old item goes away asynchronously.
+        wait(lambda: len(votype_tray_items()) == 1, 20, 0.5)
         time.sleep(2)
         self.screenshot("desktop")
-        self.check("tray_one_item_registered_with_gnome_shell", len(items()) == 1, items())
+        ours, main_pid = votype_tray_items(), unit_prop("MainPID")
+        owners = {item: bus_name_pid(tray_item_address(item)[0]) for item in ours}
+        titles = [texts.get("Title") for texts in ours.values()]
+        self.check("tray_one_item_registered_with_gnome_shell",
+                   len(ours) == 1 and titles == [TRAY_TITLE] and list(owners.values()) == [main_pid],
+                   f"Votype items {ours} owned by PIDs {owners}, daemon MainPID {main_pid}; "
+                   f"all registered items {tray_items()}")
         ok, output = self.midscene("tray-page", "desktop-session.mjs", "tray-page")
         self.check("tray_menu_settings_opens_settings_page", ok, "Midscene: Settings... opens the page in a browser")
         # The user's browser (the default profile) is the only Chrome running now; close it, so the
@@ -634,8 +835,10 @@ class Gate:
         text = run("kitty", "@", "--to", self.kitty_socket, "get-text", "--extent", "all").stdout
         return "".join(text.rsplit(marker, 1)[-1].split()) if marker in text else ""
 
-    def hotkey_recording(self, marker: str, play: bool, muted_when_needed: bool = False) -> dict:
-        """Super+R, optionally the fixture through the host speakers (fixture_volume), Super+R; wait for idle."""
+    def hotkey_recording(self, marker: str, play: bool, muted_when_needed: bool = False,
+                         while_recording: Callable[[], None] | None = None) -> dict:
+        """Super+R, optionally the fixture through the host speakers (fixture_volume), Super+R; wait for idle.
+        WHILE_RECORDING runs once the daemon records (before the fixture)."""
         self.check(f"focused_kitty_{marker}", self.focus_kitty(), KITTY_TITLE, required=True)
         run("kitty", "@", "--to", self.kitty_socket, "send-text", "--", f"\n{marker}\n")
         errors_before, rows_before = len(text_of(PROD_ROOT / "errors.log")), len(training_rows())
@@ -643,6 +846,8 @@ class Gate:
         recording = daemon_is("recording", 10)
         recorder = recorders()
         time.sleep(0.5)
+        if while_recording is not None:
+            while_recording()
         if play:
             with fixture_volume(muted_when_needed) as speaker:
                 self.speaker = speaker
@@ -718,27 +923,64 @@ class Gate:
         # Stored directly: `votype settings set` refuses a primary ASR service that fails its check.
         good = store_primary_asr(unused_port_url())
         try:
-            r = self.hotkey_recording("<<GATE-FAIL>>", play=False)
+            with notifications_sent() as sent:
+                r = self.hotkey_recording("<<GATE-FAIL>>", play=False)
+                wait(lambda: "primary ASR service failed" in sent(), 5)
+                notified = sent()
         finally:
             store_primary_asr(good)
         self.check("primary_down_logged_nothing_typed",
                    r["idle"] and "primary ASR service failed" in r["errors"] and not r["typed"], r["errors"][:160])
+        self.check("error_notification_sent_as_votype",
+                   '"Votype"' in notified and "primary ASR service failed" in notified, notified[-300:])
         ok, _ = self.midscene("notification", "desktop-session.mjs", "notification")
         self.check("error_notification_shown_by_gnome_shell", ok, "Midscene aiAssert")
 
-    def stub_recording(self, mode: str, marker: str) -> tuple[dict, str]:
-        with stub_recorder(mode) as idle, notifications_sent() as sent:
-            self.check(f"stub_recorder_{mode}_on_daemon_path", idle, service_path(), required=True)
-            r = self.hotkey_recording(marker, play=False)
-            self.check(f"stub_recorder_{mode}_recorded_not_pw_record", not r["recorder"], r["recorder"],
-                       required=True)
+    @contextmanager
+    def private_microphone(self, step: str):
+        """The daemon restarted to record from a PrivateAudio (a drop-in after 50-gate-host-pipewire.conf);
+        afterwards the drop-in is gone and the daemon records from the host's PipeWire again."""
+        with private_pipewire() as audio:
+            source = audio.default_source()
+            self.check(f"{step}_private_microphone_ready", source == MIC_SOURCE,
+                       f"default source of the private PipeWire: {source!r}", required=True)
+            PRIVATE_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+            PRIVATE_DROPIN.write_text(f"[Service]\nEnvironment=PIPEWIRE_REMOTE={PRIVATE_REMOTE}\n")
+            try:
+                idle = restart_daemon()
+                remote = daemon_env("PIPEWIRE_REMOTE")
+                self.check(f"{step}_daemon_records_private_pipewire", idle and remote == str(PRIVATE_REMOTE),
+                           f"idle={idle}, daemon PIPEWIRE_REMOTE={remote!r}", required=True)
+                yield audio
+            finally:
+                PRIVATE_DROPIN.unlink(missing_ok=True)
+                restart_daemon()
+        idle, remote = daemon_is("idle", 20), daemon_env("PIPEWIRE_REMOTE")
+        self.check(f"{step}_daemon_back_on_host_pipewire", idle and remote == PIPEWIRE_REMOTE,
+                   f"idle={idle}, daemon PIPEWIRE_REMOTE={remote!r}", required=True)
+
+    def private_mic_recording(self, step: str, marker: str,
+                              fault: Callable[[PrivateAudio, list[int]], None] | None = None) -> tuple[dict, str]:
+        """Super+R twice on the silent private microphone; FAULT(audio, recorder PIDs) runs while recording.
+        The daemon must record with exactly one real recorder, connected to the private PipeWire."""
+        with self.private_microphone(step) as audio, notifications_sent() as sent:
+            def while_recording() -> None:
+                found = recorder_children(unit_prop("MainPID"))
+                remotes = [process_env(pid, "PIPEWIRE_REMOTE") for pid in found]
+                self.check(f"{step}_one_recorder_on_private_pipewire",
+                           len(found) == 1 and remotes == [str(PRIVATE_REMOTE)],
+                           f"recorders started by the daemon {found}, their PIPEWIRE_REMOTE {remotes}", required=True)
+                if fault is not None:
+                    fault(audio, found)
+
+            r = self.hotkey_recording(marker, play=False, while_recording=while_recording)
             wait(lambda: '"Votype"' in sent(), 5)
             notified = sent()
-        r["orphans"] = stub_recorders()
+        r["orphans"] = r["orphans"] + recorders()
         return r, notified
 
     def dead_microphone(self) -> None:
-        r, notified = self.stub_recording("zeros", "<<GATE-NO-SIGNAL>>")
+        r, notified = self.private_mic_recording("dead_mic", "<<GATE-NO-SIGNAL>>")
         message = "Microphone delivered no signal"
         row = r["rows"][-1] if r["rows"] else {}
         self.check("dead_mic_reported_nothing_typed",
@@ -748,36 +990,53 @@ class Gate:
         self.check("dead_mic_notification_sent", message in notified and '"Votype"' in notified, notified[-300:])
 
     def recorder_died(self) -> None:
-        r, notified = self.stub_recording("dies", "<<GATE-RECORDER-DIED>>")
-        reason = "device disappeared"
+        version = pipewire_version()
+        reason = SERVER_GONE.get(version)
+        self.check("recorder_died_stderr_measured_for_this_pipewire", reason is not None,
+                   f"pw-record links libpipewire {version!r}; SERVER_GONE is measured for {sorted(SERVER_GONE)}")
+        if reason is None:
+            return
+        tone = write_tone(TONE)
+
+        def server_stops(audio: PrivateAudio, found: list[int]) -> None:
+            audio.play(tone)  # the Recording holds sound when its recorder dies
+            audio.stop_server()
+            wait(lambda: not any(running(pid) for pid in found), 10, 0.1)  # it exits; the daemon reaps it later
+
+        r, notified = self.private_mic_recording("recorder_died", "<<GATE-RECORDER-DIED>>", server_stops)
+        message = interrupted_message(reason)
+        row = r["rows"][-1] if r["rows"] else {}
         # Decision 8a (approved 2026-10-05): what was recorded is transcribed as usual, so the Recording
         # gets its Training data row; what it types depends on the ASR services, so it is not checked.
         self.check("recorder_death_reported_with_its_stderr",
-                   r["idle"] and "stopped while recording" in r["errors"] and reason in r["errors"]
-                   and "Recording interrupted" in r["errors"] and not r["orphans"] and len(r["rows"]) == 1,
-                   f"{r['errors'][:160]} typed={r['typed'][:40]!r} rows={len(r['rows'])}")
-        self.check("recorder_death_notification_sent", reason in notified, notified[-300:])
+                   r["idle"] and message.search(r["errors"]) is not None and not r["orphans"] and len(r["rows"]) == 1
+                   and row.get("failed_step") != "no_signal",
+                   f"want {message.pattern!r}; got {r['errors'][:240]!r} typed={r['typed'][:40]!r} "
+                   f"rows={len(r['rows'])} failed_step={row.get('failed_step')!r} orphans={r['orphans']}")
+        self.check("recorder_death_notification_sent",
+                   re.search(reason, notified) is not None and '"Votype"' in notified, notified[-300:])
 
-    def paste_by_hotkey(self, stub_check: str, focus_check: str, focus) -> dict:
-        """Super+R twice into the window FOCUS activates, with Polish off and the stand-in delivering
-        the fixture: the text goes through SenseVoice and the clipboard (Ctrl+V), no Polish call."""
-        polish = re.search(r"^polish = (\w+)", run("votype", "settings", "show").stdout, re.M)
-        run("votype", "settings", "set", "polish", "off")
+    def paste_by_hotkey(self, step: str, focus_check: str, focus) -> dict:
+        """Super+R twice into the window FOCUS activates, with Polish off and the fixture played into the
+        private microphone: the text goes through SenseVoice and the clipboard (Ctrl+V), no Polish call."""
+        polish = re.search(r"^polish = (\w+)", votype("settings", "show", check=True).stdout, re.M)
+        votype("settings", "set", "polish", "off", check=True)
         try:
-            with stub_recorder("copy", FIXTURE) as ready:
-                self.check(stub_check, ready, service_path(), required=True)
+            with self.private_microphone(step) as audio:
                 focused, detail = focus()
                 self.check(focus_check, focused, detail, required=True)
                 errors_before, rows_before = len(text_of(PROD_ROOT / "errors.log")), len(training_rows())
                 run("xdotool", "key", "super+r")
                 recording = daemon_is("recording", 10)
-                time.sleep(1.0)
+                time.sleep(0.5)
+                audio.play(FIXTURE)
+                time.sleep(0.5)
                 run("xdotool", "key", "super+r")
                 idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
                 time.sleep(1.0)
                 errors = text_of(PROD_ROOT / "errors.log")[errors_before:].strip()
         finally:
-            run("votype", "settings", "set", "polish", polish.group(1) if polish else "on")
+            votype("settings", "set", "polish", polish.group(1) if polish else "on", check=True)
         return {"recording": recording, "idle": idle, "errors": errors, "rows": training_rows()[rows_before:]}
 
     def gui_paste(self) -> None:
@@ -794,7 +1053,7 @@ class Gate:
             return focused == PASTE_TITLE, focused
 
         try:
-            r = self.paste_by_hotkey("stub_recorder_copy_on_daemon_path", "focused_gui_paste_target", focus)
+            r = self.paste_by_hotkey("gui_paste", "focused_gui_paste_target", focus)
         finally:
             run("systemctl", "--user", "stop", "gate-paste-target", check=False)
         typed = text_of(PASTE_OUT)
@@ -832,7 +1091,7 @@ class Gate:
             return False, title()
 
         try:
-            r = self.paste_by_hotkey("stub_recorder_copy_on_daemon_path_chrome", "focused_chrome_textarea", focus)
+            r = self.paste_by_hotkey("chrome_paste", "focused_chrome_textarea", focus)
             wait(lambda: title().startswith("GOT:"), 5)
             final_title = title()
             got = final_title.removeprefix("GOT:") if final_title.startswith("GOT:") else ""
@@ -853,23 +1112,26 @@ class Gate:
         self.check("settings_page_flow", ok and "RESULT: PASS" in output, f"{steps} steps passed")
 
     def systemd_stop(self) -> None:
+        pid = unit_prop("MainPID")
         stopped = run("systemctl", "--user", "stop", "votype", check=False)
-        state, daemon = unit_prop("ActiveState"), votype_status()[1]
+        state, daemon, left = unit_prop("ActiveState"), votype_status()[1], recorders_left(pid)
         self.check("systemd_stop_daemon_gone",
-                   stopped.returncode == 0 and state == "inactive" and daemon == "not" and not recorders(),
-                   f"{state} daemon={daemon}")
+                   stopped.returncode == 0 and state == "inactive" and daemon == "not" and not left,
+                   f"{state} daemon={daemon} recorders and children of MainPID {pid} left: {left}")
 
     def remove(self) -> None:
         run("systemctl", "--user", "start", "votype")  # dpkg -r must stop a running daemon
         daemon_is("idle", 20)
         data, pid = tree_digest(PROD_ROOT), unit_prop("MainPID")
         removed = sudo_dpkg("-r", "votype")
-        stopped = wait(lambda: not daemon_processes(), 20)
+        stopped = wait(lambda: not Path(f"/proc/{pid}").exists() and not daemon_processes(), 20)
+        left = recorders_left(pid)
         self.check("sudo_dpkg_r_stops_daemon_and_removes_files",
-                   removed.returncode == 0 and stopped and not recorders()
+                   removed.returncode == 0 and pid not in ("", "0") and stopped and not left
                    and not installed_version().startswith("install ok installed")
                    and not Path("/usr/bin/votype").exists() and not Path("/usr/share/votype").exists(),
-                   f"{installed_version()} MainPID was {pid}, daemons left {daemon_processes()}")
+                   f"{installed_version()} MainPID was {pid} (gone: {not Path(f'/proc/{pid}').exists()}), "
+                   f"daemons left {daemon_processes()}, recorders and children left {left}")
         self.check("sudo_dpkg_r_keeps_user_data", tree_digest(PROD_ROOT) == data, PROD_ROOT)
 
     def purge(self) -> None:
@@ -901,15 +1163,16 @@ class Gate:
                    added and keybinding(VOTYPE_HOTKEY) == ("'Votype'", HOTKEY_COMMAND, "'<Super>r'")
                    and keybinding(USER_HOTKEY) == ("'terminal'", "'kitty'", "'<Super>t'"),
                    f"{keybinding_paths()} {keybinding(VOTYPE_HOTKEY)} {keybinding(USER_HOTKEY)}", required=True)
-        run("votype", "settings", "set", "polish", "off")  # the room sound needs no Polish call
+        votype("settings", "set", "polish", "off", check=True)  # the room sound needs no Polish call
         self.focus_kitty()
         run("xdotool", "key", "super+r")
         recording = daemon_is("recording", 10)
         time.sleep(1.0)
         run("xdotool", "key", "super+r")
         idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
-        self.check("fresh_install_super_r_records", recording and idle and not recorders(),
-                   f"recording={recording} idle={idle}")
+        left = recorders_left(unit_prop("MainPID"))
+        self.check("fresh_install_super_r_records", recording and idle and not left,
+                   f"recording={recording} idle={idle} recorders and daemon children left {left}")
 
     def downgrade(self) -> None:
         """Rollback: `sudo dpkg -i` of the Production .deb over the Candidate, as the user undoes a release.
@@ -946,8 +1209,9 @@ class Gate:
         time.sleep(1.0)
         run("xdotool", "key", "super+r")
         idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
-        self.check("downgrade_super_r_records", recording and idle and not recorders(),
-                   f"recording={recording} idle={idle}")
+        left = recorders_left(unit_prop("MainPID"))
+        self.check("downgrade_super_r_records", recording and idle and not left,
+                   f"recording={recording} idle={idle} recorders and daemon children left {left}")
 
     # --- run --------------------------------------------------------------------------------------
 

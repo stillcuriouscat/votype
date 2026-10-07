@@ -41,7 +41,12 @@ sandbox_image() {
 
 # Run a command in the sandbox:
 #   sandbox_run <image> [extra-docker-run-args...] -- <cmd...>
-# Limits: SANDBOX_CPUS (default 2), SANDBOX_MEMORY (2g), SANDBOX_PIDS (256: processes plus threads).
+# Limits: SANDBOX_CPUS (default 2), SANDBOX_MEMORY (2g), SANDBOX_PIDS (256: processes plus threads),
+# SANDBOX_TMP (512m: the size of the /tmp tmpfs; only the pages in use count toward SANDBOX_MEMORY).
+# /tmp measured 2026-10-07, full suite, 8 workers: 139 MB at most (pytest removes a passed test's tmp_path,
+# pytest.ini); the biggest single file is the one-hour Recording of test_long_recordings.py (115 MB), and the
+# long-Recording tests that can run at once on different workers hold about 190 MB together. Before, with
+# every test's files kept to the end, peaks were 181-220 MB and one run hit the old 256 MB size (ENOSPC).
 sandbox_run() {
     local image="$1"
     shift
@@ -58,7 +63,7 @@ sandbox_run() {
         --cap-drop=ALL \
         --security-opt=no-new-privileges:true \
         --read-only \
-        --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+        --tmpfs /tmp:rw,noexec,nosuid,size="${SANDBOX_TMP:-512m}" \
         --memory="${SANDBOX_MEMORY:-2g}" \
         --cpus="${SANDBOX_CPUS:-2}" \
         --pids-limit="${SANDBOX_PIDS:-256}" \

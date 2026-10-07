@@ -4,13 +4,16 @@ Everything real: speakers -> air -> microphone (pw-record), both ASR services, t
 endpoint, xdotool/kitty typing. The typing target is a Kitty window on a private Xvfb display
 with its own D-Bus session, so nothing touches the user's display or their notifications.
 State is verified, not traces: text read back from the Kitty window, CSV rows, errors.log,
-`votype status`, and the process table.
+`votype status`, and the process table. The Candidate runs as extracted by scripts/run-candidate.sh
+(tests/votype_cmd.candidate_argv). The user's Production must be the installed .deb's daemon under
+systemd before the run, and it and its Settings and Training data must be unchanged after it.
 
-Usage:  python3 -m tests.e2e.candidate_e2e dist/votype_<ver>_all.deb local/fixtures/e2e_replay.json
+Usage:  python3 -m tests.e2e.candidate_e2e dist/votype_<ver>_<arch>.deb local/fixtures/e2e_replay.json
 Results: local/e2e-results/<timestamp>/ (contains the user's transcripts; never commit them).
 """
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -22,7 +25,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from tests.gate.desktop_gate import PRODUCTION_STATUS_LINE
 from tests.quota import is_quota_error
+from tests.votype_cmd import candidate_argv
 
 REPO = Path(__file__).resolve().parents[2]
 DISPLAY = ":95"
@@ -38,6 +43,10 @@ REAL_URLS = {
 }
 IDLE_TIMEOUT_S = 120
 TEST_KITTY_SOCKET_DIR = "/tmp"
+PRODUCTION_ROOT = Path.home() / ".config/voice-input"
+LEGACY_LAUNCHER = Path.home() / ".local/bin/voice-input"  # the old install, still on the host (bd knq)
+INSTALLED_ROOT = Path("/")  # the installed .deb: /usr/bin/votype
+ABSENT = "absent"
 TRADITIONAL_SAMPLE = set("這個們還會對說時麼為們個進現發點樣經過還與應當實")
 
 
@@ -49,7 +58,7 @@ class QuotaExhausted(Exception):
 class Env:
     deb: Path
     out: Path
-    votype: Path = Path()
+    extracted: Path = Path()  # the Candidate .deb extracted by scripts/run-candidate.sh
     config: Path = Path()
     bus: str = ""
     procs: list = field(default_factory=list)
@@ -88,19 +97,69 @@ def pre_checks() -> None:
                 sys.exit(f"pre-check: display {DISPLAY} already in use: {line}")
 
 
+def first_lines(argv: list, count: int = 2) -> list[str] | str:
+    """The first lines a command prints, or "absent" when the program does not exist."""
+    try:
+        return run(argv, check=False).stdout.strip().splitlines()[:count]
+    except FileNotFoundError:
+        return ABSENT
+
+
+def file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ABSENT
+
+
+def line_count(path: Path) -> int | str:
+    if not path.is_file():
+        return ABSENT
+    with open(path, encoding="utf-8") as f:
+        return sum(1 for _ in f)
+
+
+def cgroup_leaf(pid: str) -> str:
+    """The last path segment of the process's cgroup ("votype.service" under systemd), or "absent"."""
+    try:
+        lines = Path(f"/proc/{int(pid)}/cgroup").read_text().splitlines()
+    except (OSError, ValueError):
+        return ABSENT
+    return lines[-1].rsplit("/", 1)[-1] if lines else ""
+
+
 def production_snapshot() -> dict:
-    csv_path = Path.home() / ".config/voice-input/transcriptions.csv"
-    status = run([Path.home() / ".local/bin/voice-input", "status"], check=False).stdout
-    pid = run(["pgrep", "-f", "voice_input.py _daemon"], check=False).stdout.split()
-    return {"daemon_pids": pid, "status": status.strip().splitlines()[:2],
-            "csv_lines": sum(1 for _ in open(csv_path, encoding="utf-8"))}
+    """What the user's Production looks like: the .deb's daemon (status, systemd MainPID and cgroup), its
+    Settings and Training data, and the legacy install (bd knq), which may be gone ("absent")."""
+    try:
+        main_pid = run(["systemctl", "--user", "show", "-p", "MainPID", "--value", "votype"], check=False).stdout.strip()
+    except FileNotFoundError:
+        main_pid = ABSENT
+    return {"daemon_pids": run(["pgrep", "-f", "voice_input.py _daemon"], check=False).stdout.split(),
+            "status": first_lines([LEGACY_LAUNCHER, "status"]),
+            "deb_status": first_lines(candidate_argv(INSTALLED_ROOT, "status")),
+            "main_pid": main_pid, "cgroup": cgroup_leaf(main_pid),
+            "settings_sha256": file_digest(PRODUCTION_ROOT / "settings.db"),
+            "csv_lines": line_count(PRODUCTION_ROOT / "transcriptions.csv")}
+
+
+def production_problems(snapshot: dict) -> list[str]:
+    """Why SNAPSHOT is not a running Production daemon managed by systemd (then nothing it shows is a
+    useful "before" state)."""
+    status = snapshot["deb_status"]
+    first = status[0] if isinstance(status, list) and status else ""
+    problems = []
+    if PRODUCTION_STATUS_LINE.match(first) is None:
+        problems.append(f"`/usr/bin/votype status` first line is {first!r}, not the Production root")
+    if snapshot["main_pid"] in ("", "0", ABSENT):
+        problems.append(f"systemd runs no votype daemon (MainPID {snapshot['main_pid']!r})")
+    if snapshot["cgroup"] != "votype.service":
+        problems.append(f"the daemon's cgroup ends in {snapshot['cgroup']!r}, not votype.service")
+    return problems
 
 
 def setup(env: Env) -> None:
     candidate_dir = env.out / "candidate"
     result = run([REPO / "scripts/run-candidate.sh", env.deb], env={**os.environ, "VOTYPE_CANDIDATE_DIR": str(candidate_dir)})
     match = re.search(r"root=(\S+) config=(\S+)", result.stderr)
-    env.votype = Path(match.group(1)) / "usr/bin/votype"
+    env.extracted = Path(match.group(1))
     env.config = Path(match.group(2))
 
     env.procs.append(subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1280x800x24"],
@@ -138,7 +197,8 @@ def setup(env: Env) -> None:
 
 
 def start_daemon(env: Env) -> None:
-    env.daemon = subprocess.Popen([env.votype, "--root", env.config, "daemon", "--no-tray"], env=env.child_env(),
+    env.daemon = subprocess.Popen(candidate_argv(env.extracted, "--root", env.config, "daemon", "--no-tray"),
+                                  env=env.child_env(),
                                   stdout=open(env.out / "daemon.log", "a"), stderr=subprocess.STDOUT)
     for _ in range(40):
         if status(env) == "idle":
@@ -179,7 +239,7 @@ def foreign_kitty_sockets() -> list[str]:
 # --- driving + reading state ------------------------------------------------------------------
 
 def votype(env: Env, *args, check=True) -> subprocess.CompletedProcess:
-    return run([env.votype, "--root", env.config, *args], env=env.child_env(), check=check)
+    return run(candidate_argv(env.extracted, "--root", env.config, *args), env=env.child_env(), check=check)
 
 
 def status(env: Env) -> str:
@@ -381,7 +441,8 @@ def scenario_edges(env: Env, sample: str, results: dict) -> None:
     start_daemon(env)
     r = utterance(env, sample)
     results["kill9_mid_recording_no_orphan_and_restart_works"] = (not orphans and bool(r["typed"]), str(orphans))
-    second = run([env.votype, "--root", env.config, "daemon", "--no-tray"], env=env.child_env(), check=False, timeout=15)
+    second = run(candidate_argv(env.extracted, "--root", env.config, "daemon", "--no-tray"), env=env.child_env(),
+                 check=False, timeout=15)
     results["second_daemon_refused"] = (second.returncode != 0, second.stderr.strip()[:80])
 
 
@@ -395,6 +456,8 @@ def main() -> int:
     if foreign_kitty_sockets():
         sys.exit(f"pre-check: foreign kitty sockets would steal Production typing: {foreign_kitty_sockets()}")
     prod_before = production_snapshot()
+    if production_problems(prod_before):
+        sys.exit(f"pre-check: Production is not running as installed: {production_problems(prod_before)}")
     env = Env(deb=deb, out=out)
     results: dict = {}
     sample = next(i["wav"] for i in items if "153430" in i["wav"])
