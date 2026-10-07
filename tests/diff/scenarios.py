@@ -11,6 +11,7 @@ The inputs are fixed: WAVs synthesised here (Training data WAVs never go into gi
 
 import array
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -450,6 +451,19 @@ def _(run):
     run.votype("kill")
 
 
+def _settled(read_bytes, quiet_s: float = 1.0):
+    """A predicate true once the bytes read are not empty and did not change for `quiet_s` seconds. Kitty drops some
+    control characters from a paste, so the count that arrives can be smaller than the count sent."""
+    seen = {"bytes": None, "since": time.monotonic()}
+
+    def settled() -> bool:
+        now, current = time.monotonic(), read_bytes()
+        if current != seen["bytes"]:
+            seen.update(bytes=current, since=now)
+        return bool(current) and now - seen["since"] >= quiet_s
+    return settled
+
+
 def type_into_kitty(run: Run, text: str) -> None:
     """A real Kitty (bracketed paste) focused, the daemon types `text` (the Polish output) into it: extra["kitty"]
     is every paste its program got (one per piece) and any byte outside a paste."""
@@ -458,8 +472,7 @@ def type_into_kitty(run: Run, text: str) -> None:
     try:
         run.start_daemon()
         run.dictate()
-        run.wait(lambda: sum(map(len, split_pastes(kitty.first.received_bytes())[0])) >= len(text.encode()), 15,
-                 "Kitty got it")
+        run.wait(_settled(kitty.first.received_bytes), 15, "Kitty's program got everything")
         run.votype("kill")
     finally:
         pastes, outside = split_pastes(kitty.first.received_bytes())

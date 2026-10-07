@@ -20,6 +20,9 @@ from tests.real_session import real_session
 from tests.diff.harness import Build
 
 FULL = os.environ.get("VOTYPE_DIFF_FULL") == "1"
+# The opt-in runs are not collected unless asked for (instead of showing up as skipped tests).
+collect_ignore = [name for name, wanted in (("test_mutants.py", "VOTYPE_DIFF_MUTANTS"), ("test_corpus.py", "VOTYPE_DIFF_CORPUS"))
+                  if not os.environ.get(wanted)]
 
 
 @pytest.fixture(scope="session")
