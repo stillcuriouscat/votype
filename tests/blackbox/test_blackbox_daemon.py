@@ -4,6 +4,7 @@ import array
 import math
 import time
 import wave
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,7 @@ from tests.votype_cmd import REPO_ROOT
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: long enough to be polished
 PASTE_TARGET = REPO_ROOT / "tests" / "thin" / "paste_target.py"  # a GTK text box mirrored into a file
 SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject
+KILL_TIMEOUT_S = 5.0  # `votype kill` waits this long after SIGTERM before it reports a daemon that did not stop
 
 
 def tone_wav(path, seconds=1.0, hz=440, amplitude=8000):
@@ -126,16 +128,42 @@ def test_a_held_service_keeps_the_daemon_in_its_status(held_daemon, status):
         daemon.wait_status("idle", timeout_s=15)
 
 
-@pytest.mark.parametrize("status", ["recording", "polishing"])
+@pytest.mark.parametrize("status", ["recording", "processing", "polishing"])
 def test_the_daemon_can_be_stopped_in_a_status(held_daemon, status):
-    """Processing is left out: the Python daemon's exit then waits for the ASR requests in flight (the
-    interpreter joins the ThreadPoolExecutor workers), up to the ASR timeout. Found 2026-10-06, not decided."""
     daemon, _held = held_daemon(status)
 
     assert daemon.stop() == 0
     daemon.assert_no_crash()
     blackbox_daemon.wait_until(lambda: not blackbox_daemon.children(daemon.pid) or None, 5, "recorder gone")
     daemon_protocol.wait_socket_free(daemon.root)
+
+
+@pytest.mark.parametrize("status", ["recording", "processing", "polishing"])
+def test_votype_kill_stops_the_daemon_at_once_and_drops_the_recording(real_desktop, held_daemon, tmp_path,
+                                                                      status):
+    """Regression (bd voice_input-8xp, 2026-10-07): SIGTERM while an ASR request was in flight did not end
+    the daemon until the request finished (up to the ASR timeout, 30 s), so `votype kill` gave up after
+    its 5 s and failed. The daemon exits at once in every status; the Recording in progress is dropped:
+    nothing is typed, no Training data row is written, and no recorder is left."""
+    typed = tmp_path / "typed.txt"
+    real_desktop.open_focused([SYSTEM_PYTHON, str(PASTE_TARGET), "votype-paste-target", str(typed)],
+                              "votype-paste-target")
+    daemon, held = held_daemon(status)
+    recorders = daemon.recorder_pids()
+
+    started = time.monotonic()
+    result = daemon.votype("kill", timeout=KILL_TIMEOUT_S + 5)
+    exit_code = daemon.process.wait(timeout=KILL_TIMEOUT_S)
+
+    assert (result.returncode, result.stdout.strip()) == (0, "Daemon stopped"), result.stderr
+    assert time.monotonic() - started < KILL_TIMEOUT_S
+    assert exit_code == 0
+    daemon.assert_no_crash()
+    assert not [pid for pid in recorders if Path(f"/proc/{pid}").exists()]
+    if held is not None:
+        held.release()  # the request in flight is answered, but nobody is left to type its text
+    assert not typed.exists() or typed.read_text(encoding="utf-8") == ""
+    assert not (daemon.root / "transcriptions.csv").exists()
 
 
 def test_a_dictation_is_typed_into_a_focused_window(real_desktop, daemons, held_service, fake_service,
