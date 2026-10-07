@@ -8,17 +8,23 @@ is there for. Only the real services' answers are not covered: the pre-release c
 scripts against them.
 """
 
+import argparse
 import json
 import os
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 import wave
 from pathlib import Path
 
 import pytest
 
-from tests import settings_db
+from tests import votype_cmd
 from tests.fake_http import asr_reply, polish_reply, start_service, stop_service
+from tests.opencc_t2s import to_simplified
+from tests.real import long_recordings as long_recordings_module
 from tests.real import services
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -290,3 +296,204 @@ def test_phoneme_polish_stops_at_a_quota_error(tmp_path, key_file, started, asr_
     assert code == 1
     assert checks == {"phonemes": True, "polish request": False}, output
     assert "stopped: Polish quota exhausted" in output
+
+
+# --- long_recordings -----------------------------------------------------------------------------------
+
+LONG_TEXT = "长录音里的每一句话都要完整地转写出来，" * 40  # 760 characters
+
+
+@pytest.fixture
+def long_fixtures(tmp_path):
+    fixtures = tmp_path / "long"
+    fixtures.mkdir()
+    services.write_tone_wav(fixtures / "long_speech_37s.wav", 37)
+    services.write_tone_wav(fixtures / "long_speech_187s_truncated.wav", 187)
+    return fixtures
+
+
+def long_recordings(*args, cache):
+    return run_script("long_recordings", "--cache", cache, *args, timeout=180)
+
+
+def test_long_recordings_pass_when_both_services_return_the_whole_text(long_fixtures, started, tmp_path):
+    primary, secondary = started(asr_reply(LONG_TEXT)), started(asr_reply(LONG_TEXT))
+
+    code, checks, output = long_recordings("--fixtures", long_fixtures, "--minutes", "--primary-asr", primary.base_url,
+                                           "--secondary-asr", secondary.base_url, cache=tmp_path / "cache")
+
+    assert code == 0, output
+    assert checks == {f"{name} {service}": True for name in ("37s", "187s")
+                      for service in ("primary ASR service", "secondary ASR service")}, output
+    assert len(primary.requests) == len(secondary.requests) == 2
+
+
+def test_long_recordings_fail_on_a_cut_off_text(long_fixtures, started, tmp_path):
+    primary, secondary = started(asr_reply(LONG_TEXT)), started(asr_reply("只有一句。" * 8))  # 40 characters
+
+    code, checks, output = long_recordings("--fixtures", long_fixtures, "--minutes", "--primary-asr", primary.base_url,
+                                           "--secondary-asr", secondary.base_url, cache=tmp_path / "cache")
+
+    assert code == 1
+    assert [name for name, passed in checks.items() if not passed] == ["187s secondary ASR service"], output
+
+
+def test_long_recordings_fail_when_a_service_fails(long_fixtures, started, tmp_path):
+    primary, secondary = started(asr_reply(LONG_TEXT)), started(lambda _request: (503, {"error": "busy"}))
+
+    code, checks, output = long_recordings("--fixtures", long_fixtures, "--minutes", "--primary-asr", primary.base_url,
+                                           "--secondary-asr", secondary.base_url, cache=tmp_path / "cache")
+
+    assert code == 1
+    assert checks == {"37s": False, "187s": False}, output
+    assert "failed_step 'secondary_asr'" in output and "HTTP 503" in output
+
+
+CLIP_TEXTS = {6: "第一段录音讲的是今天早上的会议安排。", 7: "第二段录音说下午要去医院看望朋友。",
+              8: "第三段录音提到晚上的读书计划很重要。", 9: "第四段录音最后总结了这一周的工作。"}
+
+
+def clip_asr(order: list[int]):
+    """An ASR service answering each clip's own text, and the assembled 30 s Recording with the clips'
+    texts in ORDER."""
+    def respond(request):
+        seconds = round(wav_seconds(request))
+        if seconds in CLIP_TEXTS:
+            return 200, {"text": CLIP_TEXTS[seconds]}
+        return 200, {"text": "".join(CLIP_TEXTS[s] for s in order)}
+    return respond
+
+
+@pytest.fixture
+def clips(tmp_path):
+    """Four Recordings of 6-9 s (30 s together) in a stand-in Production root."""
+    root = tmp_path / "production"
+    root.mkdir()
+    for seconds in CLIP_TEXTS:
+        services.write_tone_wav(root / f"recording_2026100{seconds}_120000.wav", seconds, hz=200 + 50 * seconds)
+    return root
+
+
+def assembled(started, tmp_path, clips, order):
+    primary, secondary = started(clip_asr(order)), started(clip_asr(order))
+    result = long_recordings("--fixtures", tmp_path / "none", "--minutes", "0.5", "--recordings", clips,
+                             "--primary-asr", primary.base_url, "--secondary-asr", secondary.base_url,
+                             cache=tmp_path / "cache")
+    return (*result, primary)
+
+
+def test_assembled_recording_passes_with_every_clip_in_order(started, tmp_path, clips):
+    code, checks, output, primary = assembled(started, tmp_path, clips, [6, 7, 8, 9])
+
+    assert checks == {"37s": False, "187s": False,  # no fixtures here
+                      "0.5min primary ASR service": True, "0.5min secondary ASR service": True}, output
+    assert len(primary.requests) == 5  # one votype run per clip, then the assembled Recording
+    cached = list((tmp_path / "cache").glob("clip-texts-*.json"))
+    assert len(cached) == 1 and json.loads(cached[0].read_text())[str(clips / "recording_20261006_120000.wav")] == {
+        "primary ASR service": CLIP_TEXTS[6], "secondary ASR service": CLIP_TEXTS[6]}
+
+
+@pytest.mark.parametrize("order", [[6, 7, 9], [6, 8, 7, 9]], ids=["clip missing", "clips swapped"])
+def test_assembled_recording_fails_when_a_clip_is_missing_or_out_of_order(started, tmp_path, clips, order):
+    _code, checks, output, _primary = assembled(started, tmp_path, clips, order)
+
+    assert checks["0.5min primary ASR service"] is False, output
+
+
+def test_clip_texts_are_cached_per_votype_version(started, tmp_path, clips):
+    assembled(started, tmp_path, clips, [6, 7, 8, 9])
+    _code, checks, _output, primary = assembled(started, tmp_path, clips, [6, 7, 8, 9])
+
+    assert len(primary.requests) == 1  # the clips' texts came from the cache
+    version = votype_cmd.run("--version").stdout.split()[1]
+    assert (tmp_path / "cache" / f"clip-texts-{version}.json").is_file()
+
+
+PIECE_TEXT = "这是长录音其中一段的文字，" * 8  # 104 characters per piece
+
+
+def echo_primary(request):
+    """A Polishing endpoint answering the primary ASR text it was sent (nothing dropped)."""
+    user = request.json()["messages"][1]["content"]
+    return polish_reply(user.split("\n")[0].removeprefix("Chinese ASR: "))(request)
+
+
+@pytest.fixture
+def five_minutes(tmp_path):
+    """312 s: longer than one 290 s piece, so votype takes the long-Recording path."""
+    return services.write_tone_wav(tmp_path / "assembled_5.2min.wav", 312)
+
+
+def polish_args(started, key_file, endpoint_url):
+    primary, secondary = started(asr_reply(PIECE_TEXT)), started(asr_reply(PIECE_TEXT))
+    return argparse.Namespace(primary_asr=primary.base_url, secondary_asr=secondary.base_url,
+                              polishing_endpoint=endpoint_url, polishing_model="test-model",
+                              api_key_file=key_file), primary
+
+
+def test_one_polish_request_for_the_whole_long_text(started, key_file, five_minutes, capsys):
+    endpoint = started(echo_primary)
+    args, primary = polish_args(started, key_file, endpoint.base_url)
+    checks = services.Checks()
+
+    long_recordings_module.check_real_polish(checks, "polish", args, five_minutes)
+
+    assert checks.failed == 0, capsys.readouterr().out
+    assert len(primary.requests) == 2 and len(endpoint.requests) == 1
+    assert PIECE_TEXT + PIECE_TEXT in endpoint.requests[0].json()["messages"][1]["content"]
+
+
+def test_a_polish_output_cut_to_half_fails(started, key_file, five_minutes, capsys):
+    endpoint = started(polish_reply(PIECE_TEXT[:80]))  # far less than the 208 primary characters
+    args, _primary = polish_args(started, key_file, endpoint.base_url)
+    checks = services.Checks()
+
+    long_recordings_module.check_real_polish(checks, "polish", args, five_minutes)
+
+    assert checks.failed == 1 and "ratio 0.38" in capsys.readouterr().out
+
+
+def test_the_stored_long_text_timeout_is_named_in_the_report(started, key_file, five_minutes, capsys):
+    args, _primary = polish_args(started, key_file, "unused")
+    checks = services.Checks()
+
+    long_recordings_module.check_long_timeout(checks, "stored", five_minutes, args, long_recordings_module.STORED_TIMEOUTS,
+                                              1, 0.001)
+
+    output = capsys.readouterr().out
+    assert checks.failed == 0, output
+    assert "'no response within 1.208 s'" in output  # 1 + 0.001 x 208 characters
+
+
+def test_a_timeout_other_than_the_long_text_one_fails(started, key_file, five_minutes, capsys):
+    args, _primary = polish_args(started, key_file, "unused")
+    checks = services.Checks()
+
+    long_recordings_module.check_long_timeout(checks, "stored", five_minutes, args, long_recordings_module.STORED_TIMEOUTS,
+                                              2, 0.001)  # expects 2.208 s; votype waits 1.208 s
+
+    assert checks.failed == 1, capsys.readouterr().out
+
+
+def test_the_endpoint_that_never_answers_holds_the_request_until_the_client_hangs_up():
+    with services.BlackHoleEndpoint() as endpoint:
+        request = urllib.request.Request(endpoint.endpoint + "/chat/completions", b"{}", method="POST")
+        started_at = time.monotonic()
+        with pytest.raises((TimeoutError, urllib.error.URLError)):
+            urllib.request.urlopen(request, timeout=0.5)
+        assert time.monotonic() - started_at >= 0.5
+        assert wait_until(lambda: len(endpoint.closes) == 1)
+    assert endpoint.requests == 1
+
+
+def wait_until(predicate, timeout_s: float = 5) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_opencc_makes_traditional_text_simplified():
+    assert to_simplified("謝謝觀看，這個軟體很好用。abc 123") == "谢谢观看，这个软体很好用。abc 123"

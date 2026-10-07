@@ -1,54 +1,63 @@
 """R1 against the REAL ASR services: long Recordings are transcribed completely and in order.
 
 The regression test the 2026-10-02 rewrite lost (old tests/test_long_audio_regression.py), now run
-through votype's own code: the Recording is trimmed and cut exactly as `pipeline.run` does (pieces
-of up to 290 s, as long as the services take), every piece goes to the real primary (SenseVoice,
-:8040) and secondary (Whisper, :8050) service, with retries, and the texts are joined. Read-only use
-of the services, no Polish quota unless --polish is given.
+through votype itself (`votype --root <tmp> transcribe`, the build VOTYPE_CMD names): it trims and
+cuts the Recording (pieces of up to 290 s, as long as the services take), sends every piece to the
+real primary (SenseVoice, :8040) and secondary (Whisper, :8050) service, with retries, and joins the
+texts; the texts are read from the new transcriptions.csv row. A local endpoint answers Polish ("好"),
+so no Polish quota is used unless --polish is given. Recording proxies in front of the ASR services
+count the requests.
 
 Cases:
   37s, 187s   the real Recordings of the 2026-03-14 bug; each service must return >= 30 / >= 500
               characters (the old tests' thresholds; the bug gave 3 characters / one sentence).
   5/30/60min  real Recordings from the Production config root (read only) joined back to back. Each
-              source clip is first transcribed alone by the same service; its text is the clip's order
-              marker. The long text must contain every clip's text, in order (see check_order). For
+              source clip is first transcribed alone (one votype run per clip); its text is the clip's
+              order marker. The long text must contain every clip's text, in order (see check_order). For
               the secondary (Whisper, -l zh) only clips of Chinese speech are markers: on English
               speech it invents a different Chinese text on every run, though the audio is there; it
               may miss up to 3% of the markers (see MAX_MISSING_SHARE), the primary none.
-  --polish [M] additionally runs the whole pipeline (`pipeline.run`, real Polishing endpoint) on the
-              assembled M-minute Recording (default 5; assemble it first with --minutes M): ONE Polish
-              request for the whole Transcript with the long-text timeout, no retry, output not cut
-              off (see MIN_POLISH_RATIO); a quota error fails the check.
+  --polish [M] additionally, on the assembled M-minute Recording (default 5; assemble it first with
+              --minutes M), three votype runs, each on a new config root:
+              (a) real Polishing endpoint: ONE Polish request for the whole Transcript, nothing reported,
+                  output not cut off (see MIN_POLISH_RATIO); a quota error fails the check;
+              (b) an endpoint that never answers, default timeouts: votype gives up after exactly the
+                  long-text timeout LONG_POLISH_BASE_S + LONG_POLISH_S_PER_CHAR per primary character
+                  (about 100 s for 5 minutes; no quota);
+              (c) the same with short timeout settings stored: the long-text timeout comes from the stored
+                  long-polish-base-s and long-polish-s-per-char, not from polish-timeout-s (no quota).
 
 Usage (host, repo root; the Docker sandbox has no network):
   python3 -m tests.real.long_recordings [--minutes 5 30 60] [--fixtures local/fixtures/long] [--polish [M]]
 Exit status 0 when every check passes. Nothing is written outside --cache (assembled Recordings and
-per-clip texts; they hold the user's speech, never commit them) and a temporary config root.
+per-clip texts; they hold the user's speech, never commit them) and temporary config roots.
 """
 
 import argparse
 import difflib
 import json
+import re
 import sys
 import tempfile
-import time
 import wave
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from unittest import mock
 
+from tests import settings_db, votype_cmd
+from tests.opencc_t2s import to_simplified
 from tests.quota import is_quota_error
-from tests.real import services as real_services
-from votype import audio, chinese, config, pipeline, polish
-from votype.asr import AsrService
-from votype.reporting import Reporter
-from votype.settings import PRIMARY_ASR
+from tests.real import services
+from tests.real.services import BlackHoleEndpoint, Checks, FixedTextPolish, RecordingProxy, Transcription
 
 REPO = Path(__file__).resolve().parents[2]
 PRODUCTION_ROOT = Path.home() / ".config" / "voice-input"
 DEFAULT_CACHE = Path.home() / ".cache" / "votype-tests" / "long-recordings"
 FIXTURES = {"37s": ("long_speech_37s.wav", 30), "187s": ("long_speech_187s_truncated.wav", 500)}
+PRIMARY, SECONDARY = "primary ASR service", "secondary ASR service"
+SERVICES = (PRIMARY, SECONDARY)
+CSV_COLUMN = {PRIMARY: "primary_asr", SECONDARY: "secondary_asr"}
+FAILED_STEPS = {PRIMARY: {"primary_asr", "primary_asr_pieces"}, SECONDARY: {"secondary_asr"}}
 CLIP_MIN_S, CLIP_MAX_S = 5.0, 60.0  # source clips: real dictation, each well inside one piece
 MARKER_MIN_CHARS = 10  # a clip whose own text is shorter cannot serve as an order marker
 ANCHOR_CHARS = 4  # only a match this long moves the walk on: "这个" occurs in every clip
@@ -66,12 +75,28 @@ CHINESE_SHARE = 0.5  # Whisper runs with -l zh: on English speech it invents a d
 # 0.81-0.85 of the primary length (2026-10-05), every passage still present; completeness is this
 # ratio, not character recall. Far less means text was dropped or cut off.
 MIN_POLISH_RATIO, MAX_POLISH_RATIO = 0.7, 1.3
+# The long-text Polish timeout's defaults (R9 settings long-polish-base-s and long-polish-s-per-char).
+LONG_POLISH_BASE_S, LONG_POLISH_S_PER_CHAR = 60, 0.03
+# (c): short values stored in settings.db; the normal timeout differs, so using it instead shows.
+STORED_TIMEOUTS = {"polish-timeout-s": "5", "long-polish-base-s": "1", "long-polish-s-per-char": "0.001"}
+STORED_NORMAL_TIMEOUT_S, STORED_LONG_BASE_S, STORED_LONG_S_PER_CHAR = 5, 1, 0.001
 
 
 @dataclass(frozen=True)
 class Clip:
     path: Path
     duration_s: float
+
+
+@dataclass(frozen=True)
+class Urls:
+    """The services the votype runs use."""
+
+    primary: str
+    secondary: str
+    polishing: str
+    model: str
+    key_file: Path
 
 
 def wav_duration(path: Path) -> float:
@@ -84,28 +109,52 @@ def assembled_path(cache: Path, minutes: float) -> Path:
 
 
 def norm(text: str) -> str:
-    return "".join(c for c in chinese.to_simplified(text).lower() if c.isalnum())
+    return "".join(c for c in to_simplified(text).lower() if c.isalnum())
 
 
-def transcribe_recording(primary: AsrService, secondary: AsrService,
-                         wav_bytes: bytes) -> tuple[dict[str, str], int]:
-    """votype's steps before Polish: cut, both services per piece (with retries), join.
+def store(root: Path, urls: Urls) -> None:
+    settings_db.write_rows(root, primary_asr=urls.primary, secondary_asr=urls.secondary,
+                           secondary_asr_state=settings_db.ON, polish=settings_db.ON,
+                           polishing_endpoint=urls.polishing, polishing_model=urls.model,
+                           api_key_file=str(urls.key_file), phoneme_service_state=settings_db.OFF)
 
-    Returns ({service: text}, number of pieces).
-    """
-    pieces = audio.cut(wav_bytes)
-    results = pipeline.transcribe_both(primary, secondary, pieces)
-    texts = {}
-    for service, outcomes in zip((primary, secondary), results):
-        errors = [error for _text, error in outcomes if error is not None]
-        if errors:
-            raise RuntimeError(f"{service.name} failed for {len(errors)} of {len(pieces)} pieces: {errors[0]}")
-        texts[service.name] = pipeline.join_texts([text for text, _error in outcomes])
-    return texts, len(pieces)
+
+@dataclass
+class LongRun:
+    """One votype run with recording proxies in front of both ASR services and a local Polishing endpoint."""
+
+    run: Transcription
+    requests: dict[str, int]  # per ASR service: the requests it got (one per piece, plus retries)
+
+    def texts(self) -> dict[str, str]:
+        return {service: self.run.row.get(CSV_COLUMN[service], "") for service in SERVICES}
+
+    def failure(self) -> str:
+        """Why the run counts as failed (any service failed for any piece, anything reported), or ""."""
+        failure = self.run.failure()
+        if self.run.returncode != 0:
+            failure = f"exit code {self.run.returncode}; {failure}"
+        return failure
+
+
+def transcribe_long(recording: Path, args: argparse.Namespace, root: Path | None = None) -> LongRun:
+    """`votype transcribe RECORDING` on ROOT (default: a new temporary root) with the real ASR services
+    behind recording proxies and Polish answered locally."""
+    with ExitStack() as stack:
+        if root is None:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="votype-long-")))
+        primary = stack.enter_context(RecordingProxy(args.primary_asr))
+        secondary = stack.enter_context(RecordingProxy(args.secondary_asr))
+        polishing = stack.enter_context(FixedTextPolish())
+        key_file = root / "unused-api-key"
+        key_file.write_text("unused-key\n")
+        store(root, Urls(primary.endpoint, secondary.endpoint, polishing.endpoint, services.POLISHING_MODEL, key_file))
+        run = services.transcribe(root, recording)
+    return LongRun(run, {PRIMARY: len(primary.requests), SECONDARY: len(secondary.requests)})
 
 
 def chinese_chars(text: str) -> str:
-    return "".join(c for c in chinese.to_simplified(text) if "\u4e00" <= c <= "\u9fff")
+    return "".join(c for c in to_simplified(text) if "一" <= c <= "鿿")
 
 
 def check_order(clip_texts: list[str], text: str, markers: set[int]) -> tuple[float, list[int]]:
@@ -154,7 +203,7 @@ def _main_diagonal(anchors: list[difflib.Match]) -> list[difflib.Match]:
 def is_chinese_speech(primary_text: str) -> bool:
     """Most of the primary text is Chinese characters (SenseVoice transcribes English as English)."""
     letters = [c for c in primary_text if c.isalnum()]
-    return sum("\u4e00" <= c <= "\u9fff" for c in letters) >= CHINESE_SHARE * len(letters)
+    return sum("一" <= c <= "鿿" for c in letters) >= CHINESE_SHARE * len(letters)
 
 
 def source_clips(root: Path) -> list[Clip]:
@@ -169,23 +218,32 @@ def source_clips(root: Path) -> list[Clip]:
     return clips
 
 
-def clip_markers(clips: list[Clip], services: list[AsrService], cache: Path) -> dict[str, dict[str, str | None]]:
-    """{clip path: {service name: text of the clip alone}}, cached per clip."""
-    cache_file = cache / "clip-texts.json"
+def votype_version() -> str:
+    """X of `votype --version` ("votype X"): the clip texts are cached per votype version."""
+    result = votype_cmd.run("--version", check_crash=False)
+    match = re.fullmatch(r"votype (\S+)", result.stdout.strip())
+    if result.returncode != 0 or match is None:
+        raise RuntimeError(f"votype --version: exit {result.returncode}, {result.stdout!r} {result.stderr!r}")
+    return match.group(1)
+
+
+def marker_texts(long_run: LongRun) -> dict[str, str | None]:
+    """{service: the clip's text}; None for a service the run reports as failed (or no row, a crash)."""
+    if not long_run.run.rows or long_run.run.crash:
+        return dict.fromkeys(SERVICES)
+    failed = set(long_run.run.row.get("failed_step", "").split("+"))
+    return {service: None if failed & FAILED_STEPS[service] else long_run.run.row.get(CSV_COLUMN[service], "")
+            for service in SERVICES}
+
+
+def clip_markers(clips: list[Clip], args: argparse.Namespace, cache: Path) -> dict[str, dict[str, str | None]]:
+    """{clip path: {service name: text of the clip alone}}, cached per clip and votype version."""
+    cache_file = cache / f"clip-texts-{votype_version()}.json"
     known = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.exists() else {}
     todo = [clip for clip in clips if str(clip.path) not in known]
-
-    def transcribe_clip(clip: Clip) -> tuple[str, dict[str, str | None]]:
-        data = audio.trim_leading_clipping(clip.path)
-        texts = {}
-        for service in services:
-            [(text, error)] = pipeline.transcribe_all(service, [audio.Piece(0.0, clip.duration_s, data)])
-            texts[service.name] = text if error is None else None
-        return str(clip.path), texts
-
-    with ThreadPoolExecutor(max_workers=pipeline.ASR_REQUESTS_PER_SERVICE) as pool:
-        for path, texts in pool.map(transcribe_clip, todo):
-            known[path] = texts
+    with tempfile.TemporaryDirectory(prefix="votype-long-clips-") as tmp:
+        for clip in todo:  # one votype run after the other, on one config root
+            known[str(clip.path)] = marker_texts(transcribe_long(clip.path, args, Path(tmp)))
     cache_file.write_text(json.dumps(known, ensure_ascii=False, indent=1), encoding="utf-8")
     return known
 
@@ -210,96 +268,107 @@ def assemble(clips: list[Clip], minutes: float, cache: Path) -> tuple[Path, list
     return out, chosen
 
 
-class Checks:
-    def __init__(self) -> None:
-        self.failed = 0
-
-    def check(self, ok: bool, label: str, detail: str) -> None:
-        if not ok:
-            self.failed += 1
-        print(f"{'PASS' if ok else 'FAIL'}  {label}: {detail}", flush=True)
-
-
-def run_fixtures(checks: Checks, services: list[AsrService], fixtures: Path) -> None:
+def run_fixtures(checks: Checks, args: argparse.Namespace) -> None:
     for name, (filename, min_chars) in FIXTURES.items():
-        path = fixtures / filename
+        path = args.fixtures / filename
         if not path.exists():
             checks.check(False, name, f"fixture missing: {path}")
             continue
-        start = time.monotonic()
-        try:
-            texts, pieces = transcribe_recording(*services, audio.trim_leading_clipping(path))
-        except RuntimeError as exc:
-            checks.check(False, name, str(exc))
+        long_run = transcribe_long(path, args)
+        failure = long_run.failure()
+        if failure:
+            checks.check(False, name, f"{failure}; errors.log: {long_run.run.errors.strip()[:500]}")
             continue
-        elapsed = time.monotonic() - start
-        for service in services:
-            text = texts[service.name]
-            checks.check(len(text) >= min_chars, f"{name} {service.name}",
-                         f"{len(text)} chars (>= {min_chars}), {pieces} piece(s), {elapsed:.1f} s; ends {text[-20:]!r}")
+        texts = long_run.texts()
+        for service in SERVICES:
+            text = texts[service]
+            checks.check(len(text) >= min_chars, f"{name} {service}",
+                         f"{len(text)} chars (>= {min_chars}), {long_run.requests[service]} request(s), "
+                         f"{long_run.run.elapsed_s:.1f} s; ends {text[-20:]!r}")
 
 
-def run_assembled(checks: Checks, services: list[AsrService], minutes: float, clips: list[Clip],
-                  markers: dict[str, dict[str, str | None]], cache: Path) -> None:
-    usable = [c for c in clips if all(len(norm(markers[str(c.path)][s.name] or "")) >= MARKER_MIN_CHARS
-                                      for s in services)]
-    recording, chosen = assemble(usable, minutes, cache)
+def run_assembled(checks: Checks, args: argparse.Namespace, minutes: float, clips: list[Clip],
+                  markers: dict[str, dict[str, str | None]]) -> None:
+    usable = [c for c in clips if all(len(norm(markers[str(c.path)][s] or "")) >= MARKER_MIN_CHARS for s in SERVICES)]
+    recording, chosen = assemble(usable, minutes, args.cache)
     duration = sum(c.duration_s for c in chosen)
-    start = time.monotonic()
-    try:
-        texts, pieces = transcribe_recording(*services, recording.read_bytes())
-    except RuntimeError as exc:
-        checks.check(False, f"{minutes:g}min", str(exc))
+    long_run = transcribe_long(recording, args)
+    failure = long_run.failure()
+    if failure:
+        checks.check(False, f"{minutes:g}min", f"{failure}; errors.log: {long_run.run.errors.strip()[:500]}")
         return
-    elapsed = time.monotonic() - start
+    texts = long_run.texts()
     recording.with_suffix(".texts.json").write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
     chosen_texts = [markers[str(c.path)] for c in chosen]
-    chinese_clips = {i for i, clip_texts in enumerate(chosen_texts) if is_chinese_speech(clip_texts[services[0].name])}
-    for service, marker_clips, max_missing in zip(services, (set(range(len(chosen))), chinese_clips),
+    chinese_clips = {i for i, clip_texts in enumerate(chosen_texts) if is_chinese_speech(clip_texts[PRIMARY])}
+    for service, marker_clips, max_missing in zip(SERVICES, (set(range(len(chosen))), chinese_clips),
                                                   MAX_MISSING_SHARE):
-        expected = [clip_texts[service.name] for clip_texts in chosen_texts]
-        recall, missing = check_order(expected, texts[service.name], marker_clips)
+        expected = [clip_texts[service] for clip_texts in chosen_texts]
+        recall, missing = check_order(expected, texts[service], marker_clips)
         used = sum(len(chinese_chars(expected[i])) >= MARKER_MIN_CHARS for i in marker_clips)
         ok = len(missing) <= max_missing * used and recall >= MIN_TOTAL_RECALL
-        checks.check(ok, f"{minutes:g}min {service.name}",
-                     f"{duration:.0f} s from {len(chosen)} clips ({used} markers), {pieces} pieces, "
-                     f"both services {elapsed:.1f} s; in-order recall {recall:.3f} (>= {MIN_TOTAL_RECALL}), "
+        checks.check(ok, f"{minutes:g}min {service}",
+                     f"{duration:.0f} s from {len(chosen)} clips ({used} markers), "
+                     f"{long_run.requests[service]} requests, votype run {long_run.run.elapsed_s:.1f} s; "
+                     f"in-order recall {recall:.3f} (>= {MIN_TOTAL_RECALL}), "
                      f"missing clips {missing} (<= {max_missing:.0%} of markers)")
 
 
-def run_polish(checks: Checks, services: list[AsrService], recording: Path, key_file: Path) -> None:
-    """The whole pipeline on a long Recording, real Polish included, in a throwaway config root.
+def polish_run(recording: Path, args: argparse.Namespace, polishing_endpoint: str,
+               timeouts: dict[str, str] | None = None) -> Transcription:
+    """votype on RECORDING with the real ASR services and this Polishing endpoint, on a new root;
+    TIMEOUTS are stored as settings rows (none: the defaults)."""
+    with tempfile.TemporaryDirectory(prefix="votype-long-polish-") as tmp:
+        root = Path(tmp)
+        store(root, Urls(args.primary_asr, args.secondary_asr, polishing_endpoint, args.polishing_model,
+                         args.api_key_file))
+        if timeouts:
+            settings_db.update_rows(root, timeouts)
+        return services.transcribe(root, recording)
 
-    Polish must be ONE request for the whole Transcript, with the timeout for long text.
-    """
-    reported = []
-    with mock.patch.object(pipeline, "polish", wraps=pipeline.polish) as polish_spy, \
-            tempfile.TemporaryDirectory(prefix="votype-long-") as root_dir:
-        root = config.ConfigRoot(Path(root_dir))
-        api_key = config.read_api_key(key_file)
-        settings = pipeline.PipelineSettings(
-            primary=services[0], secondary=services[1],
-            polishing=polish.PolishingSettings(real_services.POLISHING_ENDPOINT, real_services.POLISHING_MODEL,
-                                               api_key),
-            system_prompt=polish.default_system_prompt(), single_asr=PRIMARY_ASR)
-        reporter = Reporter(root.error_log, notify=lambda _summary, body: reported.append(body), secrets=(api_key,))
-        start = time.monotonic()
-        result = pipeline.run(recording, settings, root, reporter=reporter)
-        elapsed = time.monotonic() - start
-    requests = [call.args[3] if len(call.args) > 3 else call.kwargs.get("timeout_s")  # one timeout per request
-                for call in polish_spy.call_args_list]
-    if any(is_quota_error(message) for message in reported):
-        checks.check(False, "polish", f"stopped: Polish quota exhausted ({reported[0][:200]})")
-        return
-    primary = result.transcript.primary if result.transcript else ""
-    ratio = len(result.final_text) / max(len(primary), 1)
-    expected_timeout = polish.long_polish_timeout_s(result.transcript) if result.transcript else None
-    ok = not reported and requests == [expected_timeout] and MIN_POLISH_RATIO <= ratio <= MAX_POLISH_RATIO
-    checks.check(ok, f"polish {recording.name}",
-                 f"{elapsed:.1f} s end to end, {len(requests)} Polish request(s) with timeout "
-                 f"{requests[0] if requests else None} s (expected 1 with {expected_timeout} s), final "
-                 f"{len(result.final_text)} chars / primary {len(primary)} (ratio {ratio:.2f}, "
-                 f"{MIN_POLISH_RATIO}-{MAX_POLISH_RATIO}), failures {reported}")
+
+def run_polish(checks: Checks, args: argparse.Namespace, recording: Path) -> None:
+    """A long Recording's Polish is ONE request for the whole Transcript, with the timeout for long text."""
+    name = f"polish {recording.name}"
+    check_real_polish(checks, name, args, recording)
+    check_long_timeout(checks, f"{name} default long-text timeout", recording, args, None,
+                       LONG_POLISH_BASE_S, LONG_POLISH_S_PER_CHAR)
+    check_long_timeout(checks, f"{name} stored long-text timeout", recording, args, STORED_TIMEOUTS,
+                       STORED_LONG_BASE_S, STORED_LONG_S_PER_CHAR)
+
+
+def check_real_polish(checks: Checks, name: str, args: argparse.Namespace, recording: Path) -> None:
+    """(a) the real Polishing endpoint: one request, nothing reported, the output not cut off."""
+    with RecordingProxy(args.polishing_endpoint, services.POLISH_RELAY_TIMEOUT_S * 5) as proxy:
+        real = polish_run(recording, args, proxy.endpoint)
+    reported = real.errors + real.stderr
+    if is_quota_error(reported):
+        checks.check(False, name, f"stopped: Polish quota exhausted ({reported.strip()[:200]})")
+    else:
+        primary, polished = real.row.get("primary_asr", ""), real.row.get("polished", "")
+        ratio = len(polished) / max(len(primary), 1)
+        failure = real.failure()
+        checks.check(not failure and len(proxy.requests) == 1 and MIN_POLISH_RATIO <= ratio <= MAX_POLISH_RATIO,
+                     name, f"{real.elapsed_s:.1f} s end to end, {len(proxy.requests)} Polish request(s) (want 1), "
+                     f"polished {len(polished)} chars / primary {len(primary)} (ratio {ratio:.2f}, "
+                     f"{MIN_POLISH_RATIO}-{MAX_POLISH_RATIO}){f'; {failure}' if failure else ''}")
+
+
+def check_long_timeout(checks: Checks, name: str, recording: Path, args: argparse.Namespace,
+                       timeouts: dict[str, str] | None, base_s: float, s_per_char: float) -> None:
+    """An endpoint that never answers: votype's report names exactly the long-text timeout for this
+    run's primary text, base_s + s_per_char per character (formatted as votype prints it, :g)."""
+    with BlackHoleEndpoint() as endpoint:
+        run = polish_run(recording, args, endpoint.endpoint, timeouts)
+    primary = run.row.get("primary_asr", "")
+    expected_s = base_s + s_per_char * len(primary)
+    message = f"no response within {expected_s:g} s"
+    ok = endpoint.requests == 1 and message in run.errors and bool(primary)
+    if timeouts is not None:
+        ok = ok and expected_s != STORED_NORMAL_TIMEOUT_S
+    checks.check(ok, name, f"{endpoint.requests} Polish request(s) (want 1); want {message!r} "
+                           f"({base_s:g} + {s_per_char:g} x {len(primary)} chars) in errors.log: "
+                           f"{run.errors.strip()[:300]!r}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -308,25 +377,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", type=Path, default=REPO / "local" / "fixtures" / "long")
     parser.add_argument("--recordings", type=Path, default=PRODUCTION_ROOT, help="read only")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
-    parser.add_argument("--primary-asr", default=real_services.PRIMARY_ASR_URL)
-    parser.add_argument("--secondary-asr", default=real_services.SECONDARY_ASR_URL)
+    parser.add_argument("--primary-asr", default=services.PRIMARY_ASR_URL)
+    parser.add_argument("--secondary-asr", default=services.SECONDARY_ASR_URL)
     parser.add_argument("--polish", type=float, nargs="?", const=5, metavar="MINUTES",
-                        help="also run the whole pipeline with real Polish on the assembled Recording "
-                             "of MINUTES (default 5; one Polish request for the whole text)")
-    parser.add_argument("--api-key-file", type=Path, default=real_services.API_KEY_FILE)
+                        help="also run votype with real Polish on the assembled Recording of MINUTES (default 5; "
+                             "one Polish request for the whole text), then twice against an endpoint that "
+                             "never answers (the long-text timeout, default and stored)")
+    parser.add_argument("--polishing-endpoint", default=services.POLISHING_ENDPOINT)
+    parser.add_argument("--polishing-model", default=services.POLISHING_MODEL)
+    parser.add_argument("--api-key-file", type=Path, default=services.API_KEY_FILE)
     args = parser.parse_args(argv)
-    services = [AsrService("primary ASR service", args.primary_asr, real_services.PRIMARY_MODEL),
-                AsrService("secondary ASR service", args.secondary_asr, real_services.SECONDARY_MODEL)]
+    args.fixtures, args.cache = args.fixtures.resolve(), args.cache.expanduser().resolve()
+    args.api_key_file = args.api_key_file.expanduser().resolve()
     args.cache.mkdir(parents=True, exist_ok=True)
     checks = Checks()
-    run_fixtures(checks, services, args.fixtures)
+    run_fixtures(checks, args)
     if args.minutes:
         clips = source_clips(args.recordings)
-        markers = clip_markers(clips, services, args.cache)
+        markers = clip_markers(clips, args, args.cache)
         for minutes in args.minutes:
-            run_assembled(checks, services, minutes, clips, markers, args.cache)
+            run_assembled(checks, args, minutes, clips, markers)
     if args.polish is not None:
-        run_polish(checks, services, assembled_path(args.cache, args.polish), args.api_key_file)
+        run_polish(checks, args, assembled_path(args.cache, args.polish))
     print(f"{'FAILED' if checks.failed else 'PASSED'}: {checks.failed} failed check(s)")
     return 1 if checks.failed else 0
 
