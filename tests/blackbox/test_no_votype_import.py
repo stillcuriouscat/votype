@@ -11,7 +11,6 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
 STILL_IMPORTING = {
-    "features/conftest.py",
     "real/asr_contract.py",
     "real/long_recordings.py",
     "real/phoneme_polish.py",
@@ -27,7 +26,6 @@ STILL_IMPORTING = {
     "thin/test_package.py",
     "thin/test_paste_typing.py",
     "thin/test_recorder_fallback.py",
-    "thin/test_settings_page.py",
 }
 
 
