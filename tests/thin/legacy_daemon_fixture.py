@@ -107,4 +107,7 @@ def start_daemon(fake_service, tmp_path):
         process.communicate(timeout=10)
     for root in roots:
         for pid in live_recorders(root):
-            os.kill(pid, signal.SIGKILL)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:  # it exited since it was listed (PDEATHSIG of the killed daemon)
+                pass
