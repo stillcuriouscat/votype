@@ -20,11 +20,14 @@ and a private HOME/XDG dirs; pass it to every process under test. Nothing reache
 bus or audio. Every process runs in its own process group and is gone after the `with` block.
 """
 
+import array
+import math
 import os
 import re
 import signal
 import subprocess
 import time
+import wave
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -149,6 +152,22 @@ class RealSession:
 
     def notifications(self) -> list[Notification]:
         return parse_notifications(self.notify_log.read_text(encoding="utf-8", errors="replace"))
+
+    def notify_call_lines(self) -> list[str]:
+        """The raw "member=Notify" lines of dbus-monitor's log, one per Notify call, however it is formatted."""
+        return [line for line in self.notify_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                if "member=Notify" in line]
+
+
+def tone_wav(path: Path, seconds: float = 1.0, hz: int = 440, amplitude: int = 8000, rate: int = 16000) -> Path:
+    """A mono 16-bit WAV of a sine tone, for play()."""
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(array.array("h", (int(amplitude * math.sin(2 * math.pi * hz * i / rate))
+                                          for i in range(int(seconds * rate)))).tobytes())
+    return path
 
 
 def session_env(home: Path) -> dict:
