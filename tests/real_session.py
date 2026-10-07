@@ -219,6 +219,26 @@ class RealSession:
             f"{raw_calls} Notify calls in the dbus-monitor log, but {len(found)} parsed:\n{before}")
         return [notification for notification in found if notification.app_name != BARRIER_APP]
 
+    def notifications_after_barrier(self) -> list[Notification]:
+        """Every notification sent on this session's bus before this call (the barriers excluded).
+
+        For "what did votype report" once votype has exited: a real notify-send returns after the server
+        answered, but dbus-monitor may not have written the call yet. So this sends a barrier notification
+        and waits until the monitor logged it: the bus delivers to the monitor in order, so everything sent
+        before is in the log too. Every raw Notify call in the log must have been parsed: a call the parser
+        cannot read would vanish, and `== []` would pass for nothing.
+        """
+        token = f"barrier-{time.monotonic_ns()}"
+        subprocess.run(["notify-send", f"--app-name={BARRIER_APP}", token, token], env=self.env, check=True,
+                       timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        log = wait_for(lambda: (text := self.notify_log.read_text(encoding="utf-8", errors="replace"))
+                       and any(n.summary == token for n in parse_notifications(text)) and text)
+        parsed = parse_notifications(log)
+        raw = sum(1 for line in log.splitlines() if line.startswith("method call ") and "member=Notify" in line)
+        assert raw == len(parsed), f"{raw} Notify calls on the bus, {len(parsed)} parsed:\n{log}"
+        before = parsed[:next(i for i, n in enumerate(parsed) if n.summary == token)]
+        return [n for n in before if n.app_name != BARRIER_APP]
+
 
 
 def tone_wav(path: Path, seconds: float = 1.0, hz: int = 440, amplitude: int = 8000, rate: int = 16000) -> Path:

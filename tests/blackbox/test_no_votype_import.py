@@ -24,8 +24,6 @@ STILL_IMPORTING = {
     "thin/test_daemon_units.py",
     "thin/test_desktop.py",
     "thin/test_kitty_chunks.py",
-    "thin/test_no_filler_removal.py",
-    "thin/test_no_signal.py",
     "thin/test_package.py",
     "thin/test_paste_typing.py",
     "thin/test_polish_off.py",
@@ -35,8 +33,6 @@ STILL_IMPORTING = {
     "thin/test_settings_db.py",
     "thin/test_settings_page.py",
     "thin/test_settings_store.py",
-    "thin/test_short_transcript.py",
-    "thin/test_transcribe_cli.py",
 }
 
 
