@@ -16,10 +16,12 @@ mod polish;
 mod py;
 mod py_unicode;
 mod pyjson;
+mod readline;
 #[allow(dead_code)] // Recording names and retention: used by the daemon slice
 mod recordings;
 mod reporting;
 mod settings;
+mod setup;
 mod training_data;
 mod urlsplit;
 mod wave;
