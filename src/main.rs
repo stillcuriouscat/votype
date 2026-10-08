@@ -11,6 +11,7 @@ mod config;
 mod daemon;
 mod error;
 mod http_client;
+mod http_server;
 mod pipeline;
 mod polish;
 mod py;
@@ -20,6 +21,8 @@ mod pyjson;
 mod recordings;
 mod reporting;
 mod settings;
+#[allow(dead_code)] // started by the daemon (a later slice)
+mod settings_page;
 mod training_data;
 mod urlsplit;
 mod wave;

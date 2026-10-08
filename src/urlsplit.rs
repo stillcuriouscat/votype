@@ -7,7 +7,6 @@ use unicode_normalization::UnicodeNormalization;
 pub struct SplitResult {
     pub scheme: String,
     pub netloc: String,
-    #[allow(dead_code)] // part of the split, not read by the URL check
     pub path: String,
     pub query: String,
     pub fragment: String,
