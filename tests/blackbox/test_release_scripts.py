@@ -26,11 +26,13 @@ from tests.e2e import candidate_e2e
 from tests.fake_http import asr_reply
 from tests.gate import desktop_gate
 from tests.real import services
+from tests.virtual_microphone import recorded_samples
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRE_RELEASE_CHECK = REPO_ROOT / "scripts" / "pre-release-check"
 LIFECYCLE = REPO_ROOT / "scripts" / "verify-deb-lifecycle.sh"
 SYSTEM_PYTHON = "/usr/bin/python3"  # what the host and the gate container run the scripts with: no pytest
+MIC_DELAY_S = 1.5  # a slow microphone delivers the sound this late: longer than the tone, as under heavy load
 
 
 def test_candidate_argv_runs_the_extracted_package():
@@ -70,6 +72,11 @@ def samples(path: Path) -> bytes:
         return wav.readframes(wav.getnframes())
 
 
+def wait_until_it_records(path: Path) -> None:
+    """Until the recorder writing `path` streams from the microphone (before anything is played into it)."""
+    blackbox_daemon.wait_until(lambda: recorded_samples(path)[0], 10, f"{path.name} gets samples")
+
+
 def test_the_private_microphone_is_the_default_source_and_records_digital_zero(private_dir):
     with desktop_gate.private_pipewire() as audio:
         assert audio.default_source() == desktop_gate.MIC_SOURCE
@@ -89,9 +96,8 @@ def test_the_fixture_played_into_the_private_microphone_is_recorded(private_dir)
     fixture = services.write_tone_wav(private_dir / "fixture.wav", 1.0, amplitude=8000)
     with desktop_gate.private_pipewire() as audio:
         recorder = record(private_dir / "heard.wav")
-        time.sleep(0.5)
-        audio.play(fixture)
-        time.sleep(0.3)
+        wait_until_it_records(private_dir / "heard.wav")
+        audio.play(fixture, into=private_dir / "heard.wav")
         stop(recorder)
     assert desktop_gate.pcm_rms(samples(private_dir / "heard.wav")) > 1000
 
@@ -101,8 +107,8 @@ def test_a_recorder_whose_server_stops_prints_the_measured_text(private_dir):
     tone = desktop_gate.write_tone(private_dir / "tone.wav")
     with desktop_gate.private_pipewire() as audio:
         recorder = record(private_dir / "died.wav")
-        time.sleep(1.0)
-        audio.play(tone)
+        wait_until_it_records(private_dir / "died.wav")
+        audio.play(tone, into=private_dir / "died.wav")
         audio.stop_server()
         code = recorder.wait(timeout=10)  # it ends by itself, before any SIGTERM
         err = recorder.stderr.read()
@@ -114,6 +120,39 @@ def test_a_recorder_whose_server_stops_prints_the_measured_text(private_dir):
     assert any(samples(private_dir / "died.wav"))  # the Recording holds the tone
 
 
+def test_play_returns_once_the_recording_holds_all_of_the_tone(private_dir):
+    """Regression (bd voice_input-0vp, 2026-10-08): PrivateAudio.play() returned when pw-play ended. A microphone
+    that delivers late, as under load, had not delivered the tone then, so a recorder stopped at once held none
+    of it (the race RealSession.play() had: flaky test_kitty_chunks, 2026-10-07)."""
+    tone = desktop_gate.write_tone(private_dir / "tone.wav", 0.5)
+    with desktop_gate.private_pipewire(mic_delay_s=MIC_DELAY_S) as audio:
+        recorder = record(private_dir / "heard.wav")
+        wait_until_it_records(private_dir / "heard.wav")
+        audio.play(tone, into=private_dir / "heard.wav")
+        stop(recorder)
+    recorded, _rate = recorded_samples(private_dir / "heard.wav")
+
+    loud = [i for i, sample in enumerate(recorded) if abs(sample) >= 750]  # a quarter of write_tone's amplitude
+    assert loud, "the recording holds none of the tone"
+    assert loud[-1] - loud[0] >= 0.5 * desktop_gate.CAPTURE_RATE - 40, (loud[0], loud[-1], len(recorded))  # all of it
+
+
+def daemon_whose_recorder_dies(real_desktop, daemons, root: Path, tone: Path, mic_delay_s: float = 0.0):
+    """The gate's recorder_died step on the real daemon, pointed at the private PipeWire like the gate's drop-in
+    does: a Recording, the tone into the microphone, the server stops, `votype stop`; returns the daemon (idle)."""
+    with desktop_gate.private_pipewire(mic_delay_s=mic_delay_s) as audio:
+        daemon = daemons(root, env={**real_desktop.env, "PIPEWIRE_REMOTE": str(desktop_gate.PRIVATE_REMOTE)})
+        assert daemon.votype("start").returncode == 0
+        [recorder] = daemon.recorder_pids()
+        assert desktop_gate.process_env(recorder, "PIPEWIRE_REMOTE") == str(desktop_gate.PRIVATE_REMOTE)
+        audio.play_to_recorder(tone, recorder)  # as the gate's step does
+        audio.stop_server()
+        blackbox_daemon.wait_until(lambda: not desktop_gate.running(recorder), 10, "the recorder exits")
+        daemon.votype("stop")
+        daemon.wait_status("idle", timeout_s=30)
+    return daemon
+
+
 def test_the_daemon_reports_its_recorder_dying_with_the_gate_message(private_dir, real_desktop, daemons,
                                                                      fake_service, tmp_path):
     """The gate's recorder_died step end to end: the real daemon, pointed at the private PipeWire like the
@@ -123,21 +162,27 @@ def test_the_daemon_reports_its_recorder_dying_with_the_gate_message(private_dir
     settings_db.write_rows(root, primary_asr=fake_service(asr_reply("录到的内容")).base_url, polish=settings_db.OFF)
     tone = desktop_gate.write_tone(private_dir / "tone.wav")
     reason = desktop_gate.SERVER_GONE[desktop_gate.pipewire_version()]
-    with desktop_gate.private_pipewire() as audio:
-        daemon = daemons(root, env={**real_desktop.env, "PIPEWIRE_REMOTE": str(desktop_gate.PRIVATE_REMOTE)})
-        assert daemon.votype("start").returncode == 0
-        [recorder] = daemon.recorder_pids()
-        assert desktop_gate.process_env(recorder, "PIPEWIRE_REMOTE") == str(desktop_gate.PRIVATE_REMOTE)
-        audio.play(tone)
-        audio.stop_server()
-        blackbox_daemon.wait_until(lambda: not desktop_gate.running(recorder), 10, "the recorder exits")
-        daemon.votype("stop")
-        daemon.wait_status("idle", timeout_s=30)
+    daemon = daemon_whose_recorder_dies(real_desktop, daemons, root, tone)
     rows = services.csv_rows(root)
 
     assert desktop_gate.interrupted_message(reason).search(daemon.errors_log()), daemon.errors_log()
     assert len(rows) == 1 and rows[0]["failed_step"] != "no_signal"
     assert [n.app_name for n in real_desktop.notifications() if re.search(reason, n.body)] == ["Votype"]
+
+
+def test_the_recorder_died_step_records_the_tone_when_the_microphone_is_slow(private_dir, real_desktop, daemons,
+                                                                            fake_service, tmp_path):
+    """Regression (bd voice_input-0vp): the same with a microphone that delivers late. PrivateAudio.play()
+    returned before the tone was in the Recording and the server stopped then, so the Recording held no sound
+    ("no_signal") instead of the tone that the step plays."""
+    root = tmp_path / "root"
+    settings_db.write_rows(root, primary_asr=fake_service(asr_reply("录到的内容")).base_url, polish=settings_db.OFF)
+    tone = desktop_gate.write_tone(private_dir / "tone.wav")
+    daemon = daemon_whose_recorder_dies(real_desktop, daemons, root, tone, mic_delay_s=MIC_DELAY_S)
+    rows = services.csv_rows(root)
+
+    assert "Recording interrupted" in daemon.errors_log(), daemon.errors_log()
+    assert len(rows) == 1 and rows[0]["failed_step"] != "no_signal", rows
 
 
 def test_the_interrupted_message_matches_only_the_whole_measured_text():

@@ -66,8 +66,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tests import daemon_protocol, settings_db
+from tests import daemon_protocol, settings_db, virtual_microphone
 from tests.quota import is_quota_error
+from tests.virtual_microphone import MIC_SOURCE, PLAY_TIMEOUT_S, loopback_argv, recorded_samples, recorder_output
 from tests.votype_cmd import candidate_argv
 
 RESULTS = Path("/tmp/gate-results")
@@ -102,8 +103,6 @@ PASTE_OUT = Path("/tmp/gate-paste.txt")
 PRIVATE_AUDIO = Path("/tmp/gate-mic")
 PRIVATE_REMOTE = PRIVATE_AUDIO / "pipewire-0"
 PRIVATE_DROPIN = Path.home() / ".config/systemd/user/votype.service.d/60-gate-private-mic.conf"
-MIC_SOURCE = "votype-test-mic"  # the private PipeWire's default source: what votype records
-MIC_INPUT = "votype-test-mic-input"  # the sink feeding it: where the fixture is played
 RECORDERS = ("pw-record", "arecord")
 # pw-record's whole stderr (stripped; a regular expression that must match all of it) when its PipeWire
 # server stops mid-Recording after a tone was played into the private microphone (recorder_died), by the
@@ -365,6 +364,7 @@ class PrivateAudio:
     env: dict
     processes: list = field(default_factory=list)
     server: subprocess.Popen | None = None
+    mic_delay_s: float = 0.0  # how long the virtual microphone holds the sound before it delivers it
 
     def start(self, *argv: str, **popen) -> subprocess.Popen:
         popen.setdefault("stdout", subprocess.DEVNULL)
@@ -383,9 +383,18 @@ class PrivateAudio:
         found = re.search(r'node\.name = "([^"]*)"', self.client("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@").stdout)
         return found.group(1) if found else ""
 
-    def play(self, wav: Path) -> None:
-        """Play WAV into the microphone; returns once it has been played."""
-        self.client("pw-play", "--target", MIC_INPUT, str(wav), timeout=120).check_returncode()
+    def play(self, wav: Path, into: Path) -> None:
+        """Play WAV into the microphone; returns once `into`, the WAV file a recorder is writing from it, holds
+        the sound (virtual_microphone.play: pw-play ends before the microphone has delivered it)."""
+        virtual_microphone.play(self.env, wav, into, timeout_s=PLAY_TIMEOUT_S + self.mic_delay_s)
+
+    def play_to_recorder(self, wav: Path, recorder: int) -> None:
+        """play() into the file that RECORDER (the PID of the daemon's pw-record or arecord) writes, once it
+        streams from the microphone (a sound played before that would lose its start)."""
+        output = recorder_output(recorder)
+        if not wait(lambda: bool(recorded_samples(output)[0]), 10, 0.05):
+            raise AssertionError(f"recorder {recorder} wrote no samples to {output} within 10 s")
+        self.play(wav, into=output)
 
     def stop_server(self) -> None:
         """Stop the PipeWire server (SIGTERM): its clients lose their connection."""
@@ -406,14 +415,15 @@ class PrivateAudio:
 
 
 @contextmanager
-def private_pipewire():
-    """Start a PrivateAudio (user units of PipeWire are masked in this image: plain processes); stop it after."""
+def private_pipewire(mic_delay_s: float = 0.0):
+    """Start a PrivateAudio (user units of PipeWire are masked in this image: plain processes); stop it after.
+    `mic_delay_s`: its microphone delivers the sound that late, as on a loaded machine (pw-loopback --delay)."""
     shutil.rmtree(PRIVATE_AUDIO, ignore_errors=True)
     PRIVATE_AUDIO.mkdir(mode=0o700, parents=True)
     env = {key: value for key, value in os.environ.items() if key not in ("PIPEWIRE_REMOTE", "PULSE_SERVER")}
     env.update(PIPEWIRE_RUNTIME_DIR=str(PRIVATE_AUDIO), XDG_STATE_HOME=str(PRIVATE_AUDIO / "state"),
                DBUS_SESSION_BUS_ADDRESS=f"unix:path={PRIVATE_AUDIO / 'bus'}")
-    audio = PrivateAudio(env)
+    audio = PrivateAudio(env, mic_delay_s=mic_delay_s)
     try:
         bus = audio.start("dbus-daemon", "--session", "--nofork", "--nopidfile",
                           f"--address={env['DBUS_SESSION_BUS_ADDRESS']}", "--print-address=1",
@@ -423,9 +433,7 @@ def private_pipewire():
         audio.server = audio.start("pipewire")
         wait(PRIVATE_REMOTE.is_socket, 10, 0.1)
         audio.start("wireplumber")
-        audio.start("pw-loopback",
-                    f"--capture-props=media.class=Audio/Sink node.name={MIC_INPUT} audio.position=[MONO]",
-                    f"--playback-props=media.class=Audio/Source node.name={MIC_SOURCE} audio.position=[MONO]")
+        audio.start(*loopback_argv(mic_delay_s))
         wait(lambda: audio.default_source() == MIC_SOURCE, 20, 0.2)
         yield audio
     finally:
@@ -999,7 +1007,7 @@ class Gate:
         tone = write_tone(TONE)
 
         def server_stops(audio: PrivateAudio, found: list[int]) -> None:
-            audio.play(tone)  # the Recording holds sound when its recorder dies
+            audio.play_to_recorder(tone, found[0])  # the Recording holds sound when its recorder dies
             audio.stop_server()
             wait(lambda: not any(running(pid) for pid in found), 10, 0.1)  # it exits; the daemon reaps it later
 
@@ -1028,9 +1036,10 @@ class Gate:
                 errors_before, rows_before = len(text_of(PROD_ROOT / "errors.log")), len(training_rows())
                 run("xdotool", "key", "super+r")
                 recording = daemon_is("recording", 10)
-                time.sleep(0.5)
-                audio.play(FIXTURE)
-                time.sleep(0.5)
+                found = recorder_children(unit_prop("MainPID"))
+                self.check(f"{step}_one_recorder_on_private_pipewire", len(found) == 1,
+                           f"recorders started by the daemon {found}", required=True)
+                audio.play_to_recorder(FIXTURE, found[0])
                 run("xdotool", "key", "super+r")
                 idle = daemon_is("idle", PIPELINE_TIMEOUT_S)
                 time.sleep(1.0)
