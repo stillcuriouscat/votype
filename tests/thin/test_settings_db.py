@@ -170,7 +170,7 @@ def test_no_command_contacts_or_names_the_addresses_setup_suggests(root, real_de
         for _ in range(2):
             outputs.append(votype_cmd.run("--root", root, "toggle", env=env).stdout)
             if daemon.status() == "recording":
-                real_desktop.play(recording)
+                real_desktop.play(recording, into=daemon.recording())
         daemon.wait_status("idle", timeout_s=30)
         assert daemon.stop() == 0
         outputs.append(daemon.stdout() + daemon.stderr() + daemon.errors_log())

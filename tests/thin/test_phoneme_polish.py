@@ -362,7 +362,7 @@ def test_turning_the_phoneme_service_on_applies_to_the_next_recording(session, d
     def toggle_round(typed_after: str) -> None:
         assert daemon.votype("toggle").returncode == 0
         daemon.wait_status("recording")
-        session.play(speech)
+        session.play(speech, into=daemon.recording())
         assert daemon.votype("toggle").returncode == 0
         daemon.wait_status("idle", timeout_s=SETTLE_TIMEOUT_S)
         wait_for(lambda: typed_file.exists() and typed_file.read_text(encoding="utf-8") == typed_after,

@@ -18,8 +18,8 @@ from pathlib import Path
 import pytest
 
 from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
-from tests.real_session import (real_session, samples_of, session_processes, sounding_seconds, tone, tone_power,
-                                wait_for, write_wav)
+from tests.real_session import (real_session, recorder_output, samples_of, session_processes, sounding_seconds, tone,
+                                tone_power, wait_for, write_wav)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")
@@ -99,6 +99,11 @@ class Votype:
                 pids.append(int(entry.name))
         return pids
 
+    def recording(self) -> Path:
+        """The file the daemon's one recorder is writing (what RealSession.play() waits for)."""
+        [recorder] = self.recorder_pids()
+        return recorder_output(recorder)
+
 
 @pytest.fixture
 def votype(session, fake_service, tmp_path):
@@ -129,7 +134,7 @@ def test_dictation_is_typed_into_a_gtk_window(session, votype, fixture_wav, tmp_
     app.start_daemon()
 
     assert app.toggle().startswith("recording to")
-    session.play(fixture_wav)
+    session.play(fixture_wav, into=app.recording())
     app.toggle()
     app.wait_idle()
 
@@ -144,7 +149,7 @@ def test_killed_recorder_is_reported_with_a_desktop_notification(session, votype
     app = votype()
     app.start_daemon()
     app.toggle()
-    session.play(fixture_wav)
+    session.play(fixture_wav, into=app.recording())
     [recorder] = app.recorder_pids()
 
     os.kill(recorder, signal.SIGKILL)
@@ -177,7 +182,7 @@ def test_the_recording_holds_the_microphone_audio(session, votype, fixture_wav, 
 
     app.toggle()
     assert app.recorder_pids() and Path(f"/proc/{app.recorder_pids()[0]}/comm").read_text().strip() == recorder
-    session.play(fixture_wav)
+    session.play(fixture_wav, into=app.recording())
     app.toggle()
     app.wait_idle()
 
@@ -203,7 +208,7 @@ def test_real_session_leaves_no_process_behind(fake_service, fixture_wav, tmp_pa
                              TARGET_TITLE)
         app.start_daemon()
         app.toggle()
-        session.play(fixture_wav)
+        session.play(fixture_wav, into=app.recording())
         os.kill(app.recorder_pids()[0], signal.SIGKILL)
         app.toggle()
         app.wait_idle()
