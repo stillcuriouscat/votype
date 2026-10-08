@@ -5,8 +5,9 @@ that a Rust port could plausibly make: counting bytes instead of characters, Rus
 rules, the csv crate's line ending, one notification text, one CSV column, the Kitty piece size, and so on.
 Every "port bug" mutant must be caught by at least one scenario (scenarios.py, all of them, and the
 generated texts of test_property.py). Every "equivalent" mutant changes only what the 1:1 scope allows to
-differ (multipart boundary, JSON encoding, log format, errors.log timestamp format, extra headers) and must
-NOT be flagged: the normalisation is not stricter than the scope.
+differ (multipart boundary, JSON encoding, log format, errors.log timestamp format, extra headers, a library
+reason in other words of the same category) and must NOT be flagged: the normalisation is not stricter than
+the scope.
 
 Opt-in (minutes): VOTYPE_DIFF_MUTANTS=1 (all) or a comma-separated list of names; build A must be the Python
 package (`... -m votype`). The terminal summary prints the kill table.
@@ -78,6 +79,14 @@ MUTANTS = [
     Mutant("recording-file-name", "recordings.py", "recording_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
            "recording-{datetime.now().strftime('%Y%m%d-%H%M%S')}"),
     Mutant("gui-paste-key", "desktop.py", '"ctrl+shift+v" if terminal else "ctrl+v"', '"ctrl+shift+v"'),
+    # a library reason of another category, or votype's own words next to one (bd voice_input-l4h)
+    Mutant("refused-reported-as-timeout", "http_client.py", 'failed: {exc}")', 'failed: <urlopen error timed out>")'),
+    Mutant("timeout-reported-as-refused", "http_client.py",
+           'f"no response within {timeout_s:g} s from {url}") from exc',
+           'f"request to {url} failed: <urlopen error [Errno 111] Connection refused>") from exc'),
+    Mutant("file-not-found-as-permission-denied", "config.py", '{exc.strerror or exc}"', 'Permission denied"'),
+    Mutant("words-next-to-library-reason", "http_client.py", 'f"request to {url} failed: {exc}"',
+           'f"request to {url} failed with: {exc}"'),
     # equivalent: allowed to differ, must not be flagged
     Mutant("multipart-boundary", "http_client.py", 'f"votype-{uuid', 'f"rust-{uuid', equivalent=True),
     Mutant("json-raw-utf8-indented", "polish.py", "json.dumps(payload).encode()",
@@ -89,6 +98,14 @@ MUTANTS = [
     Mutant("user-agent-header", "http_client.py", "data=body, headers=headers, method=\"POST\"",
            'data=body, headers={**headers, "User-Agent": "votype-rust/2"}, method="POST"', equivalent=True),
     Mutant("socket-reply-ascii-json", "daemon.py", "json.dumps(reply, ensure_ascii=False)", "json.dumps(reply)",
+           equivalent=True),
+    # a library reason in other words of the same category: compared by category only (bd voice_input-l4h)
+    Mutant("library-reason-unwrapped", "http_client.py", 'failed: {exc}")', "failed: {getattr(exc, 'reason', exc)}\")",
+           equivalent=True),
+    Mutant("reply-data-as-json", "asr.py", "response has no text: {reply!r}", "response has no text: {json.dumps(reply)}",
+           equivalent=True, more=(("asr.py", "import io\n", "import io\nimport json\n"),
+                                  ("polish.py", "unexpected response: {reply!r}", "unexpected response: {json.dumps(reply)}"))),
+    Mutant("strerror-with-errno", "pipeline.py", '{exc.strerror or exc}.")', '[Errno {exc.errno}] {exc.strerror}.")',
            equivalent=True),
 ]
 WANTED = os.environ.get("VOTYPE_DIFF_MUTANTS", "")
