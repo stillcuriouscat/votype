@@ -18,8 +18,9 @@ from pathlib import Path
 import pytest
 
 from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
-from tests.real_session import (real_session, recorder_output, samples_of, session_processes, sounding_seconds, tone,
-                                tone_power, wait_for, write_wav)
+from tests.real_session import (real_session, samples_of, session_processes, sounding_seconds, tone, tone_power, wait_for,
+                                write_wav)
+from tests.virtual_microphone import recorder_output
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_SCRIPT = Path(__file__).with_name("paste_target.py")

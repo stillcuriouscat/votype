@@ -7,7 +7,8 @@ import pytest
 
 from tests import blackbox_daemon, daemon_protocol, settings_db, votype_cmd
 from tests.fake_http import asr_reply, polish_reply
-from tests.real_session import recorder_output, tone_wav
+from tests.real_session import tone_wav
+from tests.virtual_microphone import recorder_output
 from tests.votype_cmd import REPO_ROOT
 
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: long enough to be polished

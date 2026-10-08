@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from tests import daemon_protocol, votype_cmd
-from tests.real_session import recorder_output
+from tests.virtual_microphone import recorder_output
 
 READY_TIMEOUT_S = 30.0
 STOP_TIMEOUT_S = 10.0

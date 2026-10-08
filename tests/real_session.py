@@ -26,7 +26,6 @@ import os
 import re
 import shutil
 import signal
-import struct
 import subprocess
 import tempfile
 import time
@@ -38,9 +37,10 @@ from pathlib import Path
 
 import pytest
 
+from tests import virtual_microphone
+from tests.virtual_microphone import MIC_SOURCE, PLAY_TIMEOUT_S, SAMPLE_RATE, loopback_argv
+
 STARTUP_TIMEOUT_S = 10.0
-MIC_SOURCE = "votype-test-mic"  # the default source: what votype records
-MIC_INPUT = "votype-test-mic-input"  # the sink feeding it: where play() plays
 NOTIFY_MATCH = "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
 # dbus-monitor prints a Notify call as its arguments, one per line, strings unescaped between quotes
 # (a body may span lines): app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout.
@@ -59,7 +59,6 @@ URGENCY_HINT = re.compile(r'string "urgency"\n\s+variant\s+byte (\d)')
 URGENCY_NAMES = {0: "low", 1: "normal", 2: "critical"}
 BARRIER_APP = "votype-test-barrier"  # the app name of notifications_before_barrier()'s own notifications
 BARRIER_TIMEOUT_S = 10.0
-PLAY_TIMEOUT_S = 10.0  # play(): how long the recorder may take to hold the sound, past the microphone's delay
 
 
 def wait_for(predicate, timeout_s: float = STARTUP_TIMEOUT_S, interval_s: float = 0.05):
@@ -155,25 +154,8 @@ class RealSession:
 
     def play(self, wav: Path, into: Path) -> None:
         """Play a WAV file into the microphone; returns once `into`, the WAV file a recorder is writing from the
-        microphone, holds it (holds_all_of).
-
-        pw-play ends when PipeWire has taken the sound, not when the microphone has delivered it: the
-        sound still goes through the virtual microphone and the recorder's buffers. On a loaded machine
-        that took longer than the sound, so a Recording stopped right after pw-play held none of it
-        ("Microphone delivered no signal", nothing typed: flaky test_kitty_chunks, 2026-10-07).
-        Under heavy CPU load the sandbox's PipeWire (no realtime priority) can also drop the start of a
-        sound; when it dropped all of it, this fails and says so.
-        """
-        subprocess.run(["pw-play", "--target", MIC_INPUT, str(wav)], env=self.env, check=True, timeout=60,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        timeout_s = PLAY_TIMEOUT_S + self.mic_delay_s
-        try:
-            wait_for(lambda: holds_all_of(into, wav), timeout_s=timeout_s)
-        except AssertionError:
-            samples, rate = recorded_samples(into)
-            raise AssertionError(
-                f"the microphone did not deliver {wav.name} into {into} within {timeout_s:g} s after pw-play ended: "
-                f"{len(samples) / rate:.2f} s recorded, loudest sample {max(map(abs, samples), default=0)}") from None
+        microphone, holds it (virtual_microphone.play)."""
+        virtual_microphone.play(self.env, wav, into, timeout_s=PLAY_TIMEOUT_S + self.mic_delay_s)
 
     def notify_log_text(self) -> str:
         """dbus-monitor's log as it is: bytes decoded as UTF-8 (a byte that is not, e.g. a path cut short,
@@ -245,8 +227,6 @@ class RealSession:
         _start_microphone(self)()
 
 
-SAMPLE_RATE = 16000
-
 
 def tone(seconds: float, amplitude: int = 8000, hz: float = 440, rate: int = SAMPLE_RATE) -> list[int]:
     """The samples of a sine tone."""
@@ -288,38 +268,6 @@ def write_wav(path: Path, samples: list[int], rate: int = SAMPLE_RATE) -> Path:
         wav.setframerate(rate)
         wav.writeframes(array.array("h", samples).tobytes())
     return path
-
-
-def recorded_samples(path: Path) -> tuple[list[int], int]:
-    """The samples a recorder (pw-record, arecord: mono 16-bit WAV) has written to `path` so far, and their rate;
-    readable while it records (its header's sizes are not final yet)."""
-    data = path.read_bytes() if path.exists() else b""
-    fmt, chunk = data.find(b"fmt "), data.find(b"data")
-    if fmt < 0 or chunk < 0:
-        return [], SAMPLE_RATE
-    channels, rate = struct.unpack_from("<HI", data, fmt + 10)
-    bits = struct.unpack_from("<H", data, fmt + 22)[0]
-    assert (channels, bits) == (1, 16), (path, channels, bits)
-    body = data[chunk + 8:]
-    return list(array.array("h", body[:len(body) - len(body) % 2])), rate
-
-
-def holds_all_of(recording: Path, sound: Path) -> bool:
-    """`recording` holds the whole of `sound`: from the sound's first loud sample on (a quarter of its peak), as
-    much recorded time as the sound has from there to its end."""
-    with wave.open(str(sound)) as wav:
-        played, played_rate = array.array("h", wav.readframes(wav.getnframes())), wav.getframerate()
-    threshold = max(map(abs, played)) // 4
-    played_onset = next(i for i, sample in enumerate(played) if abs(sample) >= threshold)
-    samples, rate = recorded_samples(recording)
-    onset = next((i for i, sample in enumerate(samples) if abs(sample) >= threshold), None)
-    needed = math.ceil((len(played) - played_onset) * rate / played_rate)
-    return onset is not None and len(samples) - onset >= needed
-
-
-def recorder_output(pid: int) -> Path:
-    """The file a recorder (pw-record or arecord, as votype runs them: the path is the last argument) writes."""
-    return Path(os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")[-1]))
 
 
 def tone_wav(path: Path, seconds: float = 1.0, hz: float = 440, amplitude: int = 8000,
@@ -417,10 +365,7 @@ def _start_microphone(session: RealSession):
     """Start WirePlumber and the virtual microphone (PipeWire listens); returns the wait until the microphone
     is the default source."""
     session.start(["wireplumber"])
-    delay = [f"--delay={session.mic_delay_s}"] if session.mic_delay_s else []
-    session.start(["pw-loopback", *delay,
-                   f"--capture-props=media.class=Audio/Sink node.name={MIC_INPUT} audio.position=[MONO]",
-                   f"--playback-props=media.class=Audio/Source node.name={MIC_SOURCE} audio.position=[MONO]"])
+    session.start(loopback_argv(session.mic_delay_s))
     return lambda: wait_for(lambda: f'node.name = "{MIC_SOURCE}"' in session.run("wpctl", "inspect",
                                                                                   "@DEFAULT_AUDIO_SOURCE@"))
 
