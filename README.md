@@ -153,7 +153,8 @@ Everything else is the container's own: `/tmp`, `/run`, home, D-Bus, dconf, at-s
 ```
 votype/              the package (CLI, daemon, tray, pipeline, service clients)
 votype/resources/    Polish system prompt, Term list, tray icons, settings page, the checks' silent WAV
-tests/thin/          test suite (fake HTTP services, fake recorder)
+tests/thin/          test suite: votype runs as a process, only the HTTP services are fakes
+tests/systemd/       tests against a real systemd user manager (votype.service) and a second real user
 tests/features/      Chinese Gherkin scenarios (pytest-bdd): Setup, settings page (headless Chromium), CLI, daemon
 tests/drivers/       setup_driver.py: drives the real `votype setup` through a pty (pexpect)
 tests/gui/           Midscene GUI checks (settings page, tray, notification)
@@ -163,7 +164,7 @@ packaging/           .deb control template, maintainer scripts, launcher, man pa
 scripts/             .deb build, Candidate runner, pre-release check, git hook installer
 ```
 
-Run the tests in the Docker sandbox (non-root, read-only source mount, no network, no host home):
+Run the tests in the Docker sandbox, a container with systemd as PID 1 (tests as a non-root user, read-only source mount, no network, no host home):
 
 ```bash
 docker-sandbox/run-tests.sh                 # whole suite, on 8 pytest-xdist workers

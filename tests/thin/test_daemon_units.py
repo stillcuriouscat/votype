@@ -3,18 +3,18 @@
 The real `votype daemon` runs as a process; a test that records runs it in a RealSession with the real
 pw-record (or arecord) and PipeWire (tests/session_daemon.py).
 
-Four tests below still call votype's code in-process and stay as they are for now (2026-10-07):
-test_a_daemon_on_any_root_is_named_plain_votype, test_status_reply_says_whether_systemd_runs_the_daemon and
-test_systemd_runs_the_process_in_the_units_cgroup have no approved black-box form yet (they came after the
-mapping), and test_status_reply_rejects_other_users needs a client of another user (the systemd test
-environment that is being built).
+Two tests below still call votype's code in-process and stay as they are for now (2026-10-07):
+test_a_daemon_on_any_root_is_named_plain_votype has no approved black-box form yet (it came after the
+mapping), and test_systemd_runs_the_process_in_the_units_cgroup keeps the two cgroup files a real systemd
+cannot produce here (user decision 2026-10-07). What systemd's status reply says, the cgroup v2 cases and the
+daemon's refusal of another user run against a real systemd user manager and a second real user
+(tests/systemd/).
 """
 
 import json
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -168,28 +168,17 @@ def test_a_daemon_on_any_root_is_named_plain_votype(source_daemon, path_with, tm
         ["-a", "Votype", "-u", "critical", "-t", str(desktop.NOTIFY_EXPIRE_MS), "Votype", reply["message"]]]
 
 
-def test_status_reply_says_whether_systemd_runs_the_daemon(source_daemon, tmp_path):
-    """The daemon reports whether it runs as the systemd user unit; it has no channel any more."""
-    root = tmp_path / "by-hand"
-    source_daemon(root)
-
-    reply = daemon.send_command(root, "status")
-
-    assert reply["systemd_managed"] is False  # started by hand, not by systemd
-    assert "channel" not in reply
-
-
 @pytest.mark.parametrize("cgroup, managed", [
-    ("0::/user.slice/user-1003.slice/user@1003.service/app.slice/votype.service\n", True),
-    ("0::/user.slice/user-1003.slice/user@1003.service/app.slice/kitty-8887-0.scope\n", False),
-    ("0::/user.slice/user-1003.slice/user@1003.service/app.slice/votype-old.service\n", False),
     ("12:pids:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/user@1000.service/votype.service\n"
      "0::/user.slice/user-1000.slice/user@1000.service/votype.service\n", True),
     ("0::/\n", False),
-], ids=["v2-unit", "v2-terminal-scope", "v2-other-unit", "v1-hybrid-unit", "container-root"])
+], ids=["v1-hybrid-unit", "container-root"])
 def test_systemd_runs_the_process_in_the_units_cgroup(tmp_path, monkeypatch, cgroup, managed):
     """The cgroup is where systemd keeps a unit's processes (`systemctl status PID` reads it too); an
-    environment variable such as INVOCATION_ID is inherited by anything started from the unit's children."""
+    environment variable such as INVOCATION_ID is inherited by anything started from the unit's children.
+    Only the two cgroup files a real systemd sandbox cannot produce (its host has cgroup v2 only, and no user
+    process runs in the container's root cgroup); the cgroup v2 cases run against the real user manager:
+    tests/systemd/test_user_unit.py."""
     monkeypatch.setattr(daemon, "PROC_DIR", tmp_path)
     (tmp_path / "4242").mkdir()
     (tmp_path / "4242" / "cgroup").write_text(cgroup)
@@ -474,18 +463,3 @@ def test_recorder_ignoring_sigterm_is_killed(dictation):
     assert any("killed" in n.body for n in app.notified())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-
-
-def test_status_reply_rejects_other_users(tmp_path, monkeypatch):
-    """Abstract sockets have no file permissions, so the daemon checks the peer uid itself."""
-    listener = daemon.bind_socket(tmp_path)
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        client.connect(daemon.socket_name(tmp_path))
-        connection, _ = listener.accept()
-        monkeypatch.setattr(os, "getuid", lambda: os.geteuid() + 1)
-        assert daemon.peer_is_same_user(connection) is False
-        connection.close()
-    finally:
-        client.close()
-        listener.close()

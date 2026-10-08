@@ -37,9 +37,9 @@ pub fn py_repr(value: &Value) -> String {
     }
 }
 
-/// A JSON string as json.dumps writes it. ensure_ascii: control and non-ASCII characters as \uXXXX (surrogate
-/// pairs above U+FFFF); otherwise only the control characters below U+0020.
-fn dumps_str(text: &str, out: &mut String, ensure_ascii: bool) {
+/// A JSON string as json.dumps writes it: control characters as \uXXXX; with `ascii` (ensure_ascii) also DEL and
+/// non-ASCII characters (surrogate pairs above U+FFFF), else those as they are.
+fn dumps_str(text: &str, ascii: bool, out: &mut String) {
     out.push('"');
     for ch in text.chars() {
         match ch {
@@ -50,8 +50,8 @@ fn dumps_str(text: &str, out: &mut String, ensure_ascii: bool) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            ' '..='~' => out.push(ch), // DEL (0x7f) is escaped too
-            _ if !ensure_ascii && ch >= ' ' => out.push(ch),
+            ' '..='~' => out.push(ch), // DEL (0x7f) is escaped too with ensure_ascii
+            _ if !ascii && ch >= '\u{7f}' => out.push(ch),
 
             _ => {
                 let mut units = [0u16; 2];
@@ -64,20 +64,20 @@ fn dumps_str(text: &str, out: &mut String, ensure_ascii: bool) {
     out.push('"');
 }
 
-fn dumps_into(value: &Value, out: &mut String, ensure_ascii: bool) {
+fn dumps_into(value: &Value, ascii: bool, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Number(number) => out.push_str(&number_repr(number)),
-        Value::String(text) => dumps_str(text, out, ensure_ascii),
+        Value::String(text) => dumps_str(text, ascii, out),
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                dumps_into(item, out, ensure_ascii);
+                dumps_into(item, ascii, out);
             }
             out.push(']');
         }
@@ -87,9 +87,9 @@ fn dumps_into(value: &Value, out: &mut String, ensure_ascii: bool) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                dumps_str(key, out, ensure_ascii);
+                dumps_str(key, ascii, out);
                 out.push_str(": ");
-                dumps_into(item, out, ensure_ascii);
+                dumps_into(item, ascii, out);
             }
             out.push('}');
         }
@@ -99,14 +99,14 @@ fn dumps_into(value: &Value, out: &mut String, ensure_ascii: bool) {
 /// json.dumps(value) with the defaults: ", " and ": " separators, ASCII only, keys in insertion order.
 pub fn dumps(value: &Value) -> String {
     let mut out = String::new();
-    dumps_into(value, &mut out, true);
+    dumps_into(value, true, &mut out);
     out
 }
 
-/// json.dumps(value, ensure_ascii=False): characters from U+0020 up are written as they are.
+/// json.dumps(value, ensure_ascii=False): non-ASCII characters (and DEL) as they are.
 pub fn dumps_unicode(value: &Value) -> String {
     let mut out = String::new();
-    dumps_into(value, &mut out, false);
+    dumps_into(value, false, &mut out);
     out
 }
 

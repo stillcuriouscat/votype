@@ -234,7 +234,7 @@ pub fn default_seconds(key: &str) -> f64 {
 }
 
 /// The API key file as stored: `~` expanded, absolute.
-fn key_file_path(text: &str) -> Result<String, Error> {
+pub fn key_file_path(text: &str) -> Result<String, Error> {
     let text = py::strip(text);
     if text.is_empty() {
         return Err(Error::value("API key file path must not be empty"));
@@ -279,6 +279,32 @@ pub fn with_value(current: Option<Settings>, key: &str, value: &str) -> Result<S
     };
     settings.set(key, stored);
     Ok(settings)
+}
+
+/// Settings from their text rows (the settings page's form); missing rows are not set / off. A rejected row is
+/// Error::Value (InvalidSettingError), an empty primary ASR URL Error::NotSaved.
+pub fn from_rows(rows: &HashMap<String, String>) -> Result<Settings, Error> {
+    if let Some(unknown) = rows.keys().filter(|key| !KEYS.contains(&key.as_str())).min() {
+        return Err(Error::value(format!("unknown setting {}", py::repr(unknown))));
+    }
+    let row = |key: &str| rows.get(key).map_or("", |value| py::strip(value));
+    let primary = row(PRIMARY_ASR);
+    if primary.is_empty() {
+        return Err(Error::NotSaved(vec!["the primary ASR service needs a URL".to_string()]));
+    }
+    let mut current = Settings::new(primary.to_string());
+    for key in KEYS {
+        let value = row(key);
+        if value.is_empty() || key == PRIMARY_ASR {
+            continue; // an empty row keeps the default: not set, off, primary-asr
+        }
+        if URL_KEYS.contains(&key) {
+            current.set(key, Stored::Text(value.to_string())); // syntax is checked by problems()
+        } else {
+            current = with_value(Some(current), key, value)?;
+        }
+    }
+    Ok(current)
 }
 
 /// The Polishing model as `votype status` shows it.
@@ -424,16 +450,36 @@ pub fn load(root: &ConfigRoot) -> Result<Option<Settings>, Error> {
     Ok(Some(settings))
 }
 
-/// datetime.now().isoformat(timespec="seconds"), local time.
-fn now_iso() -> String {
+/// datetime.now() in local time.
+fn local_now() -> libc::tm {
     // SAFETY: time(NULL) and localtime_r with valid pointers.
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
-        format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
-                tm.tm_min, tm.tm_sec)
+        tm
     }
+}
+
+/// datetime.now().isoformat(timespec="seconds"), local time.
+fn now_iso() -> String {
+    let tm = local_now();
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+            tm.tm_min, tm.tm_sec)
+}
+
+/// Rename a damaged settings database out of the way (never deleted); returns its new path.
+pub fn set_aside_damaged(root: &ConfigRoot) -> Result<String, Error> {
+    let tm = local_now();
+    let from = root.settings_db();
+    let aside = format!("{from}.damaged-{:04}{:02}{:02}-{:02}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                        tm.tm_hour, tm.tm_min, tm.tm_sec);
+    std::fs::rename(&from, &aside).map_err(|err| {
+        // os.rename's OSError names both paths
+        let message = OsError::from_io(&err, None).to_string();
+        Error::Os(OsError::plain(format!("{message}: {} -> {}", py::repr(&from), py::repr(&aside))))
+    })?;
+    Ok(aside)
 }
 
 /// Store all of `new` in one transaction, unchecked. Change paths use checks::save_checked instead.

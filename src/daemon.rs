@@ -537,7 +537,7 @@ fn unlink_missing_ok(path: &str) {
 /// A failure the Python code catches as `(OSError, ValueError, wave.Error, sqlite3.Error)`.
 fn is_processing_error(err: &Error) -> bool {
     match err {
-        Error::Os(_) | Error::Value(_) | Error::Sqlite(_) | Error::Damaged(_) => true,
+        Error::Os(_) | Error::Value(_) | Error::NotSaved(_) | Error::Sqlite(_) | Error::Damaged(_) => true,
         Error::Unexpected { class, .. } => class == "wave.Error",
         _ => false,
     }
@@ -847,6 +847,7 @@ fn error_class(err: &Error) -> &'static str {
         Error::Service(_) => "votype.http_client.ServiceError",
         Error::Os(_) => "OSError",
         Error::Value(_) => "ValueError",
+        Error::NotSaved(_) => "votype.settings.NotSaved",
         Error::Sqlite(_) => "sqlite3.OperationalError",
         Error::Damaged(_) => "votype.settings.SettingsDamaged",
         Error::DaemonNotRunning(_) => "votype.daemon.DaemonNotRunning",
@@ -888,7 +889,7 @@ fn serve_connection(mut stream: UnixStream, core: &Arc<Daemon>) {
     let reply = match reply {
         Ok(None) => return,
         Ok(Some(reply)) => reply,
-        Err(err @ (Error::Os(_) | Error::Value(_))) => json!({"ok": false, "message": format!("bad request: {err}")}),
+        Err(err @ (Error::Os(_) | Error::Value(_) | Error::NotSaved(_))) => json!({"ok": false, "message": format!("bad request: {err}")}),
         Err(err) => {
             // an exception in a client thread: Python's threading.excepthook prints it, the client gets no reply
             let class = match &err {

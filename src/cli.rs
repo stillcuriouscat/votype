@@ -8,7 +8,7 @@ use crate::argparse::{Exit, Namespace, Parser, Value as Arg};
 use crate::config::{self, ConfigRoot};
 use crate::error::Error;
 use crate::settings::{self, Settings};
-use crate::{checks, daemon, pipeline, pyjson};
+use crate::{checks, daemon, pipeline, pyjson, setup};
 
 pub const VERSION: &str = env!("VOTYPE_VERSION");
 
@@ -289,6 +289,7 @@ fn run(out: &mut Out, args: &Namespace) -> Result<i32, Error> {
     let handler = text(args, "handler").expect("every sub-command sets a handler");
     match handler.as_str() {
         "transcribe" => transcribe(out, args, &root),
+        "setup" => setup::run(&root),
         "settings_show" => settings_show(out, &root),
         "settings_set" => settings_set(out, args, &root),
         "settings_models" => settings_models(out, args, &root),

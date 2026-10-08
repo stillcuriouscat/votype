@@ -1,0 +1,10 @@
+[Unit]
+Description=Run a test's command as the second user (tests/systemd/other_user.py)
+
+[Socket]
+ListenStream=/run/votype-other-user.sock
+SocketMode=0666
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

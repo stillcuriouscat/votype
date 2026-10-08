@@ -11,9 +11,6 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
 STILL_IMPORTING = {
-    "thin/daemon_harness.py",
-    "thin/test_cli_commands.py",
-    "thin/test_daemon_start.py",
     "thin/test_daemon_units.py",
 }
 
