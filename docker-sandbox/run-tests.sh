@@ -4,7 +4,7 @@
 #
 # Usage: docker-sandbox/run-tests.sh [pytest-args...]
 #   VOTYPE_TEST_PATH     test path relative to the repo root (default: the testpaths in pytest.ini)
-#   VOTYPE_TEST_WORKERS  pytest-xdist worker processes (default: 8, at most one per CPU);
+#   VOTYPE_TEST_WORKERS  pytest-xdist worker processes (default: 12, at most one per CPU);
 #                        0 runs every test in the one pytest process, in order (for debugging)
 #   VOTYPE_CMD           the votype command line the black-box tests run, as seen inside the sandbox
 #                        (default: /usr/bin/python3 -m votype, from /workspace)
@@ -29,12 +29,12 @@ if [ -n "${VOTYPE_TEST_PATH:-}" ]; then
     test_paths=("$VOTYPE_TEST_PATH")
 fi
 
-# Measured 2026-10-06 (542 tests, 16-CPU host): 1 worker 225 s, 4 workers 67 s, 6 51 s, 8 43 s, 12 42 s.
-# From 8 workers on, the one worker that runs the Setup scenarios (fixed ports, tests/features/test_setup.py)
-# sets the time. Each worker gets one CPU, 512 MiB and 160 processes plus threads (peak per worker
-# about 450 MiB and 110, most of it the worker's headless Chromium).
+# Measured 2026-10-07 (670 tests, 16-CPU host, tests ordered longest first by tests/conftest.py): 8 workers
+# 131-144 s, 12 workers 88-90 s. The tests mostly wait (for real audio, timeouts, retry delays, process starts):
+# with 12 workers the container used 5.3-5.5 CPUs on average, at most 5.2 GB and 1350 processes plus threads.
+# Each worker gets one CPU, 512 MiB and 160 processes plus threads (most of it the worker's headless Chromium).
 cpus="$(nproc)"
-workers="${VOTYPE_TEST_WORKERS:-$(( cpus < 8 ? cpus : 8 ))}"
+workers="${VOTYPE_TEST_WORKERS:-$(( cpus < 12 ? cpus : 12 ))}"
 [[ "$workers" =~ ^[0-9]+$ ]] || sandbox_die "VOTYPE_TEST_WORKERS must be a number, got: $workers"
 parallel=(-n 0)
 if [ "$workers" -gt 0 ]; then
