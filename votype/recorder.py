@@ -14,6 +14,15 @@ or stops on its own while recording, so the failure can be reported with the rec
 
 A stop is normal only when the recorder answers SIGTERM with pw-record's exit code for it. Any other
 exit, also one that happens in the moment the recorder is stopped, is the recorder's failure.
+
+start() returns, and the daemon says "recording", once the recorder has lived START_CHECK_S and captures
+the microphone: the file holds more than the recorder's first buffer. The user starts to speak when
+"recording" shows, so it must not come earlier (bd voice_input-e4n: on a starved CPU pw-record needed
+longer than START_CHECK_S to connect to PipeWire and be linked to the microphone). The first buffer does
+not count: PipeWire fills a stream's first buffer with zeros before the microphone's audio flows (measured
+2026-10-07: 654 of 654 samples zero, then the microphone), and a Recording of only that buffer would be
+reported as a dead microphone. A recorder that delivers no audio within FIRST_AUDIO_TIMEOUT_S (PipeWire
+frozen) is still taken as recording, as before; its empty Recording is reported when it is stopped.
 """
 
 import ctypes
@@ -24,6 +33,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Callable
@@ -32,6 +42,9 @@ PW_RECORD_ARGV = ["pw-record", "--format=s16", "--rate=16000", "--channels=1"]
 ARECORD_ARGV = ["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"]
 RECORDERS = (PW_RECORD_ARGV, ARECORD_ARGV)  # the first one on PATH records
 START_CHECK_S = 0.3  # a recorder that cannot open the microphone exits within this time
+FIRST_AUDIO_TIMEOUT_S = 2.0  # the longest wait for the microphone's audio; below the clients' 5 s reply timeout
+START_POLL_S = 0.01
+WAV_HEADER_BYTES = 44  # a WAV header with no audio: what pw-record and arecord write first
 STOP_TIMEOUT_S = 3.0
 STOPPED_RETURNCODE = 1  # after SIGTERM: pw-record 1.0.5 silently, arecord 1.2.9 too (measured 2026-10-05)
 STDERR_LIMIT = 500
@@ -56,6 +69,14 @@ def _stderr_tail(stderr: IO[bytes]) -> str:
     stderr.seek(max(0, size - STDERR_LIMIT))
     text = stderr.read().decode("utf-8", "replace").strip()
     return text or "no error output"
+
+
+def _size(output: Path) -> int:
+    """The Recording file's size; 0 before the recorder made it."""
+    try:
+        return output.stat().st_size
+    except FileNotFoundError:
+        return 0
 
 
 def _die_with_parent(parent_pid: int, libc: ctypes.CDLL) -> Callable[[], None]:
@@ -151,9 +172,19 @@ class SubprocessRecorder:
         except OSError as exc:
             stderr.close()
             raise RecorderError(f"recorder could not start: {exc}") from exc
-        try:
-            returncode = process.wait(timeout=START_CHECK_S)
-        except subprocess.TimeoutExpired:
-            return ActiveRecording(process, self._stop_timeout_s, argv[0], stderr)
+        started = time.monotonic()
+        first_buffer_end = None  # the file's size once the recorder's first buffer is in it
+        while True:
+            try:
+                returncode = process.wait(timeout=START_POLL_S)
+                break
+            except subprocess.TimeoutExpired:
+                size = _size(output)
+                if first_buffer_end is None and size > WAV_HEADER_BYTES:
+                    first_buffer_end = size
+                waited = time.monotonic() - started
+                captures = first_buffer_end is not None and size > first_buffer_end
+                if (captures and waited >= START_CHECK_S) or waited >= FIRST_AUDIO_TIMEOUT_S:
+                    return ActiveRecording(process, self._stop_timeout_s, argv[0], stderr)
         with stderr:
             raise RecorderError(f"{argv[0]} exited with code {returncode}: {_stderr_tail(stderr)}")
