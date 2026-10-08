@@ -26,9 +26,16 @@ class of text: the run's directory (<RUN>), each fake service's address (http://
 own version (<VERSION>), the daemon socket name of this root (@<SOCKET>), timestamps in votype's formats
 that fall inside the run (<TS>; one outside the run, or in another format, stays as it is and shows as a
 difference), and the CSV step-time columns when they have the format N.NN (<s>).
+
+Library reasons (user decision 2026-10-08, bd voice_input-l4h): in what votype reports (stdout, stderr,
+notifications, errors.log) a text that comes from a library (the OS's strerror, urllib, http.client, json,
+wave, sqlite3, subprocess, Python's repr of a reply) is compared by its category only: each form in
+LIBRARY_FORMS is replaced by "<library: CATEGORY>" (with what votype passed into it, such as a file name);
+votype's own words around it stay compared character by character, and a form not listed stays as it is.
 """
 
 import array
+import ast
 import email
 import email.policy
 import functools
@@ -306,7 +313,7 @@ class Run:
             "runs": [norm.run(result) for result in self.results],
             "requests": {name: [norm.request(r, self.exact_audio) for r in fake.requests]
                          for name, fake in sorted(self.services.items())},
-            "notifications": [{"app": n.app_name, "summary": norm.text(n.summary), "body": norm.text(n.body),
+            "notifications": [{"app": n.app_name, "summary": norm.message(n.summary), "body": norm.message(n.body),
                                "urgency": n.urgency, "expire_ms": n.expire_timeout_ms} for n in notifications],
             "root": norm.tree(self.root, self.exact_audio),
             "home": norm.tree(self.home, self.exact_audio),
@@ -314,7 +321,7 @@ class Run:
             "extra": norm.data(self.extra),
         }
         if driver_error is not None:
-            observation["driver_error"] = norm.text(driver_error)
+            observation["driver_error"] = norm.message(driver_error)
         return observation
 
 
@@ -392,6 +399,10 @@ class Normaliser:
             return [self.data(v) for v in value]
         return value
 
+    def message(self, text: str) -> str:
+        """What votype reports (stdout, stderr, a notification, errors.log): library reasons by category."""
+        return library_reasons(self.text(text))
+
     def run(self, result: dict) -> dict:
         stderr = result["stderr"]
         for marker in CRASH_MARKERS:  # a crash's own text (traceback, panic message) may differ
@@ -400,8 +411,8 @@ class Normaliser:
                 stderr = stderr[:found] + "<crash>"
         if result["exit"] == USAGE_EXIT:  # a usage error: its layout may differ, what it names may not
             stderr = {"usage error naming": [word for word in result["mentions"] if word in stderr]}
-        return {"args": self.data(result["args"]), "exit": result["exit"], "stdout": self.text(result["stdout"]),
-                "stderr": self.data(stderr)}
+        return {"args": self.data(result["args"]), "exit": result["exit"], "stdout": self.message(result["stdout"]),
+                "stderr": self.message(stderr) if isinstance(stderr, str) else self.data(stderr)}
 
     def request(self, request, exact_audio: bool) -> dict:
         headers = {name.lower(): value for name, value in request.headers.items()}
@@ -444,7 +455,7 @@ class Normaliser:
             if path.name == "transcriptions.csv":
                 found[name] = self.csv(data.decode("utf-8", "replace"))
             elif path.name == "errors.log":
-                found[name] = LOG_TIMESTAMP.sub("<TS> ", self.text(data.decode("utf-8", "replace")))
+                found[name] = LOG_TIMESTAMP.sub("<TS> ", self.message(data.decode("utf-8", "replace")))
             elif path.name == "daemon.log":
                 found[name] = "<a log: its lines are not compared>"
             elif data.startswith(b"SQLite format 3\0"):
@@ -464,6 +475,151 @@ class Normaliser:
             return {table: {"columns": [list(c[1:4]) + [c[5]] for c in db.execute(f'PRAGMA table_info("{table}")')],
                             "rows": sorted(self.data(list(row)) for row in db.execute(f'SELECT * FROM "{table}"'))}
                     for table in tables}
+
+
+# --- library reasons -------------------------------------------------------------------------------
+
+ERRNO_CATEGORIES = {  # errno: (glibc's strerror, category)
+    2: ("No such file or directory", "file not found"),
+    13: ("Permission denied", "permission denied"),
+    17: ("File exists", "file exists"),
+    20: ("Not a directory", "not a directory"),
+    21: ("Is a directory", "is a directory"),
+    28: ("No space left on device", "disk full"),
+    30: ("Read-only file system", "read-only file system"),
+    32: ("Broken pipe", "connection closed"),
+    101: ("Network is unreachable", "network unreachable"),
+    104: ("Connection reset by peer", "connection reset"),
+    110: ("Connection timed out", "timeout"),
+    111: ("Connection refused", "connection refused"),
+    113: ("No route to host", "host unreachable"),
+    -2: ("Name or service not known", "host name not resolved"),  # getaddrinfo (socket.gaierror)
+    -3: ("Temporary failure in name resolution", "host name not resolved"),
+    -5: ("No address associated with hostname", "host name not resolved"),
+}
+MESSAGE_CATEGORIES = {  # a library's whole message: category
+    "timed out": "timeout",  # socket.timeout / TimeoutError
+    "Remote end closed connection without response": "connection closed",  # http.client.RemoteDisconnected
+    "getaddrinfo returns an empty list": "host name not resolved",  # socket.create_connection
+    "no host given": "no host in URL",  # urllib
+    "file does not start with RIFF id": "not a WAV file",  # wave.Error
+    "not a WAVE file": "not a WAV file",
+    "fmt chunk and/or data chunk missing": "damaged WAV file",
+    "data chunk before fmt chunk": "damaged WAV file",
+    "file is not a database": "not a database",  # sqlite3
+    "database disk image is malformed": "damaged database",
+    "unable to open database file": "cannot open database",
+    "database is locked": "database locked",
+    "attempt to write a readonly database": "read-only database",
+    **{strerror: category for strerror, category in ERRNO_CATEGORIES.values()},  # an OSError's bare strerror
+}
+JSON_ERRORS = ("Expecting value", "Expecting property name enclosed in double quotes", "Expecting ',' delimiter",
+               "Expecting ':' delimiter", "Extra data", "Unterminated string starting at", "Invalid control character at",
+               "Invalid \\escape", "Invalid \\uXXXX escape")  # json.JSONDecodeError
+REPLY_DATA_AFTER = ("response has no text: ", "unexpected response: ")  # votype's words before repr(reply)
+PY_STRING = r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\""""
+# A reason starts the text, follows ": ", "(", a JSON string's quote or urllib's wrapper, and ends the text, a
+# clause or the JSON string.
+_START = r"""(?:\A|(?<=: )|(?<=\()|(?<=")|(?<=<urlopen error ))"""
+_END = r"""(?=[.;,)>"\r\n]|\Z)"""
+
+
+def _token(category: str, detail: str = "") -> str:
+    return f"<library: {category}{': ' + detail if detail else ''}>"
+
+
+def _errno(match: re.Match) -> str:
+    """An OSError of a listed errno with glibc's strerror for it: its category (and file name); else as it is."""
+    strerror, category = ERRNO_CATEGORIES.get(int(match["errno"]), (None, None))
+    if match["strerror"] != strerror:
+        return match[0]
+    return _token(category, ast.literal_eval(match["file"]) if match["file"] else "")
+
+
+LIBRARY_FORMS: list[tuple[re.Pattern, Callable[[re.Match], str]]] = [
+    # str(OSError): "[Errno 2] No such file or directory: '/x'", "[Errno 111] Connection refused"
+    (re.compile(rf"\[Errno (?P<errno>-?\d+)\] (?P<strerror>[^:\n<>\]]+?)(?:: (?P<file>{PY_STRING}))?{_END}"), _errno),
+    # repr(OSError): "FileNotFoundError(2, 'No such file or directory')"
+    (re.compile(rf"\b[A-Z]\w*Error\((?P<errno>-?\d+), '(?P<strerror>[^'\n]+)'(?:, (?P<file>{PY_STRING}))?\)"), _errno),
+    # str(subprocess.TimeoutExpired): "Command '['gsettings', 'get', ...]' timed out after 10 seconds"
+    (re.compile(r"Command '(?P<argv>\[[^\n]*?\])' timed out after (?P<s>\d+(?:\.\d+)?) seconds"),
+     lambda m: _token("timeout", f"{' '.join(ast.literal_eval(m['argv']))} after {float(m['s']):g} s")),
+    # str(http.client.IncompleteRead): "IncompleteRead(0 bytes read, 10 more expected)"
+    (re.compile(r"IncompleteRead\(\d+ bytes read(?:, \d+ more expected)?\)"), lambda m: _token("response cut off")),
+    # str(urllib.error.HTTPError): "HTTP Error 404: Not Found"
+    (re.compile(rf"HTTP Error (?P<code>\d{{3}}): [A-Z][\w' -]*?{_END}"), lambda m: _token(f"HTTP {m['code']}")),
+    # str(json.JSONDecodeError): "Expecting value: line 1 column 1 (char 0)"
+    (re.compile(rf"(?:{'|'.join(map(re.escape, JSON_ERRORS))}): line \d+ column \d+ \(char \d+\)"),
+     lambda m: _token("invalid JSON")),
+    (re.compile(rf"{_START}unknown url type: (?P<scheme>[\w+.-]+){_END}"),
+     lambda m: _token("unsupported URL scheme", m["scheme"])),
+    (re.compile(rf"{_START}unknown format: (?P<format>\d+){_END}"), lambda m: _token("unsupported WAV format", m["format"])),
+    (re.compile(rf"{_START}(?P<message>{'|'.join(map(re.escape, sorted(MESSAGE_CATEGORIES, key=len, reverse=True)))}){_END}"),
+     lambda m: _token(MESSAGE_CATEGORIES[m["message"]])),
+    # urllib's wrapper around a reason: "<urlopen error [Errno 111] Connection refused>"
+    (re.compile(r"<urlopen error (?P<reason><library: [^<>]*>)>"), lambda m: m["reason"]),
+]
+
+
+def library_reasons(text: str) -> str:
+    """Each library reason in the text replaced by its category; votype's own words stay as they are."""
+    for pattern, replace_with in LIBRARY_FORMS:
+        text = pattern.sub(replace_with, text)
+    for before in REPLY_DATA_AFTER:
+        text = _reply_data(text, before)
+    return text
+
+
+def _reply_data(text: str, before: str) -> str:
+    """repr(reply) after `before` (a server's JSON reply as Python prints it) compared as data, not as its
+    formatting: "{'n': [1, None]}" and '{"n": [1, null]}' are the same reply."""
+    start = text.find(before)
+    while start >= 0:
+        at = start + len(before)
+        end = _literal_end(text, at)
+        data = _literal_json(text[at:end]) if end > at else None
+        if data is not None:
+            token = _token("reply data", data)
+            text = text[:at] + token + text[end:]
+            end = at + len(token)
+        start = text.find(before, end)
+    return text
+
+
+_STRING = re.compile(PY_STRING)
+_SCALAR = re.compile(rf"{PY_STRING}|None|True|False|null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
+def _literal_end(text: str, at: int) -> int:
+    """Where the Python or JSON literal starting at `at` ends (brackets matched, strings skipped); `at` if none."""
+    if at >= len(text) or text[at] not in "{[(":
+        found = _SCALAR.match(text, at)
+        return found.end() if found else at
+    depth, i = 0, at
+    while i < len(text):
+        char = text[i]
+        if char in "'\"":
+            found = _STRING.match(text, i)
+            if not found:
+                return at
+            i = found.end()
+            continue
+        depth += char in "{[("
+        depth -= char in "}])"
+        i += 1
+        if depth == 0:
+            return i
+    return at
+
+
+def _literal_json(text: str) -> str | None:
+    """The literal (Python or JSON) as canonical JSON; None if it is neither or holds no JSON value (bytes, a set)."""
+    for parse in (ast.literal_eval, json.loads):
+        try:
+            return json.dumps(parse(text), ensure_ascii=False, sort_keys=True)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            pass
+    return None
 
 
 def printable_socket(root: Path) -> str:

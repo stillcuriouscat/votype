@@ -89,3 +89,128 @@ def test_errors_log_lines_may_carry_any_common_timestamp():
         norm = normaliser()
         text = norm.text(f"{stamp} Polishing endpoint failed\n  second line\n")
         assert harness.LOG_TIMESTAMP.sub("<TS> ", text) == "<TS> Polishing endpoint failed\n  second line\n", stamp
+
+
+# --- library reasons by category (user decision 2026-10-08, bd voice_input-l4h) --------------------
+
+FAILED = "primary ASR service failed: request to http://<primary>/v1/audio/transcriptions failed: {}. Nothing was typed."
+LIBRARY_TEXTS = [  # (a text a build reports, the same text normalised): every form harness.LIBRARY_FORMS knows
+    (FAILED.format("<urlopen error [Errno 111] Connection refused>"), FAILED.format("<library: connection refused>")),
+    (FAILED.format("[Errno 111] Connection refused"), FAILED.format("<library: connection refused>")),
+    (FAILED.format("<urlopen error [Errno 104] Connection reset by peer>"), FAILED.format("<library: connection reset>")),
+    (FAILED.format("<urlopen error [Errno 113] No route to host>"), FAILED.format("<library: host unreachable>")),
+    (FAILED.format("<urlopen error [Errno 101] Network is unreachable>"),
+     FAILED.format("<library: network unreachable>")),
+    (FAILED.format("<urlopen error [Errno -2] Name or service not known>"),
+     FAILED.format("<library: host name not resolved>")),
+    (FAILED.format("<urlopen error [Errno -3] Temporary failure in name resolution>"),
+     FAILED.format("<library: host name not resolved>")),
+    (FAILED.format("<urlopen error [Errno -5] No address associated with hostname>"),
+     FAILED.format("<library: host name not resolved>")),
+    (FAILED.format("<urlopen error getaddrinfo returns an empty list>"),
+     FAILED.format("<library: host name not resolved>")),
+    (FAILED.format("<urlopen error timed out>"), FAILED.format("<library: timeout>")),
+    (FAILED.format("<urlopen error [Errno 110] Connection timed out>"), FAILED.format("<library: timeout>")),
+    (FAILED.format("<urlopen error unknown url type: ftp>"), FAILED.format("<library: unsupported URL scheme: ftp>")),
+    (FAILED.format("<urlopen error no host given>"), FAILED.format("<library: no host in URL>")),
+    (FAILED.format("Remote end closed connection without response"), FAILED.format("<library: connection closed>")),
+    (FAILED.format("[Errno 32] Broken pipe"), FAILED.format("<library: connection closed>")),
+    ("Internal error: IncompleteRead(0 bytes read, 10 more expected)", "Internal error: <library: response cut off>"),
+    ("x failed its check: HTTP Error 404: Not Found", "x failed its check: <library: HTTP 404>"),
+    ('{"ok": false, "message": "bad request: timed out"}', '{"ok": false, "message": "bad request: <library: timeout>"}'),
+    ('{"ok": false, "errors": ["file is not a database"]}', '{"ok": false, "errors": ["<library: not a database>"]}'),
+    ("bad request: Expecting value: line 1 column 1 (char 0)", "bad request: <library: invalid JSON>"),
+    ("bad request: Extra data: line 1 column 5 (char 4)", "bad request: <library: invalid JSON>"),
+    ("votype: [Errno 2] No such file or directory: '/tmp/run-1/in/missing.wav'\n",
+     "votype: <library: file not found: <RUN>/in/missing.wav>\n"),
+    ("cannot read the API key file /k: No such file or directory. Using",
+     "cannot read the API key file /k: <library: file not found>. Using"),
+    ("Training data row not saved to /c: Is a directory.", "Training data row not saved to /c: <library: is a directory>."),
+    ("Training data row not saved to /c: [Errno 21] Is a directory.",
+     "Training data row not saved to /c: <library: is a directory>."),
+    ("no log: /l: Permission denied", "no log: /l: <library: permission denied>"),
+    ("[Errno 13] Permission denied: \"it's\"", "<library: permission denied: it's>"),
+    ("[Errno 28] No space left on device", "<library: disk full>"),
+    ("[Errno 30] Read-only file system: '/r'", "<library: read-only file system: /r>"),
+    ("[Errno 20] Not a directory: '/f/x'", "<library: not a directory: /f/x>"),
+    ("[Errno 17] File exists: '/f'", "<library: file exists: /f>"),
+    ("desktop notification failed: FileNotFoundError(2, 'No such file or directory')",
+     "desktop notification failed: <library: file not found>"),
+    ("Command '['gsettings', 'get', 'x']' timed out after 10 seconds", "<library: timeout: gsettings get x after 10 s>"),
+    ("votype: file does not start with RIFF id\n", "votype: <library: not a WAV file>\n"),
+    ("Could not process r.wav: not a WAVE file. Nothing", "Could not process r.wav: <library: not a WAV file>. Nothing"),
+    ("x: fmt chunk and/or data chunk missing", "x: <library: damaged WAV file>"),
+    ("x: data chunk before fmt chunk", "x: <library: damaged WAV file>"),
+    ("x: unknown format: 3", "x: <library: unsupported WAV format: 3>"),
+    ("the settings database /s is damaged (file is not a database); run",
+     "the settings database /s is damaged (<library: not a database>); run"),
+    ("Polishing model: unknown (database disk image is malformed)",
+     "Polishing model: unknown (<library: damaged database>)"),
+    ("settings database: database is locked", "settings database: <library: database locked>"),
+    ("settings database: unable to open database file", "settings database: <library: cannot open database>"),
+    ("settings database: attempt to write a readonly database", "settings database: <library: read-only database>"),
+    ("primary ASR service failed: response has no text: {'error': 'x', 'n': [1, None, True]}. Nothing was typed.",
+     'primary ASR service failed: response has no text: <library: reply data: {"error": "x", "n": [1, null, true]}>. '
+     "Nothing was typed."),
+    ("Polishing endpoint failed: unexpected response: {'choices': []}. Using",
+     'Polishing endpoint failed: unexpected response: <library: reply data: {"choices": []}>. Using'),
+    ("response has no text: 'a}.b'. x", 'response has no text: <library: reply data: "a}.b">. x'),
+    ("response has no text: None. x", "response has no text: <library: reply data: null>. x"),
+]
+NOT_LIBRARY = [  # votype's own words, or a form not listed: compared as they are
+    "votype: Polishing endpoint failed: no response within 1 s from http://<polish>/v1/chat/completions.",
+    "Could not type the text (xclip timed out): x",
+    "Internal error: garbage status line\r\n",
+    "[Errno 999] Something new",
+    "[Errno 2] Some other words: '/x'",
+    'HTTP 500 from http://<primary>/v1/audio/transcriptions: {"error": "boom"}',
+    "invalid URL 'ftp://example.org/v1': expected http(s)://host[:port][/path]",
+    "the endpoint does not offer the Polishing model 'm'; it offers: a, b",
+    "response has no text: {1, 2}. x",
+]
+
+
+def test_every_library_form_is_replaced_by_its_category_and_nothing_else():
+    norm = normaliser()
+    for text, normalised in LIBRARY_TEXTS:
+        assert norm.message(text) == normalised, text
+    for text in NOT_LIBRARY:
+        assert norm.message(text) == text
+
+
+NO_TEXT = "response has no text"
+
+
+def _failure(norm, reason: str, words: str = "request to http://<primary>/v1/audio/transcriptions failed") -> dict:
+    """The observed parts of a failed Recording: the reason in stderr, a notification and errors.log."""
+    text = f"primary ASR service failed: {words}: {reason}. Nothing was typed."
+    return {"stderr": norm.message(f"votype: {text}\n"), "body": norm.message(text),
+            "errors.log": norm.message(f"<TS> {text}\n")}
+
+
+def test_library_reasons_of_one_category_give_no_difference():
+    norm = normaliser()
+    for a, b in [("<urlopen error [Errno 111] Connection refused>", "[Errno 111] Connection refused"),
+                 ("<urlopen error [Errno 111] Connection refused>", "ConnectionRefusedError(111, 'Connection refused')"),
+                 ("[Errno -2] Name or service not known", "<urlopen error getaddrinfo returns an empty list>"),
+                 ("timed out", "[Errno 110] Connection timed out"),
+                 ("No such file or directory", "[Errno 2] No such file or directory")]:
+        assert differences(_failure(norm, a), _failure(norm, b)) == [], (a, b)
+    reply = "{'error': 'x', 'n': [1, None, True]}"
+    same_as_json = '{"n": [1, null, true], "error": "x"}'
+    assert differences(_failure(norm, reply, NO_TEXT), _failure(norm, same_as_json, NO_TEXT)) == []
+
+
+def test_another_category_or_other_own_words_give_a_difference():
+    norm = normaliser()
+    refused = "<urlopen error [Errno 111] Connection refused>"
+    for a, b in [(refused, "<urlopen error timed out>"), (refused, "[Errno 104] Connection reset by peer"),
+                 ("No such file or directory", "Permission denied"),
+                 ("[Errno 2] No such file or directory: '/a'", "[Errno 2] No such file or directory: '/b'"),
+                 ("[Errno 2] No such file or directory: '/a'", "[Errno 2] No such file or directory"),
+                 ("HTTP Error 404: Not Found", "HTTP Error 410: Gone")]:
+        assert len(differences(_failure(norm, a), _failure(norm, b))) == 3, (a, b)
+    for a, b in [("{'error': 'x', 'n': [1, None, True]}", "{'error': 'x', 'n': [1, None]}"), ("{'n': 1}", "{'n': 1.0}")]:
+        assert len(differences(_failure(norm, a, NO_TEXT), _failure(norm, b, NO_TEXT))) == 3, (a, b)
+    for words in ("request to http://<primary>/v1 failed", "request failed with"):
+        assert len(differences(_failure(norm, refused), _failure(norm, refused, words))) == 3, words
