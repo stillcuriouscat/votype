@@ -7,4 +7,4 @@ RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,shari
     --mount=type=cache,id=votype-apt-ubuntu-lists,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update \
-    && apt-get install -y --no-install-recommends gcc libc6-dev libsqlite3-dev
+    && apt-get install -y --no-install-recommends gcc libc6-dev libsqlite3-dev libreadline-dev

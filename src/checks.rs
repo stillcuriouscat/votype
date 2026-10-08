@@ -23,7 +23,7 @@ fn model(service: &str) -> &'static str {
 }
 
 /// An ASR service or the Phoneme service: transcribe 1 s of silence.
-fn check_transcription(service: &str, url: &str) -> Result<(), Error> {
+pub fn check_transcription(service: &str, url: &str) -> Result<(), Error> {
     let service = AsrService {
         name: settings::service_name(service).to_string(),
         base_url: url.to_string(),
