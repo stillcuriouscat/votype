@@ -281,6 +281,32 @@ pub fn with_value(current: Option<Settings>, key: &str, value: &str) -> Result<S
     Ok(settings)
 }
 
+/// Settings from their text rows (the settings page's form); missing rows are not set / off. A rejected row is
+/// Error::Value (InvalidSettingError), an empty primary ASR URL Error::NotSaved.
+pub fn from_rows(rows: &HashMap<String, String>) -> Result<Settings, Error> {
+    if let Some(unknown) = rows.keys().filter(|key| !KEYS.contains(&key.as_str())).min() {
+        return Err(Error::value(format!("unknown setting {}", py::repr(unknown))));
+    }
+    let row = |key: &str| rows.get(key).map_or("", |value| py::strip(value));
+    let primary = row(PRIMARY_ASR);
+    if primary.is_empty() {
+        return Err(Error::NotSaved(vec!["the primary ASR service needs a URL".to_string()]));
+    }
+    let mut current = Settings::new(primary.to_string());
+    for key in KEYS {
+        let value = row(key);
+        if value.is_empty() || key == PRIMARY_ASR {
+            continue; // an empty row keeps the default: not set, off, primary-asr
+        }
+        if URL_KEYS.contains(&key) {
+            current.set(key, Stored::Text(value.to_string())); // syntax is checked by problems()
+        } else {
+            current = with_value(Some(current), key, value)?;
+        }
+    }
+    Ok(current)
+}
+
 /// The Polishing model as `votype status` shows it.
 pub fn polishing_model_text(current: Option<&Settings>) -> String {
     match current {

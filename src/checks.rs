@@ -106,20 +106,16 @@ fn run_checks(current: &Settings, api_key_file: Option<&str>) -> Result<Vec<Stri
     Ok(failures)
 }
 
-fn not_saved(problems: &[String]) -> Error {
-    let listed: Vec<String> = problems.iter().map(|p| format!("  {p}")).collect();
-    Error::value(format!("nothing was saved:\n{}", listed.join("\n")))
-}
-
-/// Save `new` only if it is complete and every service that is on passes its check; nothing is saved otherwise.
+/// Save `new` only if it is complete and every service that is on passes its check; nothing is saved otherwise
+/// (Error::NotSaved).
 pub fn save_checked(root: &ConfigRoot, new: &Settings, api_key_file: Option<&str>) -> Result<(), Error> {
     let found = settings::problems(new);
     if !found.is_empty() {
-        return Err(not_saved(&found));
+        return Err(Error::NotSaved(found));
     }
     let failures = run_checks(new, api_key_file)?;
     if !failures.is_empty() {
-        return Err(not_saved(&failures));
+        return Err(Error::NotSaved(failures));
     }
     settings::save(root, new)
 }

@@ -17,8 +17,10 @@ pub struct ServiceError {
 pub enum Error {
     Service(ServiceError),
     Os(OsError),
-    /// ValueError and its subclasses (InvalidSettingError, NotSaved, ChecksFailed, ...).
+    /// ValueError and its subclasses (InvalidSettingError, ...) other than NotSaved.
     Value(String),
+    /// settings.NotSaved (and checks.ChecksFailed): Settings rejected as a whole; the problems say why.
+    NotSaved(Vec<String>),
     /// sqlite3.Error that is not damage (OperationalError: locked, cannot open, ...).
     Sqlite(String),
     /// SettingsDamaged: the settings database is not readable SQLite.
@@ -40,7 +42,7 @@ impl Error {
 
     /// One of checks.CHECK_ERRORS (ServiceError, OSError, ValueError): a failed check, not a crash.
     pub fn is_check_error(&self) -> bool {
-        matches!(self, Error::Service(_) | Error::Os(_) | Error::Value(_))
+        matches!(self, Error::Service(_) | Error::Os(_) | Error::Value(_) | Error::NotSaved(_))
     }
 }
 
@@ -49,6 +51,10 @@ impl fmt::Display for Error {
         match self {
             Error::Service(err) => write!(f, "{}: {}", err.service, err.reason),
             Error::Os(err) => err.fmt(f),
+            Error::NotSaved(problems) => {
+                let listed: Vec<String> = problems.iter().map(|p| format!("  {p}")).collect();
+                write!(f, "nothing was saved:\n{}", listed.join("\n"))
+            }
             Error::Value(message)
             | Error::Sqlite(message)
             | Error::Damaged(message)
