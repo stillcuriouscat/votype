@@ -110,6 +110,51 @@ pub fn dumps_unicode(value: &Value) -> String {
     out
 }
 
+/// type(value).__name__ of the value json.loads returns.
+pub fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if !n.to_string().contains(['.', 'e', 'E']) => "int",
+        Value::Number(_) => "float",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// The error of `value.get(...)` on a value that is not a dict (AttributeError).
+pub fn check_get(value: &Value) -> Result<(), crate::error::Error> {
+    if value.is_object() {
+        return Ok(());
+    }
+    Err(crate::error::Error::unexpected(
+        "AttributeError", format!("'{}' object has no attribute 'get'", type_name(value))))
+}
+
+/// The error of `value["key"]` on a value that is not a dict (TypeError).
+pub fn check_index(value: &Value) -> Result<(), crate::error::Error> {
+    let message = match value {
+        Value::Object(_) => return Ok(()),
+        Value::Array(_) => "list indices must be integers or slices, not str".to_string(),
+        Value::String(_) => "string indices must be integers, not 'str'".to_string(),
+        other => format!("'{}' object is not subscriptable", type_name(other)),
+    };
+    Err(crate::error::Error::unexpected("TypeError", message))
+}
+
+/// bool() of the value.
+pub fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+    }
+}
+
 /// str() of the value: a str is itself, everything else its repr().
 pub fn py_str(value: &Value) -> String {
     match value {

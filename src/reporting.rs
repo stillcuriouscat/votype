@@ -63,6 +63,9 @@ pub fn strerror_or_text(err: &OsError) -> String {
 pub struct Reporter {
     pub log_path: String,
     pub secrets: Vec<String>,
+    /// The daemon's notifier (daemon.failure_reporter: an urgent notification with the daemon's title); None:
+    /// notify_send with the "Votype error" summary.
+    pub notifier: Option<crate::desktop::NotifySendNotifier>,
 }
 
 impl Reporter {
@@ -92,7 +95,10 @@ impl Reporter {
         if let Err(err) = self.append_log(&text) {
             text = format!("{text} (not written to {}: {})", self.log_path, strerror_or_text(&err));
         }
-        notify_send(NOTIFICATION_SUMMARY, &text);
+        match &self.notifier {
+            Some(notifier) => notifier.notify(&text, true),
+            None => notify_send(NOTIFICATION_SUMMARY, &text),
+        }
         text
     }
 }

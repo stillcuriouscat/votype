@@ -203,23 +203,13 @@ fn settings_asr(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
 }
 
 /// reply.get(key) as Python prints it ("None" when missing).
-fn reply_text(reply: &Value, key: &str) -> Option<String> {
+pub(crate) fn reply_text(reply: &Value, key: &str) -> Option<String> {
     reply.as_object().and_then(|o| o.get(key)).map(pyjson::py_str)
 }
 
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::Bool(true)) => true,
-    }
-}
 
-fn reply_ok(reply: &Value) -> bool {
-    truthy(reply.as_object().and_then(|o| o.get("ok")))
+pub(crate) fn reply_ok(reply: &Value) -> bool {
+    pyjson::truthy(reply.as_object().and_then(|o| o.get("ok")))
 }
 
 fn key_error(key: &str) -> Error {
@@ -228,6 +218,7 @@ fn key_error(key: &str) -> Error {
 
 fn settings_page(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
     let reply = daemon::send_command(&root.path, "settings-page")?;
+    pyjson::check_get(&reply)?;
     if !reply_ok(&reply) {
         let message = reply_text(&reply, "message").unwrap_or_else(|| "None".to_string());
         eprintln!("votype: {message}");
@@ -240,6 +231,7 @@ fn settings_page(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
 /// start or stop: one command to the daemon; exit 1 when it refused.
 fn run_command(out: &mut Out, command: &str, root: &ConfigRoot) -> Result<i32, Error> {
     let reply = daemon::send_command(&root.path, command)?;
+    pyjson::check_get(&reply)?;
     let shown = reply_text(&reply, "message").or_else(|| reply_text(&reply, "status")).unwrap_or_else(|| "None".into());
     out.line(&shown);
     Ok(if reply_ok(&reply) { 0 } else { 1 })
@@ -272,6 +264,7 @@ fn status(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
         }
         Err(other) => return Err(other),
     };
+    pyjson::check_index(&reply)?;
     let field = |key: &str| reply.as_object().and_then(|o| o.get(key));
     out.line(&format!("Daemon: {}", field("status").map(pyjson::py_str).ok_or_else(|| key_error("status"))?));
     let version = field("version").filter(|v| !v.is_null()).map(pyjson::py_str);
@@ -294,6 +287,9 @@ fn run(out: &mut Out, args: &Namespace) -> Result<i32, Error> {
         "settings_page" => settings_page(out, &root),
         "status" => status(out, &root),
         "command" => run_command(out, &text(args, "command").expect("the sub-command name"), &root),
+        "daemon" => crate::daemon_cli::run_daemon(text(args, "api_key_file"), &root),
+        "toggle" => crate::daemon_cli::toggle(&root),
+        "kill" => crate::daemon_cli::kill(&root),
         other => Err(Error::unexpected(
             "NotImplementedError",
             format!("`votype {}` is not in this Rust build yet", other.replace('_', " "))
@@ -317,11 +313,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Err(Error::Unexpected { class, message }) if class != "wave.Error" => {
             // Python ends such a failure with a traceback; its last line is what the user reads.
             let _ = out.0.flush();
-            if message.is_empty() {
-                eprintln!("{class}");
-            } else {
-                eprintln!("{class}: {message}");
-            }
+            eprintln!("{}", crate::error::crash_text(&class, &message));
             1
         }
         Err(err) => {
