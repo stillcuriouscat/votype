@@ -468,3 +468,37 @@ fn join_realpath(
     }
     Ok((path, true))
 }
+
+/// str(Path(path).parent).
+pub fn parent(path: &str) -> String {
+    match path.rfind('/') {
+        None => ".".to_string(),
+        Some(at) => {
+            let head = path[..at].trim_end_matches('/');
+            if head.is_empty() { path[..path.len() - path.trim_start_matches('/').len()].to_string() } else { head.to_string() }
+        }
+    }
+}
+
+/// Path(path).mkdir(parents=True, exist_ok=True).
+pub fn mkdir_parents(path: &str) -> Result<(), OsError> {
+    let os = |err: &std::io::Error| OsError::from_io(err, Some(path));
+    let is_dir = || std::path::Path::new(path).is_dir();
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = parent(path);
+            if parent == path {
+                return Err(os(&err));
+            }
+            mkdir_parents(&parent)?;
+            match std::fs::create_dir(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound && is_dir() => Ok(()),
+                Err(err) => Err(os(&err)),
+            }
+        }
+        Err(_) if is_dir() => Ok(()),
+        Err(err) => Err(os(&err)),
+    }
+}

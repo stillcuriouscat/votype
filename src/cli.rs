@@ -8,7 +8,7 @@ use crate::argparse::{Exit, Namespace, Parser, Value as Arg};
 use crate::config::{self, ConfigRoot};
 use crate::error::Error;
 use crate::settings::{self, Settings};
-use crate::{checks, daemon, pyjson, setup};
+use crate::{checks, daemon, pipeline, pyjson, setup};
 
 pub const VERSION: &str = env!("VOTYPE_VERSION");
 
@@ -115,6 +115,45 @@ fn text(args: &Namespace, dest: &str) -> Option<String> {
 
 fn stored(root: &ConfigRoot) -> Result<Settings, Error> {
     settings::load(root)?.ok_or_else(|| Error::value(settings::SETUP_HINT))
+}
+
+fn transcribe(out: &mut Out, args: &Namespace, root: &ConfigRoot) -> Result<i32, Error> {
+    let mut user = stored(root)?;
+    for dest in ["primary_asr", "secondary_asr", "polishing_endpoint", "phoneme_service"] {
+        if let Some(url) = text(args, dest) {
+            settings::validate_url(&url).map_err(Error::Value)?;
+        }
+    }
+    let overrides: [(&str, &mut String); 6] = [
+        ("primary_asr", &mut user.primary_asr),
+        ("secondary_asr", &mut user.secondary_asr),
+        ("polishing_endpoint", &mut user.polishing_endpoint),
+        ("polishing_model", &mut user.polishing_model),
+        ("api_key_file", &mut user.api_key_file),
+        ("phoneme_service", &mut user.phoneme_service),
+    ];
+    for (dest, field) in overrides {
+        if let Some(value) = text(args, dest) {
+            *field = value;
+        }
+    }
+    if text(args, "secondary_asr").is_some() {
+        user.secondary_asr_on = true;
+    }
+    if text(args, "phoneme_service").is_some() {
+        user.phoneme_service_on = true;
+    }
+    let pipeline_settings = pipeline::settings_from(&user)?;
+    let recording = text(args, "recording").expect("required");
+    let result = pipeline::run(&recording, &pipeline_settings, root)?;
+    for failure in &result.failures {
+        eprintln!("votype: {}", failure.message);
+    }
+    if !result.has_output() {
+        return Ok(1);
+    }
+    out.line(&result.final_text);
+    Ok(0)
 }
 
 fn settings_show(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
@@ -246,6 +285,7 @@ fn run(out: &mut Out, args: &Namespace) -> Result<i32, Error> {
     let root = ConfigRoot { path: config::resolve_config_root(text(args, "root").as_deref())? };
     let handler = text(args, "handler").expect("every sub-command sets a handler");
     match handler.as_str() {
+        "transcribe" => transcribe(out, args, &root),
         "setup" => setup::run(&root),
         "settings_show" => settings_show(out, &root),
         "settings_set" => settings_set(out, args, &root),
@@ -277,7 +317,11 @@ pub fn main(argv: Vec<String>) -> i32 {
         Err(Error::Unexpected { class, message }) if class != "wave.Error" => {
             // Python ends such a failure with a traceback; its last line is what the user reads.
             let _ = out.0.flush();
-            eprintln!("{class}: {message}");
+            if message.is_empty() {
+                eprintln!("{class}");
+            } else {
+                eprintln!("{class}: {message}");
+            }
             1
         }
         Err(err) => {

@@ -36,6 +36,14 @@ impl ConfigRoot {
     pub fn settings_db(&self) -> String {
         join(&self.path, "settings.db")
     }
+
+    pub fn training_csv(&self) -> String {
+        join(&self.path, "transcriptions.csv")
+    }
+
+    pub fn error_log(&self) -> String {
+        join(&self.path, "errors.log")
+    }
 }
 
 /// Path(base) / name as str.
@@ -61,4 +69,16 @@ pub fn read_api_key(path: &str) -> Result<String, Error> {
         return Err(Error::value(format!("API key file is empty: {path}")));
     }
     Ok(key.to_string())
+}
+
+/// (key, "") or ("", why the key cannot be used): a missing or empty key file fails Polish, not the Recording.
+/// Other errors are those Python does not catch here (no home directory for `~`).
+pub fn read_api_key_for_polish(path: &str) -> Result<(String, String), Error> {
+    match read_api_key(path) {
+        Ok(key) => Ok((key, String::new())),
+        Err(Error::Os(err)) => Ok((String::new(), format!(
+            "cannot read the API key file {path}: {}", crate::reporting::strerror_or_text(&err)))),
+        Err(Error::Value(message)) => Ok((String::new(), message)),
+        Err(other) => Err(other),
+    }
 }
