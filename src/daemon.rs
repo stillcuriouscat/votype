@@ -197,7 +197,7 @@ pub fn send_command_or_hung(root: &str, command: &str) -> Result<Value, (Error, 
     };
     let reply = reply.filter(|line| !line.is_empty())
         .ok_or_else(|| (Error::Os(OsError::plain(CLOSED_WITHOUT_REPLY)), None))?;
-    crate::pyjson::loads(&reply).ok_or_else(|| (Error::value("Expecting value: line 1 column 1 (char 0)"), None))
+    crate::pyjson_loads::loads(&reply).map_err(|text| (Error::Value(text), None))
 }
 
 /// Python's ConnectionError: refused, reset, broken pipe, aborted, or the daemon hung up without a reply.
@@ -858,16 +858,6 @@ fn error_class(err: &Error) -> &'static str {
 
 // --- server ---------------------------------------------------------------------------------------------------
 
-/// json.loads of a request line: the value, or ValueError's text.
-fn parse_request(line: &[u8]) -> Result<Value, String> {
-    let line: &[u8] = if line.is_empty() { b"null" } else { line };
-    let body = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
-    if let Err(err) = std::str::from_utf8(body) {
-        return Err(py::utf8_error_text(body, &err));
-    }
-    serde_json::from_slice(body).map_err(|_| "Expecting value: line 1 column 1 (char 0)".to_string())
-}
-
 fn serve_connection(mut stream: UnixStream, core: &Arc<Daemon>) {
     let _ = stream.set_read_timeout(Some(client_timeout()));
     let _ = stream.set_write_timeout(Some(client_timeout()));
@@ -883,7 +873,8 @@ fn serve_connection(mut stream: UnixStream, core: &Arc<Daemon>) {
             Err(err) if is_timeout(&err) => return Err(Error::Os(OsError::plain("timed out"))),
             Err(err) => return Err(io_error(&err)),
         };
-        let request = parse_request(&line).map_err(Error::Value)?;
+        let line: &[u8] = if line.is_empty() { b"null" } else { &line };
+        let request = crate::pyjson_loads::loads(line).map_err(Error::Value)?;
         core.handle(&request).map(Some)
     })();
     let reply = match reply {

@@ -21,6 +21,7 @@ mod polish;
 mod py;
 mod py_unicode;
 mod pyjson;
+mod pyjson_loads;
 mod readline;
 mod recorder;
 mod recordings;
