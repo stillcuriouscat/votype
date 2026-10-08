@@ -85,6 +85,7 @@ def test_a_daemon_in_a_unit_with_a_similar_name_is_not_systemds(user_unit):
         assert status_reply()["systemd_managed"] is False
     finally:
         systemctl("stop", other, check=False)
+        systemctl("reset-failed", other, check=False)  # a daemon that failed must not leave the manager degraded
     assert not user_unit.ever_started()
 
 

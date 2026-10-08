@@ -95,8 +95,12 @@ class UserUnit:
 def default_root():
     """The test user's default root, under a running user manager; removed afterwards (a test that left a
     daemon on it stops it first)."""
-    if not os.environ.get("XDG_RUNTIME_DIR") or systemctl("is-system-running", check=False).stdout.strip() != "running":
+    if not os.environ.get("XDG_RUNTIME_DIR"):
         pytest.fail("no systemd user manager: run the tests with docker-sandbox/run-tests.sh")
+    state = systemctl("is-system-running", check=False).stdout.strip()
+    if state != "running":  # "degraded": a unit an earlier test left failed
+        failed = systemctl("--failed", "--no-legend", check=False).stdout
+        pytest.fail(f"the user manager is {state!r}, not running; failed units:\n{failed}")
     assert not DEFAULT_ROOT.exists(), f"{DEFAULT_ROOT} is left over from another test"
     yield DEFAULT_ROOT
     if DEFAULT_ROOT.exists():
