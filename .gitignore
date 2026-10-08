@@ -13,6 +13,7 @@ docs/plans/
 # Build artifacts
 __pycache__/
 *.pyc
+/target/
 
 # Training data must never be committed
 *.wav

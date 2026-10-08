@@ -13,9 +13,17 @@
 #   VOTYPE_CMD_A, VOTYPE_CMD_B  the two builds the differential harness compares (tests/diff; default VOTYPE_CMD);
 #                        VOTYPE_DIFF_FULL=1, VOTYPE_DIFF_EXAMPLES, VOTYPE_DIFF_MUTANTS, VOTYPE_DIFF_CORPUS_DIR,
 #                        VOTYPE_DIFF_CORPUS_LIMIT: see tests/diff/conftest.py
+#   VOTYPE_RUST=1        build the Rust votype of this checkout first (lib.sh sandbox_build_rust, no network) and
+#                        run the tests on it (as VOTYPE_CMD_FILE; its version is votype/__init__.py's)
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+if [ "${VOTYPE_RUST:-}" = 1 ]; then
+    [ -z "${VOTYPE_CMD:-}${VOTYPE_CMD_FILE:-}" ] || sandbox_die "VOTYPE_RUST=1 builds the binary: unset VOTYPE_CMD and VOTYPE_CMD_FILE"
+    sandbox_check_docker
+    VOTYPE_CMD_FILE="$(sandbox_build_rust)"
+    VOTYPE_EXPECTED_VERSION="${VOTYPE_EXPECTED_VERSION:-$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' "$REPO_ROOT/votype/__init__.py")}"
+fi
 votype_cmd="${VOTYPE_CMD:-/usr/bin/python3 -m votype}"
 votype_mount=()
 if [ -n "${VOTYPE_CMD_FILE:-}" ]; then
