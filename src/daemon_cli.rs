@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
 
+use crate::cli::{reply_ok, reply_text};
 use crate::config::{ConfigRoot, PRODUCT_NAME};
 use crate::daemon::{self, BindError, Components, Daemon, StartFailure};
 use crate::desktop::{NotifySendNotifier, XdotoolTyper};
@@ -19,16 +19,6 @@ fn print(line: &str) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-    }
-}
 
 /// `votype daemon`: one per config root. Without the tray (a later slice) it runs as `--no-tray` does.
 pub fn run_daemon(api_key_file: Option<String>, root: &ConfigRoot) -> Result<i32, Error> {
@@ -81,9 +71,9 @@ pub fn toggle(root: &ConfigRoot) -> Result<i32, Error> {
         Err((other, _)) => return Err(other),
     };
     pyjson::check_get(&reply)?;
-    let field = |key: &str| reply.as_object().and_then(|o| o.get(key)).map(pyjson::py_str);
-    print(&field("message").or_else(|| field("status")).unwrap_or_else(|| "None".to_string()));
-    Ok(if truthy(reply.as_object().and_then(|o| o.get("ok"))) { 0 } else { 1 })
+    let shown = reply_text(&reply, "message").or_else(|| reply_text(&reply, "status"));
+    print(&shown.unwrap_or_else(|| "None".to_string()));
+    Ok(if reply_ok(&reply) { 0 } else { 1 })
 }
 
 fn start_daemon_for_hotkey(root: &ConfigRoot, hung: Option<(String, Option<i32>)>) -> Result<i32, Error> {

@@ -143,6 +143,18 @@ pub fn check_index(value: &Value) -> Result<(), crate::error::Error> {
     Err(crate::error::Error::unexpected("TypeError", message))
 }
 
+/// bool() of the value.
+pub fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+    }
+}
+
 /// str() of the value: a str is itself, everything else its repr().
 pub fn py_str(value: &Value) -> String {
     match value {

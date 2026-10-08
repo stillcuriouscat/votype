@@ -203,23 +203,13 @@ fn settings_asr(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
 }
 
 /// reply.get(key) as Python prints it ("None" when missing).
-fn reply_text(reply: &Value, key: &str) -> Option<String> {
+pub(crate) fn reply_text(reply: &Value, key: &str) -> Option<String> {
     reply.as_object().and_then(|o| o.get(key)).map(pyjson::py_str)
 }
 
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::Bool(true)) => true,
-    }
-}
 
-fn reply_ok(reply: &Value) -> bool {
-    truthy(reply.as_object().and_then(|o| o.get("ok")))
+pub(crate) fn reply_ok(reply: &Value) -> bool {
+    pyjson::truthy(reply.as_object().and_then(|o| o.get("ok")))
 }
 
 fn key_error(key: &str) -> Error {

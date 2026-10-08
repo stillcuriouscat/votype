@@ -182,16 +182,6 @@ fn get<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>, Error> {
     }
 }
 
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-    }
-}
 
 /// A Python int in canonical decimal form ("-12", "0").
 fn canonical_int(negative: bool, digits: &str) -> String {
@@ -266,12 +256,12 @@ fn kitty_window_for(kitty_ls: &Value, x_window_id: &str) -> Result<Option<String
         }
         let tabs = os_window.get("tabs").cloned().unwrap_or(Value::Array(Vec::new()));
         for tab in py_iter(&tabs)? {
-            if !truthy(get(&tab, "is_active")?) {
+            if !pyjson::truthy(get(&tab, "is_active")?) {
                 continue;
             }
             let windows = get(&tab, "windows")?.cloned().unwrap_or(Value::Array(Vec::new()));
             for window in py_iter(&windows)? {
-                if !truthy(get(&window, "is_active")?) {
+                if !pyjson::truthy(get(&window, "is_active")?) {
                     continue;
                 }
                 // isinstance(id, int): an int, or a bool (f"id:{True}" is "id:True")
@@ -387,7 +377,8 @@ fn kitty_send_text(window: &str, text: &str) -> Result<bool, Error> {
 fn paste(text: &str, terminal: bool) -> Result<(), Error> {
     let previous = match run(&["xclip", "-selection", "clipboard", "-o"], None) {
         Ok(previous) => Some(previous),
-        Err(Error::Os(err)) if err.errno.is_none() => { let _ = err; None } // empty or non-text clipboard: nothing to restore
+        // empty or non-text clipboard: nothing to restore
+        Err(Error::Os(err)) if err.errno.is_none() => None,
         Err(other) => return Err(other),
     };
     set_clipboard(text)?;
