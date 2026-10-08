@@ -28,10 +28,7 @@ pub fn new_recording_path(root: &str) -> String {
     path
 }
 
-/// The logging module's line for the daemon's stderr (logging.basicConfig in votype/cli.py).
-fn log(level: &str, message: &str) {
-    eprintln!("{} {level} votype.recordings: {message}", crate::reporting::now_text());
-}
+const LOGGER: &str = "votype.recordings";
 
 /// Keep every Recording until their total exceeds max_total_bytes, then delete the oldest first.
 pub fn enforce_retention(root: &str, max_total_bytes: u64) {
@@ -59,11 +56,11 @@ pub fn enforce_retention(root: &str, max_total_bytes: u64) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 let err = crate::py::OsError::from_io(&err, Some(&path));
-                log("WARNING", &format!("could not delete old Recording {path}: {err}"));
+                crate::logging::warning(LOGGER, &format!("could not delete old Recording {path}: {err}"));
                 continue;
             }
         }
         total -= size;
-        log("INFO", &format!("deleted oldest Recording (total over cap): {name}"));
+        crate::logging::info(LOGGER, &format!("deleted oldest Recording (total over cap): {name}"));
     }
 }

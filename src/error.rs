@@ -44,6 +44,14 @@ impl Error {
     }
 }
 
+/// How an uncaught exception ends Python's output, as the Rust build prints it: the traceback header, one line in
+/// place of the Python frames, and Python's last line ("Class: message", or "Class" when the message is empty).
+/// The test tools recognise a crash by the first line.
+pub fn crash_text(class: &str, message: &str) -> String {
+    let last = if message.is_empty() { class.to_string() } else { format!("{class}: {message}") };
+    format!("Traceback (most recent call last):\n  (Rust build: no Python frames)\n{last}")
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

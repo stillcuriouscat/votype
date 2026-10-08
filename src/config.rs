@@ -8,7 +8,6 @@ use crate::py::{self, OsError};
 
 pub const CONFIG_ROOT_ENV: &str = "VOTYPE_ROOT";
 pub const DEFAULT_CONFIG_ROOT: &str = "~/.config/voice-input";
-#[allow(dead_code)] // the notifications' app name, used by the daemon slice
 pub const PRODUCT_NAME: &str = "Votype";
 
 fn expanded(text: &str) -> Result<String, Error> {

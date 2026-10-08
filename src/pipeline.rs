@@ -416,9 +416,24 @@ fn simplified_or_unchanged(text: String, reporter: &Reporter) -> Result<(String,
     }
 }
 
+/// The daemon's typing step: types a non-empty final text and reports its own failures (an Err is a failure
+/// Python does not catch there).
+pub type TypeText<'a> = &'a mut dyn FnMut(&str) -> Result<(), Error>;
+
+/// Type the final text if there is one; the seconds it took, or None when nothing was typed.
+fn type_final(type_text: &mut Option<TypeText>, final_text: &str) -> Result<Option<f64>, Error> {
+    let Some(type_text) = type_text else { return Ok(None) };
+    if final_text.is_empty() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    type_text(final_text)?;
+    Ok(Some(started.elapsed().as_secs_f64()))
+}
+
 /// Polish off: the chosen ASR service alone, converted to Simplified Chinese, no Polish request.
 fn run_single_asr(recording: &str, pieces: &[Piece], settings: &PipelineSettings, root: &ConfigRoot,
-                  reporter: &Reporter) -> Result<PipelineResult, Error> {
+                  reporter: &Reporter, mut type_text: Option<TypeText>) -> Result<PipelineResult, Error> {
     let service = settings.single().ok_or_else(missing_service)?;
     let (outcomes, asr_s) = timed_transcribe(service, pieces);
     let outcomes = outcomes?;
@@ -439,6 +454,7 @@ fn run_single_asr(recording: &str, pieces: &[Piece], settings: &PipelineSettings
     let times = StepTimes {
         primary_asr: is_primary.then_some(asr_s),
         secondary_asr: (!is_primary).then_some(asr_s),
+        typing: type_final(&mut type_text, &result.final_text)?,
         ..StepTimes::default()
     };
     let failed_steps = result.failed_steps();
@@ -488,15 +504,25 @@ fn resolve(recording: &str) -> Result<String, Error> {
 /// Run the whole pipeline once, report each failure and append the Training data row (votype transcribe has no
 /// typing step).
 pub fn run(recording: &str, settings: &PipelineSettings, root: &ConfigRoot) -> Result<PipelineResult, Error> {
-    let reporter = Reporter { log_path: root.error_log(), secrets: vec![settings.polishing.api_key.clone()] };
+    let reporter =
+        Reporter { log_path: root.error_log(), secrets: vec![settings.polishing.api_key.clone()], notifier: None };
+    run_with(recording, settings, root, &reporter, None, None)
+}
+
+/// Run the whole pipeline once, report each failure, type the final text, and append the Training data row.
+///
+/// `on_polishing` is called right before the Polish request (the daemon shows it in the tray). `type_text` types a
+/// non-empty final text; it reports its own failures.
+pub fn run_with(recording: &str, settings: &PipelineSettings, root: &ConfigRoot, reporter: &Reporter,
+                on_polishing: Option<&dyn Fn()>, mut type_text: Option<TypeText>) -> Result<PipelineResult, Error> {
     let recording = resolve(recording)?;
     let wav_bytes = audio::trim_leading_clipping(&recording)?;
     if audio::is_digital_silence(&wav_bytes)? {
-        return Ok(no_signal(&recording, settings, root, &reporter));
+        return Ok(no_signal(&recording, settings, root, reporter));
     }
     let pieces = audio::cut(&wav_bytes)?;
     if !settings.polish_enabled {
-        return run_single_asr(&recording, &pieces, settings, root, &reporter);
+        return run_single_asr(&recording, &pieces, settings, root, reporter, type_text);
     }
     let mut runs = timed_transcribe_services(
         &settings.primary, [settings.secondary.as_ref(), settings.phoneme.as_ref()], &pieces)?.into_iter();
@@ -520,9 +546,9 @@ pub fn run(recording: &str, settings: &PipelineSettings, root: &ConfigRoot) -> R
     };
     let primary_step = if nothing { STEP_PRIMARY_ASR } else { STEP_PRIMARY_ASR_PIECES };
     let mut failures: Vec<Failure> = [
-        report_pieces(&reporter, primary_step, &pieces, &primary, None),
-        report_pieces(&reporter, STEP_SECONDARY_ASR, &pieces, &secondary, unpolished_consequence),
-        report_pieces(&reporter, STEP_PHONEMES, &pieces, &phonemes, unpolished_consequence),
+        report_pieces(reporter, primary_step, &pieces, &primary, None),
+        report_pieces(reporter, STEP_SECONDARY_ASR, &pieces, &secondary, unpolished_consequence),
+        report_pieces(reporter, STEP_PHONEMES, &pieces, &phonemes, unpolished_consequence),
     ]
     .into_iter()
     .flatten()
@@ -539,6 +565,9 @@ pub fn run(recording: &str, settings: &PipelineSettings, root: &ConfigRoot) -> R
                 secondary: secondary_text.clone(),
                 phonemes: phoneme_text,
             };
+            if let Some(on_polishing) = on_polishing {
+                on_polishing();
+            }
             let timeout_s = (pieces.len() > 1).then(|| {
                 polish::long_polish_timeout_s(&transcript, settings.polishing.long_base_s,
                                               settings.polishing.long_s_per_char)
@@ -550,7 +579,7 @@ pub fn run(recording: &str, settings: &PipelineSettings, root: &ConfigRoot) -> R
                 Ok(output) => final_text = output,
                 Err(Error::Service(err)) => {
                     final_text = one_line(primary_text);
-                    failures.push(report(&reporter, STEP_POLISH, &err, None));
+                    failures.push(report(reporter, STEP_POLISH, &err, None));
                 }
                 Err(other) => return Err(other),
             }
@@ -558,9 +587,14 @@ pub fn run(recording: &str, settings: &PipelineSettings, root: &ConfigRoot) -> R
     }
 
     let result = PipelineResult { final_text, failures };
-    let times = StepTimes { primary_asr: Some(primary_s), secondary_asr: Some(secondary_s), polish: polish_s, typing: None };
+    let times = StepTimes {
+        primary_asr: Some(primary_s),
+        secondary_asr: Some(secondary_s),
+        polish: polish_s,
+        typing: type_final(&mut type_text, &result.final_text)?,
+    };
     let failed_steps = result.failed_steps();
-    save_training_row(&reporter, &root.training_csv(), &Row {
+    save_training_row(reporter, &root.training_csv(), &Row {
         recording: &recording,
         primary: primary_text.as_deref().unwrap_or(""),
         secondary: secondary_text.as_deref().unwrap_or(""),

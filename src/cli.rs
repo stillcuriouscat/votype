@@ -293,6 +293,9 @@ fn run(out: &mut Out, args: &Namespace) -> Result<i32, Error> {
         "settings_page" => settings_page(out, &root),
         "status" => status(out, &root),
         "command" => run_command(out, &text(args, "command").expect("the sub-command name"), &root),
+        "daemon" => crate::daemon_cli::run_daemon(text(args, "api_key_file"), &root),
+        "toggle" => crate::daemon_cli::toggle(&root),
+        "kill" => crate::daemon_cli::kill(&root),
         other => Err(Error::unexpected(
             "NotImplementedError",
             format!("`votype {}` is not in this Rust build yet", other.replace('_', " "))
@@ -316,11 +319,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Err(Error::Unexpected { class, message }) if class != "wave.Error" => {
             // Python ends such a failure with a traceback; its last line is what the user reads.
             let _ = out.0.flush();
-            if message.is_empty() {
-                eprintln!("{class}");
-            } else {
-                eprintln!("{class}: {message}");
-            }
+            eprintln!("{}", crate::error::crash_text(&class, &message));
             1
         }
         Err(err) => {
