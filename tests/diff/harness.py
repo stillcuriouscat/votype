@@ -135,6 +135,7 @@ class Run:
         self.daemons: list[subprocess.Popen] = []
         self.extra: dict = {}
         self.exact_audio = True  # False when the audio comes from the microphone (never the same twice)
+        self._last_start_second: int | None = None  # see dictate()
         self._stack = ExitStack()
         self._cleanups: list[Callable[[], None]] = []
         self._notified = len(session.notifications_before_barrier())
@@ -220,14 +221,22 @@ class Run:
 
     def dictate(self, start: str = "start", stop: str = "stop", row: bool = True) -> None:
         """One Recording through the running daemon: START, the tone into the microphone, STOP, until idle (with a
-        new Training data row unless `row` is False: a pipeline that crashed writes none)."""
+        new Training data row unless `row` is False: a pipeline that crashed writes none).
+
+        Each Recording starts in a new second: a Recording's name has the second it started in, and a second one in
+        the same second gets "_1", so a faster build would name it differently (bd h8l)."""
         self.exact_audio = False
         rows = self.csv_rows()
+        if self._last_start_second is not None:
+            time.sleep(max(0.0, self._last_start_second + 1 - time.time()))
         started = self.votype(start)
+        self._last_start_second = int(time.time())  # the daemon named the Recording before it replied
         found = re.fullmatch(r"recording to (.+)\n", started.stdout)
         if started.returncode != 0 or not found:
             raise RuntimeError(f"`votype {start}` did not start a Recording: {started.stdout!r} {started.stderr!r}")
         recording = Path(found[1])
+        if not re.fullmatch(r"recording_\d{8}_\d{6}\.wav", recording.name):
+            raise RuntimeError(f"two Recordings started in the same second: {recording.name}")
         self.wait(lambda: recording.exists() and recording.stat().st_size > WAV_HEADER_BYTES, 10, "recorder streams")
         self.session.play(self.tone_for_microphone())
         self.votype(stop)
