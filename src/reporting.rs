@@ -44,14 +44,9 @@ pub fn notify_send(summary: &str, body: &str) {
 
 /// datetime.now().strftime("%Y-%m-%d %H:%M:%S"), local time.
 pub fn now_text() -> String {
-    // SAFETY: time(NULL) and localtime_r with valid pointers.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
-                tm.tm_min, tm.tm_sec)
-    }
+    let (tm, _millis) = crate::logging::local_now();
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+            tm.tm_min, tm.tm_sec)
 }
 
 /// `exc.strerror or exc`: the bare reason of an OSError.
