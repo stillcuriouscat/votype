@@ -34,15 +34,6 @@ def config_root(tmp_path) -> Path:
 
 
 @pytest.fixture
-def systemctl_log(tmp_path, monkeypatch, path_with) -> Path:
-    """The fake systemctl first on PATH; returns the file its calls go to."""
-    log = tmp_path / "systemctl.jsonl"
-    monkeypatch.setenv("VOTYPE_FAKE_SYSTEMCTL_LOG", str(log))
-    path_with(Path(__file__).resolve().parent / "fake_bin" / "systemd")
-    return log
-
-
-@pytest.fixture
 def path_with(tmp_path, monkeypatch):
     """Factory: path_with(*dirs) sets PATH to exactly those dirs plus one holding only `python3`.
 

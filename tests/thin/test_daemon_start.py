@@ -11,11 +11,10 @@ daemon with its tray; notifications are read back from the session bus. strace (
 program toggle runs, so a test counts the daemon starts and sees their exact argv (tests/exec_trace.py
 ExecTrace). Only the HTTP services are fakes.
 
-Two tests are left as they were (bottom of the file): they need a daemon in a real votype.service cgroup or
-an installed unit, and wait for the systemd test environment (bd voice_input-64w).
+The cases where systemd runs or starts the daemon (the installed unit, a hung daemon of the unit) run against
+a real systemd user manager: tests/systemd/test_user_unit.py.
 """
 
-import json
 import os
 import re
 import signal
@@ -30,12 +29,9 @@ from tests.blackbox_daemon import status_of
 from tests.exec_trace import ExecCall, ExecTrace
 from tests.fake_http import asr_reply, polish_reply
 from tests.real_session import RealSession, wait_for
-from tests.session_daemon import path_of_tools, systemctl_calls
-from votype import daemon
-from votype.config import DEFAULT_CONFIG_ROOT, ConfigRoot
+from tests.session_daemon import path_of_tools
 
 REPO_ROOT = votype_cmd.REPO_ROOT
-FAKE_BIN = Path(__file__).resolve().parent / "fake_bin"
 SYSTEM_PYTHON = "/usr/bin/python3"
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"
 STARTING = "Starting service, please wait...\nRecording unavailable until startup completes"
@@ -203,21 +199,15 @@ def test_hung_daemon_is_replaced_and_says_so(real_desktop, dictation_root, tmp_p
     assert status_of(root, real_desktop.env) == "idle"
 
 
-@pytest.mark.parametrize("case", ["other-root", "default-root-unit-not-installed", "default-root-no-systemctl"])
-def test_any_other_case_runs_votype_daemon_on_the_root(real_desktop, dictation_root, tmp_path, case):
-    """Not systemd's case: toggle runs this build's own command (VOTYPE_DAEMON_ARGV) with `--root R daemon`."""
+def test_default_root_without_systemctl_runs_votype_daemon_on_the_root(real_desktop, dictation_root, tmp_path):
+    """No systemctl on PATH (a machine without systemd), on the default root: toggle runs this build's own
+    command (VOTYPE_DAEMON_ARGV) with `--root R daemon`. The cases with systemd (the unit installed or not,
+    another root) run against the real user manager: tests/systemd/test_user_unit.py."""
     home = tmp_path / "home"
-    systemctl_log = tmp_path / "systemctl.jsonl"
     env = {key: value for key, value in real_desktop.env.items() if key != "VOTYPE_ROOT"}
-    env.update(HOME=str(home), VOTYPE_FAKE_SYSTEMCTL_LOG=str(systemctl_log))
-    if case == "default-root-no-systemctl":
-        env["PATH"] = str(path_of_tools(tmp_path / "bin", "notify-send", "xdotool", "xclip", "xprop",
-                                             "pw-record"))
-    else:  # the systemctl stand-in (in the repository: /tmp is noexec)
-        env["PATH"] = f"{FAKE_BIN / 'systemd'}{os.pathsep}{env['PATH']}"
-    if case == "default-root-unit-not-installed":
-        env["VOTYPE_FAKE_SYSTEMCTL_NO_UNIT"] = "1"  # the stand-in's own switch, not votype's
-    root = dictation_root(tmp_path / "elsewhere" if case == "other-root" else home / ".config" / "voice-input")
+    env.update(HOME=str(home), PATH=str(path_of_tools(tmp_path / "bin", "notify-send", "xdotool", "xclip", "xprop",
+                                                       "pw-record")))
+    root = dictation_root(home / ".config" / "voice-input")
     trace = ExecTrace(tmp_path / "exec.log", detach=True)
 
     result, _took = toggle(root, env, trace)
@@ -227,10 +217,7 @@ def test_any_other_case_runs_votype_daemon_on_the_root(real_desktop, dictation_r
     [started] = daemon_starts(trace, root)
     assert list(started.argv) == [*votype_cmd.DAEMON_ARGV, "--root", str(root), "daemon"]
     systemctl_ran = [call for call in trace.started() if call.program == "systemctl"]
-    if case == "default-root-unit-not-installed":
-        assert systemctl_calls(systemctl_log) == [["--user", "cat", "votype.service"]]
-    else:
-        assert systemctl_ran == [] and systemctl_calls(systemctl_log) == [], trace.calls()
+    assert systemctl_ran == [], trace.calls()
     assert status_of(root, env) == "idle"  # it really started with that argv
 
 
@@ -272,45 +259,3 @@ def test_started_daemon_finds_the_votype_package_from_any_directory(real_desktop
     assert "Daemon: idle" in status.stdout.splitlines(), status.stdout
     assert f"Daemon version: {version}" in status.stdout.splitlines(), status.stdout
     assert "restart the daemon" not in status.stdout
-
-
-# --- left as they were: need a daemon in a real votype.service cgroup or an installed unit ---------
-
-SYSTEMD_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/votype.service\n"
-
-
-@pytest.fixture
-def systemd_runs(tmp_path, monkeypatch):
-    """systemd_runs(pid): from now on votype reads that process's cgroup as the one of votype.service, as
-    /proc/<pid>/cgroup shows it for the daemon systemd started (Ubuntu 24.04, cgroup v2). Other processes
-    then have no cgroup file, as if they had exited."""
-    proc = tmp_path / "proc"
-    monkeypatch.setattr(daemon, "PROC_DIR", proc)
-
-    def mark(pid: int) -> None:
-        (proc / str(pid)).mkdir(parents=True)
-        (proc / str(pid) / "cgroup").write_text(SYSTEMD_CGROUP)
-
-    return mark
-
-
-def test_hung_daemon_systemd_runs_is_killed_then_its_unit_restarted(systemd_runs):
-    """A hung daemon may never finish a SIGTERM shutdown (systemd would wait TimeoutStopSec, 90 s): kill
-    the unit's processes first, then restart it. Only when systemd runs the hung process."""
-    systemd_runs(4242)
-
-    assert daemon.restart_commands(4242) == [
-        ["systemctl", "--user", "kill", "--signal=SIGKILL", "votype"],
-        ["systemctl", "--user", "restart", "votype"],
-    ]
-    assert daemon.restart_commands(4243) is None  # started by hand: kill that process, then start_command
-    assert daemon.restart_commands(None) is None
-
-
-def test_default_root_with_the_unit_installed_starts_the_unit(tmp_path, monkeypatch, systemctl_log):
-    """The installed package's case: the unit runs `votype daemon` on the default root, so systemd starts it."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-    assert daemon.start_command(ConfigRoot(DEFAULT_CONFIG_ROOT.expanduser())) == [
-        "systemctl", "--user", "start", "votype"]
-    assert ["--user", "cat", "votype.service"] in [json.loads(line) for line in systemctl_log.read_text().splitlines()]

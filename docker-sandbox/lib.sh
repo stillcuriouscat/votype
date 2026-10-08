@@ -1,7 +1,8 @@
-# Shared helpers for the Docker test sandbox. Source this file; do not execute it.
+# Shared helpers for the Docker sandboxes. Source this file; do not execute it.
 #
-# The sandbox guarantees tests cannot reach Production state
-# (~/.config/voice-input, ~/.local/share/voice-input, the running daemon/socket):
+# Two sandboxes: sandbox_run (docker-sandbox/run-python.sh) and the systemd sandbox below, where the test
+# suite runs (docker-sandbox/run-tests.sh; its differences are listed there). Both keep tests away from
+# Production state (~/.config/voice-input, ~/.local/share/voice-input, the running daemon/socket):
 #   - non-root user, read-only root filesystem, source mounted read-only
 #   - no network (loopback only), all capabilities dropped, no-new-privileges
 #   - no host home/config mounts; the only writable path is a tmpfs at /tmp (noexec; run-tests.sh adds
@@ -72,6 +73,97 @@ sandbox_run() {
         --workdir /workspace \
         "${extra[@]}" \
         "$image" "$@"
+}
+
+# --- the systemd sandbox: where the test suite runs (docker-sandbox/run-tests.sh) ----------------------
+#
+# The same image plus systemd (docker-sandbox/systemd/), booted as a whole machine: systemd is PID 1,
+# the test user `sandbox` (uid 10001) has a real systemd user manager, and a second real user `other`
+# (uid 10002) exists. The tests run as `sandbox`, as a transient service of its user manager (like a
+# program started from a terminal of a real desktop session). Compared with sandbox_run above:
+#   - same: no network, source mounted read-only, read-only root filesystem, no host home/config
+#     mounts, the CPU/memory/process limits, no-new-privileges, tests as the non-root user `sandbox`;
+#   - an init process: systemd as PID 1 (reaps orphans as --init did) instead of docker's tini;
+#   - capabilities: not all dropped. systemd keeps CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID and
+#     SETPCAP (each one measured as needed to boot and to start user@10001.service); the tests run as
+#     a non-root user under no-new-privileges, so they hold none of them;
+#   - SYS_ADMIN and AppArmor unconfined only for PID 1's first step (the CMD of systemd/Dockerfile): it remounts
+#     the cgroup2 read-write for systemd, then puts itself back under docker-default and drops SYS_ADMIN
+#     from its bounding set before it execs systemd. Only `docker exec` processes still start unconfined
+#     with SYS_ADMIN in their bounding set: the one exec here runs as `sandbox` (no capabilities) and
+#     only hands the test command to the user manager (systemd-run);
+#   - writable tmpfs mounts besides /tmp: /run, /run/lock, /var/lib/systemd, /var/log (journald),
+#     /var/tmp and the test user's home (/home/sandbox, its user manager's state and the default root).
+SYSTEMD_IMAGE_NAME="votype-test-systemd"
+SYSTEMD_TEST_UID=10001
+SYSTEMD_BOOT_TIMEOUT_S=30
+
+# Print the systemd sandbox image tag for this sandbox image, building it first if needed.
+systemd_sandbox_image() {
+    local base="$1" hash image
+    hash="$( (echo "$base" && cd "$SANDBOX_DIR/systemd" && find . -type f -print0 | sort -z | xargs -0 sha256sum) \
+        | sha256sum | cut -c1-12)"
+    image="$SYSTEMD_IMAGE_NAME:$hash"
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        echo "sandbox: building $image" >&2
+        docker build --quiet --build-arg SANDBOX_IMAGE="$base" --tag "$image" "$SANDBOX_DIR/systemd" >&2 \
+            || sandbox_die "systemd image build failed"
+    fi
+    echo "$image"
+}
+
+# Boot the systemd sandbox and print its container ID once the test user's manager runs:
+#   systemd_sandbox_start <image> [extra-docker-run-args...]
+# Limits as sandbox_run. The caller removes the container (docker rm -f).
+systemd_sandbox_start() {
+    local image="$1" id
+    shift
+    id="$(docker run -d \
+        --network none \
+        --cap-drop=ALL \
+        --cap-add=SYS_ADMIN --cap-add=SETPCAP --cap-add=SETUID --cap-add=SETGID \
+        --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=FOWNER \
+        --security-opt=apparmor=unconfined \
+        --security-opt=no-new-privileges:true \
+        --read-only \
+        --tmpfs /run:rw,nosuid,nodev,mode=0755 \
+        --tmpfs /run/lock:rw,noexec,nosuid,nodev \
+        --tmpfs /tmp:rw,noexec,nosuid,size="${SANDBOX_TMP:-512m}" \
+        --tmpfs /var/lib/systemd:rw,noexec,nosuid,nodev \
+        --tmpfs /var/log:rw,noexec,nosuid,nodev \
+        --tmpfs /var/tmp:rw,noexec,nosuid,nodev \
+        --tmpfs "/home/sandbox:rw,noexec,nosuid,nodev,uid=$SYSTEMD_TEST_UID,gid=$SYSTEMD_TEST_UID,mode=0700" \
+        --memory="${SANDBOX_MEMORY:-2g}" \
+        --cpus="${SANDBOX_CPUS:-2}" \
+        --pids-limit="$(( ${SANDBOX_PIDS:-256} + 64 ))" \
+        --volume "$REPO_ROOT":/workspace:ro \
+        "$@" \
+        "$image")" || sandbox_die "could not start the systemd sandbox"
+    local deadline=$(( SECONDS + SYSTEMD_BOOT_TIMEOUT_S ))
+    until docker exec -u sandbox "$id" test -S "/run/user/$SYSTEMD_TEST_UID/systemd/private" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$deadline" ] || [ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" != true ]; then
+            docker logs "$id" 2>&1 | tail -20 >&2
+            docker rm -f "$id" >/dev/null 2>&1
+            sandbox_die "the systemd sandbox did not start the test user's manager within ${SYSTEMD_BOOT_TIMEOUT_S} s"
+        fi
+        sleep 0.1
+    done
+    echo "$id"
+}
+
+# Run a command as the test user, as a transient service of its user manager; returns its exit code.
+#   systemd_sandbox_exec <container> [VAR=value...] -- <cmd...>
+systemd_sandbox_exec() {
+    local id="$1" setenv=()
+    shift
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        setenv+=("--setenv=$1")
+        shift
+    done
+    [ "${1:-}" = "--" ] && shift
+    docker exec -u sandbox -w /workspace -e XDG_RUNTIME_DIR="/run/user/$SYSTEMD_TEST_UID" "$id" \
+        systemd-run --user --pipe --wait --quiet --collect --same-dir \
+        --setenv=PYTHONDONTWRITEBYTECODE=1 "${setenv[@]}" -- "$@"
 }
 
 # Build the Rust votype from this checkout; prints the path of target/release/votype.

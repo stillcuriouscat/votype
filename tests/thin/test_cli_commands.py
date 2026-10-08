@@ -12,8 +12,8 @@ RealSession (tests/real_session.py): the real pw-record (or arecord) records the
 xdotool/xclip type into a GTK window (tests/thin/paste_target.py, mirrored into a file), and notifications
 are read back from the session bus. Only the HTTP services are fakes. The CLI runs as a process too.
 
-The one test left as it was (test_kill_of_a_daemon_systemd_runs_stops_the_unit_first) needs a daemon in a
-real votype.service cgroup: it waits for the systemd test environment (bd voice_input-64w).
+`kill` with systemd (the unit's daemon, a daemon started by hand next to the installed unit, the unit
+waiting to restart a crashed daemon) runs against a real systemd user manager: tests/systemd/test_user_unit.py.
 """
 
 import array
@@ -32,13 +32,9 @@ from tests.blackbox_daemon import RECORDER_NAMES, comm, daemons, wait_until  # n
 from tests.exec_trace import ExecTrace
 from tests.fake_http import asr_reply, polish_reply
 from tests.real_session import tone_power, tone_wav
-from tests.session_daemon import is_alive, live_recorders, path_of_tools, systemctl_calls
-from tests.thin.legacy_daemon_fixture import start_daemon  # noqa: F401 - fixture of the test left as it was
-from tests.thin.test_daemon_start import systemd_runs  # noqa: F401 - fixture of the test left as it was
-from votype import cli, daemon
+from tests.session_daemon import is_alive, live_recorders, path_of_tools
 
 REPO_ROOT = votype_cmd.REPO_ROOT
-FAKE_BIN = Path(__file__).resolve().parent / "fake_bin"
 PASTE_TARGET = Path(__file__).resolve().parent / "paste_target.py"
 SYSTEM_PYTHON = "/usr/bin/python3"  # has PyGObject
 WINDOW_TITLE = "votype-paste-target"
@@ -265,49 +261,6 @@ def test_kill_reports_a_daemon_that_does_not_stop(tmp_path):
         assert hung.process.poll() is None
 
 
-def by_hand_env(session_env: dict, home: Path, systemctl_log: Path, **extra: str) -> dict:
-    """The session's environment with HOME=home, no VOTYPE_ROOT, and the systemctl stand-in first on PATH
-    (it records its calls in systemctl_log; the repository holds it because /tmp is noexec)."""
-    env = {key: value for key, value in session_env.items() if key != "VOTYPE_ROOT"}
-    env.update(HOME=str(home), PATH=f"{FAKE_BIN / 'systemd'}{os.pathsep}{env['PATH']}",
-               VOTYPE_FAKE_SYSTEMCTL_LOG=str(systemctl_log), **extra)
-    return env
-
-
-@pytest.mark.parametrize("on_default_root", [False, True], ids=["other-root", "default-root-unit-installed"])
-def test_kill_of_a_daemon_started_by_hand_never_touches_systemd(real_desktop, daemons, dictation_root, tmp_path,
-                                                                on_default_root):
-    """Not the unit's process (its real /proc/PID/cgroup is not votype.service's), so `kill` must not stop the
-    unit, even on the default root with the unit installed (the unit's daemon cannot run there at the same
-    time: one daemon per root)."""
-    home = tmp_path / "home"
-    systemctl_log = tmp_path / "systemctl.jsonl"
-    env = by_hand_env(real_desktop.env, home, systemctl_log)
-    root = dictation_root(home / ".config" / "voice-input" if on_default_root else tmp_path / "root")
-    under_test = daemons(root, env=env)
-
-    assert cli_run(under_test, "kill")[0] == 0
-
-    assert systemctl_calls(systemctl_log) == []
-    assert under_test.process.wait(timeout=10) == 0
-
-
-def test_kill_with_no_daemon_stops_the_unit_systemd_would_start(tmp_path):
-    """On the default root with the unit installed, a daemon that just crashed is restarted by systemd
-    (Restart=on-failure, RestartSec=3 s): `kill` stops the unit then too, as the installed package always did."""
-    systemctl_log = tmp_path / "systemctl.jsonl"
-    env = by_hand_env(os.environ, tmp_path, systemctl_log)
-
-    result = votype_cmd.run("kill", env=env)
-
-    assert result.returncode == 0
-    assert result.stdout + result.stderr == "Daemon is not running\n"
-    assert systemctl_calls(systemctl_log) == [["--user", "cat", "votype.service"], ["--user", "stop", "votype"]]
-    other = votype_cmd.run("--root", tmp_path / "other-root", "kill", env=env)
-    assert (other.returncode, other.stdout + other.stderr) == (0, "Daemon is not running\n")
-    assert len(systemctl_calls(systemctl_log)) == 2  # another root: systemd never starts its daemon
-
-
 # --- the recorder ------------------------------------------------------------------------
 
 def voiced_seconds(samples: list[int], rate: int, window_s: float = 0.01, rms_threshold: float = 1000) -> float:
@@ -374,27 +327,3 @@ def test_daemon_pid_is_read_from_the_kernel(real_desktop, daemons, dictation_roo
     other_pids = {str(os.getpid())} | {str(p.pid) for p in real_desktop.processes}
     assert not set(re.findall(r"\b\d+\b", output)) & other_pids, output
     assert under_test.process.wait(timeout=10) == 0
-
-
-# --- left as it was: needs a daemon in a real votype.service cgroup (systemd test environment) ----
-
-def votype_in_process(capsys, root: Path, command: str) -> tuple[int, str]:
-    exit_code = cli.main(["--root", str(root), command])
-    captured = capsys.readouterr()
-    return exit_code, captured.out + captured.err
-
-
-def assert_socket_free(root: Path) -> None:
-    daemon.bind_socket(root).close()  # raises DaemonAlreadyRunning while a daemon holds the name
-
-
-def test_kill_of_a_daemon_systemd_runs_stops_the_unit_first(start_daemon, capsys, systemctl_log, systemd_runs):
-    under_test = start_daemon()  # the fake `systemctl stop` leaves it running
-    systemd_runs(under_test.process.pid)
-
-    exit_code, output = votype_in_process(capsys, under_test.root, "kill")
-
-    assert exit_code == 0, output
-    assert systemctl_calls(systemctl_log) == [["--user", "stop", "votype"]]
-    assert under_test.process.wait(timeout=10) == 0  # then SIGTERM, as the unit did not stop it
-    assert_socket_free(under_test.root)
