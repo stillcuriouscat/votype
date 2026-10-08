@@ -41,6 +41,7 @@ from tests.session_daemon import (
 )
 from tests.exec_trace import ExecTrace
 from tests.real_session import real_session, session_processes, wait_for
+from tests.votype_cmd import Fault
 
 DICTATION = "我用 Python 写代码，100% 确定。"
 MULTI_LINE_DICTATION = "第一段：先停掉服务。\n第二段：rm -rf build 然后重新构建。"
@@ -184,6 +185,52 @@ def test_special_characters_are_pasted_as_is_into_a_terminal(real_desktop, tmp_p
     result = votype.dictate(SPECIAL, arrived=lambda: terminal.typed() == SPECIAL)
 
     assert_arrived_in_time(result)
+    votype.nothing_reported()
+
+
+XCLIP_OWNER_DELAY_US = 1_000_000  # well past the paste key press, which came 0.1 s after xclip returned
+
+
+def late_clipboard_owner(trace_file: Path) -> Fault:
+    """strace (it starts the daemon) delaying every chdir("/") by XCLIP_OWNER_DELAY_US.
+
+    `xclip -selection clipboard` (0.13) forks and its parent exits; only then does the child, which serves
+    the text, chdir("/"), create its window and take the clipboard. So the clipboard holds the text only
+    when the child has run, which on a starved CPU can be long after xclip returned. Delaying the child's
+    chdir("/") makes it that late every time."""
+    return Fault("chdir", None, trace_file, when="1+", path="/", delay_enter_us=XCLIP_OWNER_DELAY_US,
+                 seccomp_bpf=True)
+
+
+@pytest.mark.parametrize("target", ["terminal", "gui"])
+def test_text_arrives_when_xclip_takes_the_clipboard_late(real_desktop, tmp_path, dictation, target):  # noqa: F811
+    """Regression (bd voice_input-dhw.8, 2026-10-08): under CPU load, a dictation into a terminal arrived
+    nowhere: the daemon pressed ctrl+shift+v while xclip's child had not yet taken the clipboard, the
+    terminal found no clipboard to paste, and right after that the clipboard held the text."""
+    fault = late_clipboard_owner(tmp_path / "chdir.strace")
+    votype = dictation(**TYPING_SETUP, fault=fault)
+    window = (open_terminal_target if target == "terminal" else open_gtk_target)(real_desktop, tmp_path)
+
+    result = votype.dictate(SPECIAL, arrived=lambda: window.typed() == SPECIAL)
+
+    assert fault.injected() >= 1  # guard: the delay was in effect
+    assert_arrived_in_time(result)
+    assert window.typed() == SPECIAL
+    votype.nothing_reported()
+
+
+def test_long_multi_line_dictation_is_pasted_into_a_gui_window_byte_identical(real_desktop, tmp_path, votype):
+    """The clipboard is read back until it serves the exact bytes (bd voice_input-dhw.8): a long text with
+    line breaks and Chinese characters still arrives whole, and the paste waits for nothing else."""
+    text = "\n".join([LONG_MULTI_LINE_DICTATION] * 10)
+    assert len(text.encode()) > 40_000
+    target = open_gtk_target(real_desktop, tmp_path)
+
+    result = votype.dictate(text, arrived=lambda: target.typed() == text)
+
+    assert_arrived_in_time(result)
+    assert target.file.read_bytes() == text.encode()
+    assert result.typing_s < MAX_TYPING_S
     votype.nothing_reported()
 
 
