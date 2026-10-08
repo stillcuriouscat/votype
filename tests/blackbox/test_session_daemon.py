@@ -11,9 +11,9 @@ import wave
 import pytest
 
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
-from tests.real_session import (MIC_SOURCE, RealSession, real_session, recorded_samples, tone, tone_power, wait_for,
-                                write_wav)
+from tests.real_session import RealSession, real_session, tone, tone_power, wait_for, write_wav
 from tests.session_daemon import dictation, open_paste_target, paste_target_argv, read_jsonl  # noqa: F401 - fixture
+from tests.virtual_microphone import MIC_SOURCE, recorded_samples
 
 MIC_DELAY_S = 1.5  # the microphone delivers the sound this late: longer than the sound, as under heavy load
 

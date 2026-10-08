@@ -42,9 +42,9 @@ from tests import daemon_protocol, settings_db, votype_cmd
 from tests.blackbox_daemon import RECORDER_NAMES, DaemonProcess, daemons, proc_stat  # noqa: F401 - fixture
 from tests.exec_trace import ExecCall, ExecTrace
 from tests.fake_http import LONG_PRIMARY, FakeService, asr_reply, polish_reply, start_service, stop_service
-from tests.real_session import (Notification, RealSession, real_desktop, recorder_output,  # noqa: F401
-                                tone_wav, wait_for)
+from tests.real_session import Notification, RealSession, real_desktop, tone_wav, wait_for  # noqa: F401
 from tests.transcribe_run import csv_records
+from tests.virtual_microphone import recorder_output
 
 SECONDARY_TEXT = "secondary text"
 POLISHED = "打好的字。"
