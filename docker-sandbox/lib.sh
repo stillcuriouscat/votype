@@ -12,6 +12,8 @@
 SANDBOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SANDBOX_DIR/.." && pwd)"
 SANDBOX_IMAGE_NAME="votype-test-sandbox"
+RUST_BUILDER_DIR="$SANDBOX_DIR/rust-builder"
+RUST_BUILDER_IMAGE_NAME="votype-rust-builder"
 
 sandbox_die() {
     echo "sandbox: $*" >&2
@@ -162,4 +164,45 @@ systemd_sandbox_exec() {
     docker exec -u sandbox -w /workspace -e XDG_RUNTIME_DIR="/run/user/$SYSTEMD_TEST_UID" "$id" \
         systemd-run --user --pipe --wait --quiet --collect --same-dir \
         --setenv=PYTHONDONTWRITEBYTECODE=1 "${setenv[@]}" -- "$@"
+}
+
+# Build the Rust votype from this checkout; prints the path of target/release/votype.
+#   1. On the host, `cargo vendor` copies the crate sources Cargo.lock names into target/vendor (from the local
+#      cargo cache; it downloads only what is missing and never runs code from the crates).
+#   2. In a container of the rust-builder image (Ubuntu 24.04, the C linker and the system libraries), with no
+#      network and the host's Rust toolchain mounted read-only: `cargo build --release --frozen` from target/vendor.
+sandbox_build_rust() {
+    local sysroot hash image
+    sysroot="$(rustc --print sysroot)" || sandbox_die "rustc is not installed"
+    [ -x "$sysroot/bin/cargo" ] || sandbox_die "no cargo in the Rust toolchain $sysroot"
+    mkdir -p "$REPO_ROOT/target"
+    ( cd "$REPO_ROOT" \
+        && { "$sysroot/bin/cargo" vendor --locked --offline --versioned-dirs target/vendor >/dev/null 2>&1 \
+             || "$sysroot/bin/cargo" vendor --locked --versioned-dirs target/vendor >/dev/null; } ) \
+        || sandbox_die "cargo vendor failed"
+    hash="$(sha256sum < "$RUST_BUILDER_DIR/Dockerfile" | cut -c1-12)"
+    image="$RUST_BUILDER_IMAGE_NAME:$hash"
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        echo "sandbox: building $image" >&2
+        docker build --quiet --tag "$image" "$RUST_BUILDER_DIR" >&2 || sandbox_die "rust builder image build failed"
+    fi
+    docker run --rm \
+        --network none \
+        --user "$(id -u):$(id -g)" \
+        --cap-drop=ALL \
+        --security-opt=no-new-privileges:true \
+        --read-only \
+        --tmpfs /tmp:rw,exec,size=1g \
+        --volume "$sysroot":/rust:ro \
+        --volume "$REPO_ROOT":/workspace:ro \
+        --volume "$REPO_ROOT/target":/workspace/target \
+        --env CARGO_HOME=/tmp/cargo-home \
+        --env PATH=/rust/bin:/usr/bin:/bin \
+        --workdir /workspace \
+        "$image" \
+        cargo build --release --frozen \
+            --config 'source.crates-io.replace-with="vendored"' \
+            --config 'source.vendored.directory="/workspace/target/vendor"' >&2 \
+        || sandbox_die "cargo build failed"
+    echo "$REPO_ROOT/target/release/votype"
 }

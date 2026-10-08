@@ -9,3 +9,5 @@ pytest-xdist==3.8.0
 pytest-bdd==9.0.0
 pexpect==4.9.0
 playwright==1.63.0
+# Generated inputs for the differential harness (tests/diff/test_property.py): property-based testing.
+hypothesis==6.168.5

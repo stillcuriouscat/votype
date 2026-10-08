@@ -1,0 +1,25 @@
+# The Rust port of the votype package (votype/*.py), module for module.
+# No `version` here: the one version lives in votype/__init__.py and build.rs reads it.
+[package]
+name = "votype"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "votype"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+libc = "0.2.190"
+rusqlite = { version = "0.40.2", default-features = false }
+serde_json = { version = "1.0.151", features = ["preserve_order", "arbitrary_precision"] }
+sha2 = "0.11.0"
+unicode-normalization = "0.1.25"
+
+[profile.release]
+strip = true
+panic = "abort"
