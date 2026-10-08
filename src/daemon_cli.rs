@@ -80,6 +80,7 @@ pub fn toggle(root: &ConfigRoot) -> Result<i32, Error> {
         }
         Err((other, _)) => return Err(other),
     };
+    pyjson::check_get(&reply)?;
     let field = |key: &str| reply.as_object().and_then(|o| o.get(key)).map(pyjson::py_str);
     print(&field("message").or_else(|| field("status")).unwrap_or_else(|| "None".to_string()));
     Ok(if truthy(reply.as_object().and_then(|o| o.get("ok"))) { 0 } else { 1 })

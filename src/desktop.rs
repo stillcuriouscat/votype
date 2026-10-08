@@ -14,7 +14,7 @@ use crate::error::Error;
 use crate::logging;
 use crate::py::{self, OsError};
 use crate::py_unicode::MARKS;
-use crate::pyjson;
+use crate::pyjson::{self, type_name};
 use crate::subprocess::{self, Input, Output, RunError};
 
 const LOGGER: &str = "votype.desktop";
@@ -158,19 +158,6 @@ pub fn kitty_chunks(text: &str, limit: usize) -> Vec<String> {
         pieces.push(piece);
     }
     pieces
-}
-
-/// Python's type name of a JSON value, for the errors Python raises on it.
-fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(n) if n.is_i64() || n.is_u64() || !n.to_string().contains(['.', 'e', 'E']) => "int",
-        Value::Number(_) => "float",
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
-    }
 }
 
 fn no_get(value: &Value) -> Error {

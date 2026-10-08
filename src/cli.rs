@@ -228,6 +228,7 @@ fn key_error(key: &str) -> Error {
 
 fn settings_page(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
     let reply = daemon::send_command(&root.path, "settings-page")?;
+    pyjson::check_get(&reply)?;
     if !reply_ok(&reply) {
         let message = reply_text(&reply, "message").unwrap_or_else(|| "None".to_string());
         eprintln!("votype: {message}");
@@ -240,6 +241,7 @@ fn settings_page(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
 /// start or stop: one command to the daemon; exit 1 when it refused.
 fn run_command(out: &mut Out, command: &str, root: &ConfigRoot) -> Result<i32, Error> {
     let reply = daemon::send_command(&root.path, command)?;
+    pyjson::check_get(&reply)?;
     let shown = reply_text(&reply, "message").or_else(|| reply_text(&reply, "status")).unwrap_or_else(|| "None".into());
     out.line(&shown);
     Ok(if reply_ok(&reply) { 0 } else { 1 })
@@ -272,6 +274,7 @@ fn status(out: &mut Out, root: &ConfigRoot) -> Result<i32, Error> {
         }
         Err(other) => return Err(other),
     };
+    pyjson::check_index(&reply)?;
     let field = |key: &str| reply.as_object().and_then(|o| o.get(key));
     out.line(&format!("Daemon: {}", field("status").map(pyjson::py_str).ok_or_else(|| key_error("status"))?));
     let version = field("version").filter(|v| !v.is_null()).map(pyjson::py_str);
