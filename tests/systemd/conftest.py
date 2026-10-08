@@ -148,6 +148,12 @@ def answers(root: Path) -> bool:
     return True
 
 
+def daemon_argv(root: Path) -> list[str]:
+    """The argv of the process holding the root's socket, as the kernel has it (/proc/<pid>/cmdline)."""
+    pid = daemon_protocol.peer_pid(root)
+    return Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")[:-1]
+
+
 def process_gone(pid: int) -> bool:
     """Whether the process exited and was reaped (or is a zombie its parent has not reaped yet)."""
     try:

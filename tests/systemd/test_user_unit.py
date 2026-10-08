@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from tests import daemon_protocol, votype_cmd
-from tests.systemd.conftest import (DEFAULT_ROOT, UNIT, UNIT_GROUP, answers, journal_cursor, journal_since,
+from tests.systemd.conftest import (DEFAULT_ROOT, UNIT, UNIT_GROUP, answers, daemon_argv, journal_cursor, journal_since,
                                     systemctl, votype_default_env, votype_default_root, wait_gone, wait_until)
 
 pytestmark = UNIT_GROUP
@@ -192,6 +192,7 @@ def test_toggle_with_no_daemon_and_no_unit_installed_starts_votype_daemon_itself
 
     try:
         assert result.returncode == 0, (result, (default_root / "daemon.log").read_text(errors="replace"))
+        assert daemon_argv(default_root) == [*votype_cmd.DAEMON_ARGV, "--root", str(default_root), "daemon"]
         assert status_reply()["systemd_managed"] is False
     finally:
         assert votype_cmd.run("kill", env=env).returncode == 0
@@ -205,6 +206,7 @@ def test_toggle_with_no_daemon_on_another_root_starts_votype_daemon_itself(user_
 
     try:
         assert result.returncode == 0, (result, (root / "daemon.log").read_text(errors="replace"))
+        assert daemon_argv(root) == [*votype_cmd.DAEMON_ARGV, "--root", str(root), "daemon"]
         assert status_reply(root)["systemd_managed"] is False
         assert not user_unit.ever_started()
     finally:
