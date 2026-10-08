@@ -155,16 +155,25 @@ class RealSession:
 
     def play(self, wav: Path, into: Path) -> None:
         """Play a WAV file into the microphone; returns once `into`, the WAV file a recorder is writing from the
-        microphone, holds all of it.
+        microphone, holds it (holds_all_of).
 
         pw-play ends when PipeWire has taken the sound, not when the microphone has delivered it: the
         sound still goes through the virtual microphone and the recorder's buffers. On a loaded machine
         that took longer than the sound, so a Recording stopped right after pw-play held none of it
         ("Microphone delivered no signal", nothing typed: flaky test_kitty_chunks, 2026-10-07).
+        Under heavy CPU load the sandbox's PipeWire (no realtime priority) can also drop the start of a
+        sound; when it dropped all of it, this fails and says so.
         """
         subprocess.run(["pw-play", "--target", MIC_INPUT, str(wav)], env=self.env, check=True, timeout=60,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        wait_for(lambda: holds_all_of(into, wav), timeout_s=PLAY_TIMEOUT_S + self.mic_delay_s)
+        timeout_s = PLAY_TIMEOUT_S + self.mic_delay_s
+        try:
+            wait_for(lambda: holds_all_of(into, wav), timeout_s=timeout_s)
+        except AssertionError:
+            samples, rate = recorded_samples(into)
+            raise AssertionError(
+                f"the microphone did not deliver {wav.name} into {into} within {timeout_s:g} s after pw-play ended: "
+                f"{len(samples) / rate:.2f} s recorded, loudest sample {max(map(abs, samples), default=0)}") from None
 
     def notify_log_text(self) -> str:
         """dbus-monitor's log as it is: bytes decoded as UTF-8 (a byte that is not, e.g. a path cut short,
