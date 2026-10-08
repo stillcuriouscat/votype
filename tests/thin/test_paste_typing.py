@@ -219,6 +219,21 @@ def test_text_arrives_when_xclip_takes_the_clipboard_late(real_desktop, tmp_path
     votype.nothing_reported()
 
 
+def test_long_multi_line_dictation_is_pasted_into_a_gui_window_byte_identical(real_desktop, tmp_path, votype):
+    """The clipboard is read back until it serves the exact bytes (bd voice_input-dhw.8): a long text with
+    line breaks and Chinese characters still arrives whole, and the paste waits for nothing else."""
+    text = "\n".join([LONG_MULTI_LINE_DICTATION] * 10)
+    assert len(text.encode()) > 40_000
+    target = open_gtk_target(real_desktop, tmp_path)
+
+    result = votype.dictate(text, arrived=lambda: target.typed() == text)
+
+    assert_arrived_in_time(result)
+    assert target.file.read_bytes() == text.encode()
+    assert result.typing_s < MAX_TYPING_S
+    votype.nothing_reported()
+
+
 def test_special_characters_reach_kitty_as_is(real_desktop, tmp_path, votype):
     """`kitty @ send-text --stdin`: no escape interpretation, so backslashes and $ arrive unchanged."""
     kitty = start_kitty(real_desktop, tmp_path, "kitty-target", bracketed_paste=False)
