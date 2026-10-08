@@ -155,11 +155,11 @@ fn html_escape(text: &str) -> String {
 fn http_date() -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    // SAFETY: time(NULL) and gmtime_r with valid pointers.
+    let now = crate::logging::now();
+    // SAFETY: gmtime_r with valid pointers.
     let tm = unsafe {
-        let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::gmtime_r(&now, &mut tm);
+        libc::gmtime_r(&now.tv_sec, &mut tm);
         tm
     };
     format!("{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT", DAYS[tm.tm_wday as usize], tm.tm_mday,

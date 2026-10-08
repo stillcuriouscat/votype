@@ -113,6 +113,10 @@ fn text(args: &Namespace, dest: &str) -> Option<String> {
     }
 }
 
+fn flag(args: &Namespace, dest: &str) -> bool {
+    matches!(args.get(dest), Some(Arg::Bool(true)))
+}
+
 fn stored(root: &ConfigRoot) -> Result<Settings, Error> {
     settings::load(root)?.ok_or_else(|| Error::value(settings::SETUP_HINT))
 }
@@ -287,7 +291,7 @@ fn run(out: &mut Out, args: &Namespace) -> Result<i32, Error> {
         "settings_page" => settings_page(out, &root),
         "status" => status(out, &root),
         "command" => run_command(out, &text(args, "command").expect("the sub-command name"), &root),
-        "daemon" => crate::daemon_cli::run_daemon(text(args, "api_key_file"), &root),
+        "daemon" => crate::daemon_cli::run_daemon(text(args, "api_key_file"), flag(args, "no_tray"), &root),
         "toggle" => crate::daemon_cli::toggle(&root),
         "kill" => crate::daemon_cli::kill(&root),
         other => Err(Error::unexpected(

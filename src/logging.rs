@@ -28,17 +28,34 @@ pub fn configure() {
     CONFIGURED.store(true, Ordering::SeqCst);
 }
 
-/// asctime: "2026-10-08 12:34:56,789", local time.
-fn asctime() -> String {
-    // SAFETY: clock_gettime and localtime_r with valid pointers.
+/// Python's time.time(), as seconds and nanoseconds: clock_gettime(CLOCK_REALTIME). Not glibc's time(), which reads
+/// the coarse clock: for a few milliseconds after a second starts, it can still say the previous one.
+pub fn now() -> libc::timespec {
+    // SAFETY: clock_gettime with a valid pointer.
     unsafe {
         let mut now: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
+        now
+    }
+}
+
+/// The local time now and its milliseconds.
+pub fn local_now() -> (libc::tm, i64) {
+    let now = now();
+    // SAFETY: localtime_r with valid pointers.
+    let tm = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now.tv_sec, &mut tm);
-        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02},{:03}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                tm.tm_hour, tm.tm_min, tm.tm_sec, now.tv_nsec / 1_000_000)
-    }
+        tm
+    };
+    (tm, now.tv_nsec / 1_000_000)
+}
+
+/// asctime: "2026-10-08 12:34:56,789", local time.
+fn asctime() -> String {
+    let (tm, millis) = local_now();
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02},{millis:03}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+            tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 /// One record of logger `name` ("root", "votype.daemon", ...).

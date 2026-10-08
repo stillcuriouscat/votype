@@ -38,7 +38,8 @@ pub enum ConvertError {
 
 static CONVERTER: Mutex<Option<OpenCc>> = Mutex::new(None);
 
-fn dlerror() -> String {
+/// The dlerror() text (empty when there is none).
+pub fn dlerror() -> String {
     // SAFETY: dlerror returns NULL or a NUL-terminated message owned by libc.
     let message = unsafe { libc::dlerror() };
     if message.is_null() {

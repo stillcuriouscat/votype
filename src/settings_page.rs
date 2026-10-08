@@ -29,9 +29,7 @@ const LOADING_MESSAGE: &str = "Loading models from the ASR services and the Poli
 const MAX_INT_DIGITS: usize = 4300;
 
 /// The logging module's line for the daemon's stderr (logging.basicConfig in votype/cli.py).
-fn log(level: &str, message: &str) {
-    eprintln!("{} {level} votype.settings_page: {message}", crate::reporting::now_text());
-}
+const LOGGER: &str = "votype.settings_page";
 
 /// secrets.token_urlsafe(n): n random bytes, base64url without padding.
 fn token_urlsafe(n: usize) -> String {
@@ -92,7 +90,7 @@ impl SettingsPage {
         });
         let for_requests = Arc::clone(&page);
         let server = listening.serve(Arc::new(move |exchange: &mut Exchange| handle(&for_requests, exchange)))?;
-        log("INFO", &format!("settings page on http://{}/", page.host));
+        crate::logging::info(LOGGER, &format!("settings page on http://{}/", page.host));
         Ok(SettingsPage { page, server })
     }
 
@@ -225,7 +223,7 @@ fn answer(exchange: &mut Exchange, reply: Result<Value, Error>) -> Result<(), Er
     match reply {
         Ok(payload) => send_json(exchange, 200, &payload),
         Err(Error::Sqlite(message) | Error::Damaged(message)) => {
-            log("ERROR", &format!("settings page: {message}"));
+            crate::logging::error(LOGGER, &format!("settings page: {message}"));
             send_json(exchange, 500, &json!({"ok": false, "error": format!("settings database: {message}")}))
         }
         Err(other) => Err(other),

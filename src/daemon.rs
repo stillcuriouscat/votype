@@ -561,8 +561,7 @@ impl Daemon {
         }
     }
 
-    /// The tray observes the status through this (a later slice).
-    #[allow(dead_code)]
+    /// The tray observes the status through this.
     pub fn add_status_listener(&self, listener: Listener) {
         let state = self.lock();
         listener(state.status);
@@ -926,6 +925,11 @@ static TERMINATION: AtomicBool = AtomicBool::new(false);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_termination_signal(_signum: libc::c_int) {
+    request_quit();
+}
+
+/// End the main loop (SIGTERM, SIGINT, the tray's Quit). Async-signal-safe.
+pub fn request_quit() {
     TERMINATION.store(true, Ordering::SeqCst);
     let fd = WAKE_FD.load(Ordering::SeqCst);
     if fd >= 0 {

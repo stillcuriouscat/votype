@@ -452,13 +452,7 @@ pub fn load(root: &ConfigRoot) -> Result<Option<Settings>, Error> {
 
 /// datetime.now() in local time.
 fn local_now() -> libc::tm {
-    // SAFETY: time(NULL) and localtime_r with valid pointers.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        tm
-    }
+    crate::logging::local_now().0
 }
 
 /// datetime.now().isoformat(timespec="seconds"), local time.

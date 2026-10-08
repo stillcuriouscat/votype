@@ -14,6 +14,7 @@ test = false
 bench = false
 
 [dependencies]
+ksni = { version = "0.3.6", default-features = false, features = ["blocking", "async-io"] }
 libc = "0.2.190"
 rusqlite = { version = "0.40.2", default-features = false }
 serde_json = { version = "1.0.151", features = ["preserve_order", "arbitrary_precision"] }

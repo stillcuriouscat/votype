@@ -32,6 +32,7 @@ mod setup;
 mod subprocess;
 mod tempfile;
 mod training_data;
+mod tray;
 mod urlsplit;
 mod wave;
 
