@@ -11,7 +11,7 @@ use crate::desktop::{NotifySendNotifier, XdotoolTyper};
 use crate::error::Error;
 use crate::recorder::SubprocessRecorder;
 use crate::settings_page::SettingsPage;
-use crate::{hotkey, logging, pyjson, settings};
+use crate::{hotkey, logging, pyjson, settings, tray};
 
 /// print(): a closed stdout is ignored, as nobody reads it.
 fn print(line: &str) {
@@ -20,8 +20,8 @@ fn print(line: &str) {
 }
 
 
-/// `votype daemon`: one per config root. Without the tray (a later slice) it runs as `--no-tray` does.
-pub fn run_daemon(api_key_file: Option<String>, root: &ConfigRoot) -> Result<i32, Error> {
+/// `votype daemon`: one per config root; with its tray icon unless `--no-tray`.
+pub fn run_daemon(api_key_file: Option<String>, no_tray: bool, root: &ConfigRoot) -> Result<i32, Error> {
     logging::configure();
     daemon::catch_termination_signals();
     // before anything else: a second daemon exits here
@@ -50,6 +50,13 @@ pub fn run_daemon(api_key_file: Option<String>, root: &ConfigRoot) -> Result<i32
         settings_page_url: page.url(),
     };
     let core = Arc::new(Daemon::new(root.clone(), components));
+    if !no_tray {
+        // The tray needs a display and the libraries gi would load; with --no-tray the daemon needs neither.
+        if let Err(err) = tray::start(&core, page.url().unwrap_or_default()) {
+            page.stop();
+            return Err(err);
+        }
+    }
     let exit_code = daemon::serve(listener, &core, daemon::wait_for_termination_signal);
     page.stop();
     daemon::exit_at_once(exit_code) // never waits for the Recording being processed
