@@ -21,7 +21,7 @@ import pytest
 
 from tests import settings_db, votype_cmd
 from tests.blackbox_daemon import daemons  # noqa: F401 - fixture
-from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.fake_http import LONG_PRIMARY, SLOW_REPLY_S, asr_reply, overlap_s, polish_reply
 from tests.real_session import tone, wait_for, write_wav
 from tests.thin.test_long_recordings import (FakeAsr, FakePolish, long_recording,  # noqa: F401 - fixture
                                              ONE_PIECE_RETRIES_RUN_S, TWO_PIECES_RETRIES_RUN_S, run_limit,
@@ -133,15 +133,13 @@ def test_phoneme_request_is_the_asr_request_for_the_same_audio(services, transcr
 
 def test_phoneme_service_is_asked_at_the_same_time_as_the_asr_services(services, transcribe, config_root,
                                                                       api_key_file, recording):
-    primary, secondary, _polishing, phoneme = services(config_root, api_key_file, asr_delay_s=1.0,
-                                                       phoneme_delay_s=1.0)
+    primary, secondary, _polishing, phoneme = services(config_root, api_key_file, asr_delay_s=SLOW_REPLY_S,
+                                                       phoneme_delay_s=SLOW_REPLY_S)
 
-    started = time.monotonic()
     assert transcribe(config_root, recording).returncode == 0
 
-    assert time.monotonic() - started < 1.8  # one second of waiting, not two
-    arrivals = [service.requests[0].received_at for service in (primary, secondary, phoneme)]
-    assert max(arrivals) < min(arrivals) + 1.0  # all three asked before the first delay was over
+    overlap = overlap_s([service.requests[0] for service in (primary, secondary, phoneme)])
+    assert overlap > 0, f"a request came {-overlap:.3f} s after the first reply: not all three asked at once"
 
 
 def test_secondary_off_keeps_the_phonemes(services, transcribe, config_root, api_key_file, recording):

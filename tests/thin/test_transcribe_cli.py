@@ -5,14 +5,13 @@ written to settings.db (tests/settings_db.py) and the services named by flags.
 """
 
 import csv
-import time
 import wave
 from pathlib import Path
 
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.fake_http import LONG_PRIMARY, SLOW_REPLY_S, asr_reply, overlap_s, polish_reply
 from tests.real_session import square, tone, write_wav
 from tests.transcribe_run import csv_rows, run_transcribe, service_flags
 
@@ -67,16 +66,18 @@ def test_both_asr_services_receive_the_recording(services, recording, config_roo
         assert fields["file"][:4] == b"RIFF"
 
 
+def assert_asr_requests_overlapped(primary, secondary):
+    """Both ASR requests had arrived before either service sent its reply: votype sent them at the same time."""
+    overlap = overlap_s([primary.requests[0], secondary.requests[0]])
+    assert overlap > 0, f"the second ASR request came {-overlap:.3f} s after the first reply: sequential"
+
+
 def test_asr_requests_run_in_parallel(services, recording, config_root, api_key_file, real_desktop):
-    primary, secondary, polishing = services(asr_delay_s=1.0)
+    primary, secondary, polishing = services(asr_delay_s=SLOW_REPLY_S)
 
-    started = time.monotonic()
     run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 1.5, f"ASR requests look sequential: {elapsed:.2f}s"
-    first, second = sorted(service.requests[0].received_at for service in (primary, secondary))
-    assert second < first + 1.0, f"the second ASR request came {second - first:.2f}s after the first: sequential"
+    assert_asr_requests_overlapped(primary, secondary)
 
 
 def test_polish_request_format(services, recording, config_root, api_key_file, real_desktop):
