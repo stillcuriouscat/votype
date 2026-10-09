@@ -1,6 +1,7 @@
 // The version has one source, shared with the Python package: the `__version__ = "..."` line of
 // votype/__init__.py (scripts/build-deb.sh and docker-sandbox/run-tests.sh read the same line). The binary gets
-// it as the compile-time variable VOTYPE_VERSION.
+// it as the compile-time variable VOTYPE_VERSION, the built-in value of its version slot (src/version.rs), which
+// scripts/build-deb.sh stamps with the package version.
 use std::fs;
 
 const VERSION_FILE: &str = "votype/__init__.py";

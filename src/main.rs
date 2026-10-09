@@ -34,6 +34,7 @@ mod tempfile;
 mod training_data;
 mod tray;
 mod urlsplit;
+mod version;
 mod wave;
 
 use std::os::unix::ffi::OsStringExt;

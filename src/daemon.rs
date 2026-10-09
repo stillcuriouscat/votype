@@ -607,7 +607,7 @@ impl Daemon {
         Ok(json!({
             "ok": true,
             "status": status.value(),
-            "version": crate::cli::VERSION,
+            "version": crate::version::current(),
             "recorder_pid": recorder_pid,
             "polishing_model": model,
             "root": py::path_str(&self.root.path),
