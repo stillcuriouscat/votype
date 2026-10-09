@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from tests.fake_http import asr_reply, models_reply, openai_endpoint
+from tests.fake_http import asr_reply, models_reply, openai_endpoint, overlap_s
 
 
 def post(url: str, body: bytes = b"{}") -> tuple[int, dict]:
@@ -54,6 +54,25 @@ def test_a_held_service_answers_only_after_release(held_service):
     client.join(timeout=10)
     assert replies == [(200, {"object": "list", "data": [{"id": "m", "object": "model"}]})]
     assert post(f"{service.base_url}/models")[0] == 200  # later requests are not held
+
+
+def test_overlap_tells_requests_sent_together_from_requests_sent_one_after_the_other(fake_service):
+    together = [fake_service(asr_reply("a"), delay_s=0.3) for _ in range(2)]
+    one_after_the_other = [fake_service(asr_reply("b"), delay_s=0.3) for _ in range(2)]
+
+    clients = [threading.Thread(target=post, args=(f"{s.base_url}/audio/transcriptions",)) for s in together]
+    for client in clients:
+        client.start()
+    for client in clients:
+        client.join(timeout=10)
+    for service in one_after_the_other:
+        post(f"{service.base_url}/audio/transcriptions")
+
+    for service in together + one_after_the_other:
+        [request] = service.requests
+        assert request.replied_at >= request.received_at + 0.3  # the reply is sent after the delay
+    assert overlap_s([s.requests[0] for s in together]) > 0
+    assert overlap_s([s.requests[0] for s in one_after_the_other]) <= 0
 
 
 def test_waiting_for_requests_that_never_come_fails(fake_service):
