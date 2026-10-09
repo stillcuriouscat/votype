@@ -11,6 +11,8 @@ The inputs are fixed: WAVs synthesised here (Training data WAVs never go into gi
 
 import array
 import math
+import os
+import signal
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -421,6 +423,25 @@ def _(run):
     run.votype("kill")
     run.read_typed(log, 1)
     run.read_clipboard()
+
+
+@scenario("daemon-target-frozen-during-paste", daemon=True, exits=[0, 0, 0],
+          requests={"primary": 1, "secondary": 1, "polish": 1}, notifications=0, typed=1, csv_rows=1, recordings=1)
+def _(run):
+    """The focused window answers nothing (SIGSTOP) from before the Recording until the daemon is idle again: it
+    handles the paste key press only after votype is done, so whatever both builds leave on the clipboard by then
+    (bd voice_input-dhw.9) is what it pastes."""
+    log = _typed_daemon(run)
+    window_pid = int(run.session.run("xdotool", "getactivewindow", "getwindowpid"))
+    run.start_daemon()
+    os.kill(window_pid, signal.SIGSTOP)
+    try:
+        run.dictate()
+    finally:
+        os.kill(window_pid, signal.SIGCONT)
+    run.read_typed(log, 1)
+    run.read_clipboard()
+    run.votype("kill")
 
 
 @scenario("daemon-internal-error", daemon=True, full_only=True, exits=[0, 0, 0, 0, 0], notifications=1, typed=1,
