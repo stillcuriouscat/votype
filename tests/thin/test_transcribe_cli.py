@@ -5,14 +5,16 @@ written to settings.db (tests/settings_db.py) and the services named by flags.
 """
 
 import csv
-import time
+import os
+import subprocess
+import sys
 import wave
 from pathlib import Path
 
 import pytest
 
 from tests import settings_db, votype_cmd
-from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.fake_http import LONG_PRIMARY, SLOW_REPLY_S, asr_reply, overlap_s, polish_reply
 from tests.real_session import square, tone, write_wav
 from tests.transcribe_run import csv_rows, run_transcribe, service_flags
 
@@ -67,16 +69,49 @@ def test_both_asr_services_receive_the_recording(services, recording, config_roo
         assert fields["file"][:4] == b"RIFF"
 
 
+def assert_asr_requests_overlapped(primary, secondary):
+    """Both ASR requests had arrived before either service sent its reply: votype sent them at the same time."""
+    overlap = overlap_s([primary.requests[0], secondary.requests[0]])
+    assert overlap > 0, f"the second ASR request came {-overlap:.3f} s after the first reply: sequential"
+
+
 def test_asr_requests_run_in_parallel(services, recording, config_root, api_key_file, real_desktop):
-    primary, secondary, polishing = services(asr_delay_s=1.0)
+    primary, secondary, polishing = services(asr_delay_s=SLOW_REPLY_S)
 
-    started = time.monotonic()
     run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 1.5, f"ASR requests look sequential: {elapsed:.2f}s"
-    first, second = sorted(service.requests[0].received_at for service in (primary, secondary))
-    assert second < first + 1.0, f"the second ASR request came {second - first:.2f}s after the first: sequential"
+    assert_asr_requests_overlapped(primary, secondary)
+
+
+# On votype's one CPU, votype gets about a tenth of it. Measured 2026-10-09 (Python votype, idle host): the old
+# stopwatch (< 1.5 s) read 1.92-1.96 s with 9 busy processes, 1.63-1.69 s with 6, 1.36-1.42 s with 3.
+BUSY_PROCESSES = 9
+
+
+def test_asr_requests_run_in_parallel_while_votype_shares_its_cpu(services, recording, config_root, api_key_file,
+                                                                  real_desktop):
+    """Regression (bd voice_input-64w.13): the parallel check must not depend on how busy the machine is.
+
+    A full run once failed the old stopwatch limit (1.83 s > 1.5 s) while the requests arrived 0-11 ms apart:
+    votype had waited for a CPU during its start-up. Here votype shares one CPU with busy processes; the
+    requests must still be seen to overlap.
+    """
+    primary, secondary, polishing = services(asr_delay_s=SLOW_REPLY_S)
+    own_cpus = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {min(own_cpus)})  # this thread only: votype and the busy processes inherit it
+    try:
+        busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(BUSY_PROCESSES)]
+        try:
+            run_cli(real_desktop, recording, config_root, api_key_file, primary, secondary, polishing)
+            assert all(process.poll() is None for process in busy)  # the CPU was busy for the whole run
+        finally:
+            for process in busy:
+                process.kill()
+                process.wait()
+    finally:
+        os.sched_setaffinity(0, own_cpus)
+
+    assert_asr_requests_overlapped(primary, secondary)
 
 
 def test_polish_request_format(services, recording, config_root, api_key_file, real_desktop):

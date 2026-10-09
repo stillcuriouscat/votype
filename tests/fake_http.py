@@ -22,6 +22,7 @@ from typing import Callable
 
 import pytest
 
+SLOW_REPLY_S = 1.0  # delay_s of services whose requests must overlap: all are asked before the first reply
 HOLD_LIMIT_S = 300.0  # a held request is answered after this long even if the test never releases it
 LONG_PRIMARY = "这是一句足够长需要润色的主识别文本"  # 17 characters: a primary text that is polished (not Short)
 
@@ -33,6 +34,7 @@ class RecordedRequest:
     body: bytes
     method: str = "POST"
     received_at: float = field(default_factory=time.monotonic, compare=False)  # time.monotonic() on arrival
+    replied_at: float | None = field(default=None, compare=False)  # time.monotonic() just before the reply was sent
 
     def json(self) -> dict:
         return json.loads(self.body)
@@ -102,6 +104,7 @@ def _make_handler(service: FakeService):
                 service.gate.wait(HOLD_LIMIT_S)
             time.sleep(service.delay_s)
             reply = service.respond(request)
+            request.replied_at = time.monotonic()
             if isinstance(reply, RawReply):
                 self.wfile.write(reply.data)
                 self.close_connection = True
@@ -160,6 +163,16 @@ def held_service():
     yield start
     for service in started:
         stop_service(service)
+
+
+def overlap_s(requests: list[RecordedRequest]) -> float:
+    """Seconds from the arrival of the last of these requests to the first reply sent to any of them.
+
+    Above 0: every request arrived before any reply was sent, so they were all waiting at the same time (sent
+    in parallel). A client that waits for one reply before it sends the next request makes it 0 or less,
+    however busy or idle the machine is.
+    """
+    return min(request.replied_at for request in requests) - max(request.received_at for request in requests)
 
 
 def asr_reply(text):
