@@ -6,7 +6,7 @@
 //! xdotool key press (ctrl+shift+v in terminals, ctrl+v elsewhere) and the previous clipboard is restored.
 
 use std::os::unix::fs::FileTypeExt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -19,8 +19,7 @@ use crate::subprocess::{self, Input, Output, RunError};
 
 const LOGGER: &str = "votype.desktop";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often set_clipboard reads the clipboard back.
-const CLIPBOARD_POLL: Duration = Duration::from_millis(10);
+const CLIPBOARD_SETTLE: Duration = Duration::from_millis(100);
 const PASTE_SETTLE: Duration = Duration::from_millis(200);
 const NOTIFY_EXPIRE_MS: &str = "4000";
 /// `kitty @ send-text --stdin` cuts its input every 2048 bytes (1024 in older clients) wherever that falls, and
@@ -61,46 +60,15 @@ fn run(argv: &[&str], input: Option<&[u8]>) -> Result<String, Error> {
     }
 }
 
-/// True if the clipboard serves exactly `wanted` now (`xclip -o` waits at most `timeout` for its owner).
-fn clipboard_holds(wanted: &[u8], timeout: Duration) -> Result<bool, Error> {
-    let argv = ["xclip", "-selection", "clipboard", "-o"];
-    match subprocess::run(&argv, Input::Null, Output::Capture, Output::Capture, Some(timeout)) {
-        Ok(done) => Ok(done.returncode == 0 && done.stdout == wanted),
-        Err(RunError::Spawn(err)) if err.raw_os_error() == Some(libc::ENOENT) => {
-            Err(typing_error("xclip is not installed".to_string()))
-        }
-        Err(RunError::Spawn(err)) => Err(Error::Os(subprocess::spawn_error(&err, argv[0]))),
-        Err(RunError::Timeout) => Ok(false),
-    }
-}
-
-/// Put `text` on the clipboard; returns once the clipboard holds it.
-///
-/// xclip's parent exits before its child has taken the clipboard (xclip 0.13): on a busy CPU a paste right after
-/// xclip returned found no clipboard and pasted nothing (bd voice_input-dhw.8). So the clipboard is read back until
-/// it serves exactly these bytes.
-fn set_clipboard(text: &str) -> Result<(), Error> {
-    let wanted = text.as_bytes();
-    hand_to_xclip(wanted)?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while !clipboard_holds(wanted, deadline.saturating_duration_since(Instant::now()))? {
-        if Instant::now() >= deadline {
-            return Err(typing_error("xclip did not take the clipboard".to_string()));
-        }
-        std::thread::sleep(CLIPBOARD_POLL);
-    }
-    Ok(())
-}
-
-/// Hand `data` to xclip, which forks a child that keeps serving the clipboard after we return. Its stdout and
+/// Hand `text` to xclip, which forks a child that keeps serving the clipboard after we return. Its stdout and
 /// stderr must not be pipes (we would wait until the next clipboard owner replaces the child): stderr goes to a
 /// file that is read only on failure.
-fn hand_to_xclip(data: &[u8]) -> Result<(), Error> {
+fn set_clipboard(text: &str) -> Result<(), Error> {
     use std::io::{Read, Seek};
     let argv = ["xclip", "-selection", "clipboard"];
     let mut stderr = crate::tempfile::temporary_file()?;
     let child_stderr = stderr.try_clone().map_err(|err| Error::Os(OsError::from_io(&err, None)))?;
-    let result = subprocess::run(&argv, Input::Bytes(data), Output::Null, Output::File(child_stderr),
+    let result = subprocess::run(&argv, Input::Bytes(text.as_bytes()), Output::Null, Output::File(child_stderr),
                                  Some(COMMAND_TIMEOUT));
     match result {
         Ok(done) if done.returncode == 0 => Ok(()),
@@ -414,6 +382,7 @@ fn paste(text: &str, terminal: bool) -> Result<(), Error> {
         Err(other) => return Err(other),
     };
     set_clipboard(text)?;
+    std::thread::sleep(CLIPBOARD_SETTLE);
     run(&["xdotool", "key", "--clearmodifiers", if terminal { "ctrl+shift+v" } else { "ctrl+v" }], None)?;
     std::thread::sleep(PASTE_SETTLE);
     if let Some(previous) = previous.filter(|p| !p.is_empty()) {
