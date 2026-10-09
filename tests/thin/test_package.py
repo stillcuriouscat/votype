@@ -365,3 +365,18 @@ def test_rejects_an_invalid_version(tmp_path):
 
     assert result.returncode != 0
     assert not list(tmp_path.iterdir())
+
+
+def test_rejects_a_rust_binary_without_a_version_slot(tmp_path):
+    """The Rust build stamps the package version into the binary's version slot (src/version.rs); a file
+    without exactly one slot is not a Rust votype, and no .deb is built around it."""
+    not_votype = tmp_path / "not-votype"
+    not_votype.write_bytes(b"\x7fELF no slot here")
+    out = tmp_path / "out"
+
+    result = subprocess.run(["bash", str(BUILD_SCRIPT), "--version", VERSION, "--out", str(out),
+                             "--rust-binary", str(not_votype)], capture_output=True, text=True, timeout=60)
+
+    assert result.returncode != 0
+    assert "0 version slots" in result.stderr
+    assert not out.exists()

@@ -1,0 +1,28 @@
+
+Files: usr/bin/votype
+Copyright: 2026 stillcuriouscat <stillcuriouscat@gmail.com>
+License: GPL-3+
+Comment: This paragraph is in the Rust build of the package only. The source
+ code of votype stays under the MIT licence above. The compiled program
+ /usr/bin/votype links GNU Readline (libreadline.so.8, package
+ libreadline8t64), which is licensed under the GNU General Public License
+ version 3 or later. So the binary, and this binary package with it, is
+ distributed under the GNU General Public License version 3 or later.
+ The source code of votype: https://github.com/stillcuriouscat/votype
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ You should have received a copy of the GNU General Public License
+ along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in "/usr/share/common-licenses/GPL-3".

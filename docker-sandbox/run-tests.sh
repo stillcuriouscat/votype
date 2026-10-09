@@ -10,7 +10,9 @@
 #                        (default: /usr/bin/python3 -m votype, from /workspace)
 #   VOTYPE_CMD_FILE      a votype executable on the host (a Rust Candidate's /usr/bin/votype, extracted
 #                        by scripts/pre-release-check): mounted read-only into the sandbox and run as
-#                        VOTYPE_CMD (VOTYPE_CMD must then be unset)
+#                        VOTYPE_CMD (VOTYPE_CMD must then be unset). It is a compiled (Rust) votype: the
+#                        .deb that tests/thin/test_package.py builds is the Rust build around it
+#                        (scripts/build-deb.sh, VOTYPE_DEB_RUST_BINARY)
 #   VOTYPE_CMD_A, VOTYPE_CMD_B  the two builds the differential harness compares (tests/diff; default VOTYPE_CMD);
 #                        VOTYPE_DIFF_FULL=1, VOTYPE_DIFF_EXAMPLES, VOTYPE_DIFF_MUTANTS, VOTYPE_DIFF_CORPUS_DIR,
 #                        VOTYPE_DIFF_CORPUS_LIMIT: see tests/diff/conftest.py
@@ -27,11 +29,13 @@ if [ "${VOTYPE_RUST:-}" = 1 ]; then
 fi
 votype_cmd="${VOTYPE_CMD:-/usr/bin/python3 -m votype}"
 votype_mount=()
+deb_env=()
 if [ -n "${VOTYPE_CMD_FILE:-}" ]; then
     [ -z "${VOTYPE_CMD:-}" ] || sandbox_die "set VOTYPE_CMD or VOTYPE_CMD_FILE, not both"
     [ -f "$VOTYPE_CMD_FILE" ] && [ -x "$VOTYPE_CMD_FILE" ] || sandbox_die "not an executable file: $VOTYPE_CMD_FILE"
     votype_cmd=/opt/votype-under-test/votype
     votype_mount=(--volume "$(realpath "$VOTYPE_CMD_FILE")":"$votype_cmd":ro)
+    deb_env=(VOTYPE_DEB_RUST_BINARY="$votype_cmd")
 fi
 
 test_paths=()
@@ -105,5 +109,5 @@ container="$(systemd_sandbox_start "$image" \
     --volume "$git_files":/git-files:ro "${votype_mount[@]}" "${diff_mounts[@]}")"
 echo "sandbox: systemd sandbox ${container:0:12} booted in $(( ($(date +%s%N) - boot_start) / 1000000 )) ms" >&2
 systemd_sandbox_exec "$container" VOTYPE_TEST_EXEC_DIR=/exec VOTYPE_GIT_FILES=/git-files \
-    VOTYPE_EXPECTED_VERSION="$expected_version" VOTYPE_CMD="$votype_cmd" "${diff_env[@]}" -- \
+    VOTYPE_EXPECTED_VERSION="$expected_version" VOTYPE_CMD="$votype_cmd" "${deb_env[@]}" "${diff_env[@]}" -- \
     python -m pytest -p no:cacheprovider "${parallel[@]}" "${test_paths[@]}" "$@"
