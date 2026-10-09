@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 COMMAND_TIMEOUT_S = 5.0
-CLIPBOARD_POLL_S = 0.01  # how often _set_clipboard reads the clipboard back
+CLIPBOARD_SETTLE_S = 0.1
 PASTE_SETTLE_S = 0.2
 NOTIFY_EXPIRE_MS = 4000
 KITTY_SOCKET_TEMPLATE = "/tmp/kitty-socket-{pid}"
@@ -54,36 +54,8 @@ def _run(argv: list[str], input_bytes: bytes | None = None) -> str:
     return result.stdout.decode("utf-8", "replace")
 
 
-def _clipboard_holds(wanted: bytes, timeout_s: float) -> bool:
-    """True if the clipboard serves exactly `wanted` now (`xclip -o` waits at most `timeout_s` for its owner)."""
-    try:
-        result = subprocess.run(["xclip", "-selection", "clipboard", "-o"], stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=timeout_s)
-    except FileNotFoundError as exc:
-        raise TypingError("xclip is not installed") from exc
-    except subprocess.TimeoutExpired:
-        return False
-    return result.returncode == 0 and result.stdout == wanted
-
-
 def _set_clipboard(text: str) -> None:
-    """Put `text` on the clipboard; returns once the clipboard holds it.
-
-    xclip's parent exits before its child has taken the clipboard (xclip 0.13): on a busy CPU a paste
-    right after xclip returned found no clipboard and pasted nothing (bd voice_input-dhw.8). So the
-    clipboard is read back until it serves exactly these bytes.
-    """
-    wanted = text.encode("utf-8")
-    _hand_to_xclip(wanted)
-    deadline = time.monotonic() + COMMAND_TIMEOUT_S
-    while not _clipboard_holds(wanted, max(deadline - time.monotonic(), 0.0)):
-        if time.monotonic() >= deadline:
-            raise TypingError("xclip did not take the clipboard")
-        time.sleep(CLIPBOARD_POLL_S)
-
-
-def _hand_to_xclip(data: bytes) -> None:
-    """Hand `data` to xclip, which forks a child that keeps serving the clipboard after we return.
+    """Hand `text` to xclip, which forks a child that keeps serving the clipboard after we return.
 
     The child inherits our stdout/stderr, so they must not be pipes: subprocess.run() would wait
     for the pipes to close, i.e. until the next clipboard owner replaces the child. xclip's own
@@ -92,7 +64,7 @@ def _hand_to_xclip(data: bytes) -> None:
     argv = ["xclip", "-selection", "clipboard"]
     with tempfile.TemporaryFile() as stderr:
         try:
-            subprocess.run(argv, input=data, stdout=subprocess.DEVNULL, stderr=stderr,
+            subprocess.run(argv, input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=stderr,
                            timeout=COMMAND_TIMEOUT_S, check=True)
         except FileNotFoundError as exc:
             raise TypingError("xclip is not installed") from exc
@@ -227,6 +199,7 @@ class XdotoolTyper:
         except TypingError:
             previous = None  # empty or non-text clipboard: nothing to restore
         _set_clipboard(text)
+        time.sleep(CLIPBOARD_SETTLE_S)
         _run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+v" if terminal else "ctrl+v"])
         time.sleep(PASTE_SETTLE_S)
         if previous:
