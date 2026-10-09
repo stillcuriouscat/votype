@@ -32,7 +32,8 @@
 #      settings page, notifications, recorder failures, paste into a GTK window and into Google
 #      Chrome); `dpkg -r`, `dpkg -P`, a fresh install, and the downgrade to the
 #      Production .deb with `sudo dpkg -i` (its daemon runs; Settings and Training data survive)
-#   8. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh)
+#   8. .deb lifecycle in a clean container (scripts/verify-deb-lifecycle.sh; for a compiled build its
+#      two .debs are built around DEB's own binary)
 #   9. pass stamp ~/.local/share/votype-releases/gate/<sha256>.ok, and DEB copied next to the
 #      earlier releases; the last line printed is the install command
 #
@@ -134,8 +135,28 @@ sandbox_votype_file() {
     fi
 }
 
+# A compiled build is told the version it must report: the .deb's (build-deb.sh stamps it into the binary).
 sandbox_tests() {
-    VOTYPE_CMD_FILE="$(sandbox_votype_file "$1" "$CANDIDATE_VOTYPE")" "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
+    local file
+    file="$(sandbox_votype_file "$1" "$CANDIDATE_VOTYPE")"
+    if [ -z "$file" ]; then
+        "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
+    else
+        VOTYPE_CMD_FILE="$file" VOTYPE_EXPECTED_VERSION="$(dpkg-deb -f "$1" Version)" \
+            "$REPO_ROOT/docker-sandbox/run-tests.sh" -q
+    fi
+}
+
+# The scripts/build-deb.sh options that build .debs like DEB (for scripts/verify-deb-lifecycle.sh), one per
+# line: none for the Python build; for a compiled build, around the Candidate's own binary VOTYPE.
+lifecycle_build_options() {
+    [ "$(deb_arch "$1")" = all ] || printf '%s\n' --rust-binary "$2"
+}
+
+lifecycle() {
+    local options
+    mapfile -t options < <(lifecycle_build_options "$1" "$CANDIDATE_VOTYPE")
+    "$REPO_ROOT/scripts/verify-deb-lifecycle.sh" "${options[@]}"
 }
 
 # --- the gate container ---------------------------------------------------------------------------
@@ -361,7 +382,7 @@ run_gate() {
     run_step polish-contract polish_contract
     run_step phoneme-polish phoneme_polish
     run_step install install_test "$deb" "$run_dir/install"
-    run_step lifecycle "$REPO_ROOT/scripts/verify-deb-lifecycle.sh"
+    run_step lifecycle lifecycle "$deb"
     [ "$(sha256_of "$deb")" = "$sha" ] || die "$deb changed while the check ran; no stamp written"
     rm -rf "$run_dir/candidate"
     stamp="$GATE_DIR/$sha.ok"
