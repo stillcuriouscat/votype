@@ -26,6 +26,7 @@ mod readline;
 mod recorder;
 mod recordings;
 mod reporting;
+mod resources;
 mod settings;
 mod settings_page;
 mod setup;

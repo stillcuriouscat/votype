@@ -18,14 +18,12 @@ use crate::chinese::dlerror;
 use crate::config::PRODUCT_NAME;
 use crate::daemon::{self, Daemon, Status};
 use crate::error::Error;
-use crate::{logging, py};
+use crate::{logging, py, resources};
 
 /// The id the installed package has always registered (it was "votype-<channel>" and the installed package was
 /// "production"); the shell's appindicator extension may remember the icon by it.
 const INDICATOR_ID: &str = "votype-production";
 const LOGGER: &str = "votype.tray";
-/// The package's icon directory, relative to the binary: /usr/bin/votype -> /usr/share/votype/resources/icons.
-const ICONS_DIR_FROM_BINARY: &str = "../share/votype/resources/icons";
 
 fn icon(status: Status) -> (&'static str, &'static str) {
     match status {
@@ -122,8 +120,7 @@ pub fn start(core: &Arc<Daemon>, settings_page_url: String) -> Result<(), Error>
 }
 
 fn icons_dir() -> String {
-    let binary = std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
-    py::normpath(&format!("{}/{ICONS_DIR_FROM_BINARY}", py::parent(&binary)))
+    resources::path("icons")
 }
 
 /// The tray thread: the item on the session bus, then each status change. Without a StatusNotifierWatcher the

@@ -17,13 +17,13 @@ use crate::config::ConfigRoot;
 use crate::error::Error;
 use crate::http_server::{Exchange, Listening, Server};
 use crate::settings::{self, Settings};
-use crate::{checks, py, pyjson, urlsplit};
+use crate::{checks, py, pyjson, resources, urlsplit};
 
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TOKEN_HEADER: &str = "X-Votype-Token";
 const MAX_BODY_BYTES: i64 = 64 * 1024;
-/// votype/resources/settings-page.html, the Python package's own file (built in, not copied).
-const PAGE: &str = include_str!("../votype/resources/settings-page.html");
+/// The resource file of the page, read for each request.
+const PAGE: &str = "settings-page.html";
 const LOADING_MESSAGE: &str = "Loading models from the ASR services and the Polishing endpoint...";
 /// int() of a str refuses more digits than this (sys.int_info.default_max_str_digits); json.loads does too.
 const MAX_INT_DIGITS: usize = 4300;
@@ -213,8 +213,7 @@ fn send(exchange: &mut Exchange, status: u16, body: &[u8], content_type: &str, n
 
 fn send_page(exchange: &mut Exchange) -> Result<(), Error> {
     let nonce = token_urlsafe(16);
-    // read_text(): universal newlines
-    let html = PAGE.replace("\r\n", "\n").replace('\r', "\n").replace("{{NONCE}}", &nonce);
+    let html = resources::read_text(PAGE)?.replace("{{NONCE}}", &nonce);
     send(exchange, 200, html.as_bytes(), "text/html; charset=utf-8", &nonce)
 }
 

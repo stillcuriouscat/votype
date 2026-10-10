@@ -118,9 +118,8 @@ stamp_rust_version() {
         || die "could not stamp the version into $bin"
 }
 
-# The Rust build: the binary as /usr/bin/votype and the resource files under /usr/share/votype/resources,
-# where the binary finds the tray icons (src/tray.rs). The prompts, the Term list, the settings page and the
-# setup suggestions are built into the binary; they are installed all the same, as the Python build does.
+# The Rust build: the binary as /usr/bin/votype and the resource files under /usr/share/votype/resources, where
+# the binary reads them at runtime (src/resources.rs) as the Python build reads its votype/resources.
 stage_rust() {
     local pkg="$1" version="$2" binary="$3"
     stage_common "$pkg" "$version"

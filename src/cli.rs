@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::argparse::{Exit, Namespace, Parser, Value as Arg};
 use crate::config::{self, ConfigRoot};
-use crate::error::Error;
+use crate::error::{self, Error};
 use crate::settings::{self, Settings};
 use crate::{checks, daemon, pipeline, pyjson, setup, version};
 
@@ -301,6 +301,12 @@ fn run(out: &mut Out, args: &Namespace) -> Result<i32, Error> {
 }
 
 pub fn main(argv: Vec<String>) -> i32 {
+    // Python reads the setup suggestions when votype.cli imports votype.setup, before the arguments are parsed;
+    // an error there ends in a traceback.
+    if let Err(err) = setup::load_suggestions() {
+        eprintln!("{}", error::crash_text(&error::python_class(&err), &err.to_string()));
+        return 1;
+    }
     let parser = build_parser();
     let args = match parser.parse_args(&argv) {
         Ok(args) => args,

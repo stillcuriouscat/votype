@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::error::{Error, ServiceError};
-use crate::{http_client, py, pyjson};
+use crate::{http_client, py, pyjson, resources};
 
 /// The defaults of the settings polish-timeout-s, long-polish-base-s and long-polish-s-per-char (R9).
 /// The timeout of a Recording that needed no cutting.
@@ -13,11 +13,6 @@ pub const LONG_POLISH_BASE_S: f64 = 60.0;
 pub const LONG_POLISH_S_PER_CHAR: f64 = 0.03;
 const LENGTH_GUARD_RATIO: usize = 2;
 pub const SERVICE_NAME: &str = "Polishing endpoint";
-
-// The package's resource files (votype/resources), built in: one source for both builds.
-const POLISH_SYSTEM: &str = include_str!("../votype/resources/polish-system.txt");
-const TERMS: &str = include_str!("../votype/resources/terms.txt");
-const POLISH_PHONEMES: &str = include_str!("../votype/resources/polish-phonemes.txt");
 
 pub struct PolishingSettings {
     pub endpoint: String,
@@ -46,21 +41,16 @@ fn polish_error(reason: String) -> Error {
     Error::Service(ServiceError { service: SERVICE_NAME.to_string(), reason, status: None })
 }
 
-/// Traversable.read_text(): universal newlines.
-fn resource_text(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+/// The merge prompt followed by the Term list, read from the resource files each time.
+pub fn default_system_prompt() -> Result<String, Error> {
+    let prompt = resources::read_text("polish-system.txt")?;
+    let terms = resources::read_text("terms.txt")?;
+    Ok(format!("{}\n\n术语表（出现时按此拼写）：\n{}\n", py::strip(&prompt), py::strip(&terms)))
 }
 
-/// The merge prompt followed by the Term list.
-pub fn default_system_prompt() -> String {
-    let prompt = resource_text(POLISH_SYSTEM);
-    let terms = resource_text(TERMS);
-    format!("{}\n\n术语表（出现时按此拼写）：\n{}\n", py::strip(&prompt), py::strip(&terms))
-}
-
-/// The system prompt note for a Transcript with phonemes (A/B option C, decided 2026-10-05).
-fn phoneme_note() -> String {
-    py::strip(&resource_text(POLISH_PHONEMES)).to_string()
+/// The system prompt note for a Transcript with phonemes (A/B option C, decided 2026-10-05), read each time.
+fn phoneme_note() -> Result<String, Error> {
+    Ok(py::strip(&resources::read_text("polish-phonemes.txt")?).to_string())
 }
 
 fn user_message(transcript: &Transcript) -> String {
@@ -98,7 +88,7 @@ pub fn polish(settings: &PolishingSettings, system_prompt: &str, transcript: &Tr
         return Err(polish_error(settings.api_key_error.clone()));
     }
     let system_prompt = match transcript.phonemes {
-        Some(_) => format!("{system_prompt}\n\n{}", phoneme_note()),
+        Some(_) => format!("{system_prompt}\n\n{}", phoneme_note()?),
         None => system_prompt.to_string(),
     };
     let payload = json!({

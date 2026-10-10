@@ -129,7 +129,7 @@ pub fn settings_from(user: &Settings) -> Result<PipelineSettings, Error> {
             long_base_s,
             long_s_per_char,
         },
-        system_prompt: polish::default_system_prompt(),
+        system_prompt: polish::default_system_prompt()?,
         polish_enabled: user.polish_enabled,
         single_asr: user.single_asr.clone(),
         phoneme,

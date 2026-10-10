@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::error::Error;
+use crate::error::{Error, python_class};
 use crate::py::{self, OsError};
 
 const PROTOCOL_VERSION: &str = "HTTP/1.0";
@@ -350,31 +350,6 @@ impl Exchange {
             }
         }
         self.writer.flush().map_err(io_error)
-    }
-}
-
-/// The Python class an uncaught error is printed with.
-fn python_class(err: &Error) -> String {
-    match err {
-        Error::Unexpected { class, .. } => class.clone(),
-        Error::Os(err) => match err.errno {
-            Some(libc::EPIPE) | Some(libc::ESHUTDOWN) => "BrokenPipeError",
-            Some(libc::ECONNRESET) => "ConnectionResetError",
-            Some(libc::ECONNABORTED) => "ConnectionAbortedError",
-            Some(libc::ENOENT) => "FileNotFoundError",
-            Some(libc::EACCES) | Some(libc::EPERM) => "PermissionError",
-            Some(libc::ENOTDIR) => "NotADirectoryError",
-            Some(libc::EISDIR) => "IsADirectoryError",
-            Some(libc::EEXIST) => "FileExistsError",
-            _ => "OSError",
-        }.to_string(),
-        Error::Service(_) => "votype.http_client.ServiceError".to_string(),
-        Error::Value(_) => "ValueError".to_string(),
-        Error::NotSaved(_) => "votype.settings.NotSaved".to_string(),
-        Error::Sqlite(_) => "sqlite3.OperationalError".to_string(),
-        Error::Damaged(_) => "votype.settings.SettingsDamaged".to_string(),
-        Error::DaemonNotRunning(_) => "votype.daemon.DaemonNotRunning".to_string(),
-        Error::DaemonNotResponding(_) => "votype.daemon.DaemonNotResponding".to_string(),
     }
 }
 
