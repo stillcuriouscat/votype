@@ -6,11 +6,9 @@ use serde_json::Value;
 
 use crate::argparse::{Exit, Namespace, Parser, Value as Arg};
 use crate::config::{self, ConfigRoot};
-use crate::error::Error;
+use crate::error::{self, Error};
 use crate::settings::{self, Settings};
-use crate::{checks, daemon, pipeline, pyjson, setup};
-
-pub const VERSION: &str = env!("VOTYPE_VERSION");
+use crate::{checks, daemon, pipeline, pyjson, setup, version};
 
 const API_KEY_FILE_HELP: &str = "file holding the Polishing endpoint API key (this command only; default: stored)";
 
@@ -76,7 +74,7 @@ fn simple(handler: &'static str) -> Parser {
 
 pub fn build_parser() -> Parser {
     let mut parser = Parser::new("votype", Some("Global voice typing for Linux."));
-    parser.version_option(format!("votype {VERSION}"));
+    parser.version_option(format!("votype {}", version::current()));
     parser.option("--root", "root", "config root (default: $VOTYPE_ROOT, else ~/.config/voice-input)");
     parser.subcommands("command");
     parser.subcommand("transcribe", Some("run the pipeline on a WAV Recording and print the final text"),
@@ -243,9 +241,10 @@ fn run_command(out: &mut Out, command: &str, root: &ConfigRoot) -> Result<i32, E
 
 /// The code the running daemon loaded; after an upgrade a daemon that was not restarted still runs the old one.
 fn daemon_version(version: Option<String>) -> String {
+    let this = version::current();
     match version {
-        None => format!("unknown (older than this votype {VERSION}; restart the daemon)"),
-        Some(version) if version != VERSION => format!("{version} (this votype is {VERSION}; restart the daemon)"),
+        None => format!("unknown (older than this votype {this}; restart the daemon)"),
+        Some(version) if version != this => format!("{version} (this votype is {this}; restart the daemon)"),
         Some(version) => version,
     }
 }
@@ -302,6 +301,12 @@ fn run(out: &mut Out, args: &Namespace) -> Result<i32, Error> {
 }
 
 pub fn main(argv: Vec<String>) -> i32 {
+    // Python reads the setup suggestions when votype.cli imports votype.setup, before the arguments are parsed;
+    // an error there ends in a traceback.
+    if let Err(err) = setup::load_suggestions() {
+        eprintln!("{}", error::crash_text(&error::python_class(&err), &err.to_string()));
+        return 1;
+    }
     let parser = build_parser();
     let args = match parser.parse_args(&argv) {
         Ok(args) => args,

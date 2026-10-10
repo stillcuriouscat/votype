@@ -7,11 +7,11 @@
 use crate::asr::{self, AsrService};
 use crate::config::{self, ConfigRoot};
 use crate::error::{Error, ServiceError};
-use crate::py;
+use crate::{py, resources};
 use crate::settings::{self, Settings};
 
-/// votype/resources/silence-1s.wav, the Python package's own file (built in, not copied).
-const SILENT_WAV: &[u8] = include_bytes!("../votype/resources/silence-1s.wav");
+/// The resource file an ASR service or the Phoneme service transcribes in a check, read for each check.
+const SILENT_WAV: &str = "silence-1s.wav";
 const REDACTED: &str = "[redacted]";
 
 fn model(service: &str) -> &'static str {
@@ -31,7 +31,7 @@ pub fn check_transcription(service: &str, url: &str) -> Result<(), Error> {
         timeout_s: None,
         timeout_s_per_audio_s: None,
     };
-    asr::transcribe(&service, SILENT_WAV).map(|_| ())
+    asr::transcribe(&service, &resources::read_bytes(SILENT_WAV)?).map(|_| ())
 }
 
 /// The models the Polishing endpoint offers, read with the key from `api_key_file`; the key never appears in

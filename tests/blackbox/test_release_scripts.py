@@ -456,6 +456,18 @@ def test_the_candidate_is_extracted_and_the_sandbox_runs_the_right_votype(tmp_pa
     assert chosen == ("" if sandbox_runs == "the checkout" else votype)
 
 
+@pytest.mark.parametrize(("arch", "options"), [("all", []), ("amd64", ["--rust-binary", "/c/usr/bin/votype"])])
+def test_the_lifecycle_builds_its_debs_like_the_candidate(tmp_path, arch, options):
+    """Step 8 builds two .debs of its own: Python ones for a Python Candidate, and for a compiled Candidate
+    Rust ones around the Candidate's own binary (scripts/build-deb.sh --rust-binary)."""
+    deb = build_deb(tmp_path, "2.0.0~git20261007120000.abcdef0", arch)
+
+    result = pre_release(f'lifecycle_build_options "{deb}" /c/usr/bin/votype')
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == options
+
+
 def test_the_release_scripts_need_only_the_standard_library():
     assert subprocess.run([SYSTEM_PYTHON, "-c", "import pytest"], capture_output=True).returncode != 0
     modules = ["tests.gate.desktop_gate", "tests.e2e.candidate_e2e", "tests.real.asr_contract",

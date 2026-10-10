@@ -4,9 +4,11 @@
 # on a machine with ALSA but no PipeWire, plus a Candidate run on a root of its
 # own. Nothing touches the host.
 #
-# Usage: scripts/verify-deb-lifecycle.sh
+# Usage: scripts/verify-deb-lifecycle.sh [BUILD-OPTIONS]
 #   Builds two versions of this checkout (2.0.0~verify1 and 2.0.0~verify2) into a
 #   temp dir. The container needs network access for apt to fetch the Depends.
+#   BUILD-OPTIONS go to scripts/build-deb.sh: none for the Python build, --rust or
+#   --rust-binary FILE for the Rust build.
 #
 # Most checks hold for any build. The rest depend on the build, told by the .deb's Architecture:
 #   python (all)    the package under /usr/share/votype/votype, a source checkout in the cwd cannot shadow
@@ -23,8 +25,8 @@ VERSION_B="2.0.0~verify2"
 debs="$(mktemp -d)"
 trap 'rm -rf "$debs"' EXIT
 chmod 0755 "$debs"  # the container reads it as root and as an unprivileged user
-"$REPO_ROOT/scripts/build-deb.sh" --version "$VERSION_A" --out "$debs" >/dev/null 2>&1
-"$REPO_ROOT/scripts/build-deb.sh" --version "$VERSION_B" --out "$debs" >/dev/null 2>&1
+"$REPO_ROOT/scripts/build-deb.sh" --version "$VERSION_A" --out "$debs" "$@" >/dev/null 2>&1
+"$REPO_ROOT/scripts/build-deb.sh" --version "$VERSION_B" --out "$debs" "$@" >/dev/null 2>&1
 deb_a="$(ls "$debs"/votype_"$VERSION_A"_*.deb)"
 deb_b="$(ls "$debs"/votype_"$VERSION_B"_*.deb)"
 arch="$(dpkg-deb -f "$deb_a" Architecture)"
@@ -42,9 +44,10 @@ HOME_T=/home/tester
 PROD=$HOME_T/.config/voice-input
 CSV=$PROD/transcriptions.csv
 
-# The resource files of the Rust .deb (/usr/share/votype/...): to be listed with its packaging; until then a
-# Rust build fails here instead of passing unchecked.
-RUST_RESOURCES=()
+# The resource files of the Rust .deb (scripts/build-deb.sh stage_rust).
+RUST_RESOURCES=(/usr/share/votype/resources/polish-system.txt /usr/share/votype/resources/terms.txt
+    /usr/share/votype/resources/polish-phonemes.txt /usr/share/votype/resources/settings-page.html
+    /usr/share/votype/resources/setup-suggestions.json /usr/share/votype/resources/icons/mic-idle.svg)
 
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; exit 1; }

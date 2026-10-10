@@ -19,13 +19,13 @@ use serde_json::{Map, Value};
 use crate::checks;
 use crate::config::ConfigRoot;
 use crate::error::Error;
-use crate::py;
 use crate::readline::{self, Input};
+use crate::{py, pyjson_loads, resources};
 use crate::settings::{self, Settings};
 
-// The suggestions live in the Python package's resource file (setting key -> value), which the real-service
-// scripts (tests/real/services.py) read too, so their defaults are always what Setup suggests.
-const SUGGESTIONS: &str = include_str!("../votype/resources/setup-suggestions.json");
+// The suggestions live in a resource file (setting key -> value), which the real-service scripts
+// (tests/real/services.py) read too, so their defaults are always what Setup suggests.
+const SUGGESTIONS_FILE: &str = "setup-suggestions.json";
 const INTRO: &str = "Press Enter to accept the pre-filled value, or edit it. Clear the line to leave an optional\n\
                      service off. Every service is checked right away; nothing is saved until the end.\n";
 const FAILED: &str = "Setup failed: nothing was saved.";
@@ -59,13 +59,48 @@ impl From<Error> for Stop {
     }
 }
 
-fn suggestions() -> &'static Map<String, Value> {
-    static PARSED: OnceLock<Map<String, Value>> = OnceLock::new();
-    PARSED.get_or_init(|| serde_json::from_str(SUGGESTIONS).expect("setup-suggestions.json is a JSON object"))
+static SUGGESTED: OnceLock<Map<String, Value>> = OnceLock::new();
+
+/// Read the suggestions as importing votype.setup does, which every votype command does (votype/cli.py imports
+/// it): json.loads of the file, then SUGGESTED_URLS and SUGGESTED_API_KEY_FILE index it with each URL key and the
+/// API key file key. The error is the exception Python does not catch there.
+pub fn load_suggestions() -> Result<(), Error> {
+    let text = resources::read_text(SUGGESTIONS_FILE).map_err(|err| match err {
+        Error::Value(message) => Error::unexpected("UnicodeDecodeError", message),
+        other => other,
+    })?;
+    let parsed = pyjson_loads::loads(text.as_bytes())
+        .map_err(|message| Error::unexpected("json.decoder.JSONDecodeError", message))?;
+    for key in settings::URL_KEYS.iter().chain([&settings::API_KEY_FILE]) {
+        subscript(&parsed, key)?;
+    }
+    if let Value::Object(map) = parsed {
+        let _ = SUGGESTED.set(map);
+    }
+    Ok(())
+}
+
+/// value[key] in Python: a KeyError or TypeError (Python 3.12's texts) unless value is a dict holding key.
+fn subscript(value: &Value, key: &str) -> Result<(), Error> {
+    let type_error = |message: &str| Err(Error::unexpected("TypeError", message));
+    match value {
+        Value::Object(map) if map.contains_key(key) => Ok(()),
+        Value::Object(_) => Err(Error::unexpected("KeyError", py::repr(key))),
+        Value::Array(_) => type_error("list indices must be integers or slices, not str"),
+        Value::String(_) => type_error("string indices must be integers, not 'str'"),
+        Value::Bool(_) => type_error("'bool' object is not subscriptable"),
+        Value::Number(number) if number.to_string().contains(['.', 'e', 'E']) => {
+            type_error("'float' object is not subscriptable")
+        }
+        Value::Number(_) => type_error("'int' object is not subscriptable"),
+        // null, and NaN or +-Infinity (read as null; floats in Python)
+        Value::Null => type_error("'NoneType' object is not subscriptable"),
+    }
 }
 
 fn suggested(key: &str) -> String {
-    suggestions()[key].as_str().expect("a suggestion is a string").to_string()
+    let suggestions = SUGGESTED.get().expect("cli::main loads the suggestions first");
+    suggestions[key].as_str().expect("a suggestion is a string").to_string()
 }
 
 fn label(service: &str) -> &'static str {

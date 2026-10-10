@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from tests import votype_cmd
+from tests import settings_db, votype_cmd
+from tests.fake_http import LONG_PRIMARY, asr_reply, polish_reply
+from tests.transcribe_run import service_flags
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-deb.sh"
@@ -359,9 +361,57 @@ def test_status_shows_the_version_the_running_daemon_loaded(extracted, tmp_path)
     assert f"Daemon version: {VERSION} (this votype is {this_votype}; restart the daemon)" in status.stdout
 
 
+@pytest.fixture
+def installed_copy(extracted) -> Path:
+    """A copy of the extracted package that a test may change, where it can run ($VOTYPE_TEST_EXEC_DIR)."""
+    exec_dir = os.environ.get(EXEC_DIR_ENV)
+    parent = Path(tempfile.mkdtemp(prefix="installed-copy-", dir=exec_dir))
+    shutil.copytree(extracted, parent / "root", symlinks=True)
+    yield parent / "root"
+    shutil.rmtree(parent, ignore_errors=True)
+
+
+def test_the_polish_prompt_is_read_from_the_installed_files(build, installed_copy, tmp_path, fake_service,
+                                                            recording, api_key_file):
+    """Prompts are files read at runtime, so they can be changed without a new build (global rule #80): the
+    package's own polish-system.txt, changed after the build, is the prompt the Polish request carries."""
+    prompt_file = installed_copy / build.resources.lstrip("/") / "polish-system.txt"
+    original = prompt_file.read_text(encoding="utf-8")
+    marker = "EDITED-AFTER-THE-BUILD 安装后改过的提示词"
+    prompt_file.write_text(f"{marker}\n{original}", encoding="utf-8")
+    primary, secondary = fake_service(asr_reply(LONG_PRIMARY)), fake_service(asr_reply("secondary"))
+    polishing = fake_service(polish_reply("最终文本。"))
+    root = tmp_path / "root"
+    settings_db.write_rows(root, settings_db.all_on_rows(primary.base_url, secondary.base_url, polishing.base_url,
+                                                         api_key_file))
+
+    result = run_extracted(installed_copy, tmp_path, "--root", str(root), "transcribe", str(recording),
+                           *service_flags(primary, secondary, polishing, api_key_file))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(polishing.requests) == 1
+    system = polishing.requests[0].json()["messages"][0]["content"]
+    assert system.startswith(f"{marker}\n{original.strip()}\n\n")
+
+
 def test_rejects_an_invalid_version(tmp_path):
     result = subprocess.run(["bash", str(BUILD_SCRIPT), "--version", "2.0 bad", "--out", str(tmp_path)],
                             capture_output=True, text=True, timeout=60)
 
     assert result.returncode != 0
     assert not list(tmp_path.iterdir())
+
+
+def test_rejects_a_rust_binary_without_a_version_slot(tmp_path):
+    """The Rust build stamps the package version into the binary's version slot (src/version.rs); a file
+    without exactly one slot is not a Rust votype, and no .deb is built around it."""
+    not_votype = tmp_path / "not-votype"
+    not_votype.write_bytes(b"\x7fELF no slot here")
+    out = tmp_path / "out"
+
+    result = subprocess.run(["bash", str(BUILD_SCRIPT), "--version", VERSION, "--out", str(out),
+                             "--rust-binary", str(not_votype)], capture_output=True, text=True, timeout=60)
+
+    assert result.returncode != 0
+    assert "0 version slots" in result.stderr
+    assert not out.exists()

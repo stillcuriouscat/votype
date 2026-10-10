@@ -46,6 +46,31 @@ impl Error {
     }
 }
 
+/// The Python class an uncaught error is printed with.
+pub fn python_class(err: &Error) -> String {
+    match err {
+        Error::Unexpected { class, .. } => class.clone(),
+        Error::Os(err) => match err.errno {
+            Some(libc::EPIPE) | Some(libc::ESHUTDOWN) => "BrokenPipeError",
+            Some(libc::ECONNRESET) => "ConnectionResetError",
+            Some(libc::ECONNABORTED) => "ConnectionAbortedError",
+            Some(libc::ENOENT) => "FileNotFoundError",
+            Some(libc::EACCES) | Some(libc::EPERM) => "PermissionError",
+            Some(libc::ENOTDIR) => "NotADirectoryError",
+            Some(libc::EISDIR) => "IsADirectoryError",
+            Some(libc::EEXIST) => "FileExistsError",
+            _ => "OSError",
+        }.to_string(),
+        Error::Service(_) => "votype.http_client.ServiceError".to_string(),
+        Error::Value(_) => "ValueError".to_string(),
+        Error::NotSaved(_) => "votype.settings.NotSaved".to_string(),
+        Error::Sqlite(_) => "sqlite3.OperationalError".to_string(),
+        Error::Damaged(_) => "votype.settings.SettingsDamaged".to_string(),
+        Error::DaemonNotRunning(_) => "votype.daemon.DaemonNotRunning".to_string(),
+        Error::DaemonNotResponding(_) => "votype.daemon.DaemonNotResponding".to_string(),
+    }
+}
+
 /// How an uncaught exception ends Python's output, as the Rust build prints it: the traceback header, one line in
 /// place of the Python frames, and Python's last line ("Class: message", or "Class" when the message is empty).
 /// The test tools recognise a crash by the first line.
