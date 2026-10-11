@@ -21,7 +21,10 @@
 #      dictated question comes back edited, not answered; the reply names finish_reason "stop"
 #   6. real Phoneme service + Polish on this host (tests/real/phoneme_polish.py, 8040/8050/8060/8317,
 #      1 Polish request): a Recording's IPA from the Phoneme service is the last line of the Polish
-#      request, Polish succeeds and the final text holds no IPA (R7)
+#      request, Polish succeeds and the final text holds no IPA (R7). The user keeps phoneme.service
+#      disabled: when nothing answers on 127.0.0.1:8060, the check runs the command of
+#      ~/code/asr-services/phoneme.service itself for this step only and stops it afterwards; the
+#      user's systemd configuration is not touched
 #   7. install test in the gate container (tests/gate/desktop_gate.py): the current Production .deb
 #      is installed with `sudo dpkg -i` and its daemon runs as on the user's desktop; then
 #      `sudo dpkg -i DEB` upgrades it (new daemon process, new version, hotkey kept); lintian; the
@@ -59,6 +62,10 @@ LONG_FIXTURES="${VOTYPE_LONG_FIXTURES:-$REPO_ROOT/local/fixtures/long}"
 # An A/B Recording where the phonemes helped: "Xvfb" (both ASR services heard "XBFB").
 PHONEME_FIXTURE="${VOTYPE_PHONEME_FIXTURE:-$REPO_ROOT/local/fixtures/audio/recording_20260929_165452.wav}"
 API_KEY_FILE="$HOME/.config/cli-proxy-api/client_api_key"
+PHONEME_UNIT="$HOME/code/asr-services/phoneme.service"  # the user's Phoneme service (their asr-services project)
+PHONEME_HOST=127.0.0.1
+PHONEME_PORT=8060
+PHONEME_START_TIMEOUT_S=120  # it loads and warms up its model before it listens: a few seconds
 HOST_RUNTIME="/run/user/$(id -u)"
 SERVICE_PORTS=(8040 8050 8317)
 GATED_PATHS=(votype packaging scripts tests)
@@ -348,7 +355,112 @@ polish_contract() {
 
 phoneme_polish() {
     [ -f "$PHONEME_FIXTURE" ] || die "no Phoneme service fixture $PHONEME_FIXTURE (set VOTYPE_PHONEME_FIXTURE)"
-    real_check tests.real.phoneme_polish "$PHONEME_FIXTURE" --key-term Xvfb
+    with_phoneme_service real_check tests.real.phoneme_polish "$PHONEME_FIXTURE" --key-term Xvfb \
+        --phoneme-service "http://$PHONEME_HOST:$PHONEME_PORT/v1"
+}
+
+# The program UNIT's ExecStart= runs, NUL-separated, as `env -C HOME [NAME=VALUE...] PROGRAM ARGS...`: as the
+# user's systemd manager would run it (lines joined at a trailing backslash, %h = $HOME, its Environment=,
+# the home directory as working directory). Fails on anything else in [Service] that changes how it runs.
+unit_command() {
+    python3 -c 'import os, re, shlex, sys
+unit, home = sys.argv[1], os.environ["HOME"]
+ignored = {"Restart": None, "RestartSec": None, "Type": "simple"}  # key: the one value that changes nothing
+def expand(value):
+    def one(match):
+        if match[1] not in "h%":
+            sys.exit(f"{unit}: specifier %{match[1]} is not supported here (only %h and %%)")
+        return home if match[1] == "h" else "%"
+    return re.sub(r"%(.)", one, value)
+section, command, env = "", None, []
+for line in re.sub(r"\\\n", " ", open(unit, encoding="utf-8").read()).splitlines():
+    line = line.strip()
+    if not line or line[0] in "#;":
+        continue
+    if line.startswith("["):
+        section = line
+        continue
+    key, _, value = (part.strip() for part in line.partition("="))
+    if section != "[Service]" or key in ignored and ignored[key] in (None, value):
+        continue
+    if key == "ExecStart" and command is None and value[:1] not in "-@+!:" and "$" not in value:
+        command = [expand(word) for word in shlex.split(value)]
+    elif key == "Environment":
+        env += [expand(word) for word in shlex.split(value)]
+    else:
+        sys.exit(f"{unit}: {line!r} is not supported here (only one plain ExecStart=, Environment=, Restart=, RestartSec=, Type=simple)")
+if not command:
+    sys.exit(f"{unit}: no ExecStart= in [Service]")
+sys.stdout.write("\0".join(["env", "-C", home, *env, *command]))' "$1"
+}
+
+# True while PID runs (not a zombie this shell has yet to reap).
+running() {
+    local stat
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" && [[ "${stat##*) }" != Z* ]]
+}
+
+phoneme_service_answers() {
+    (exec 3<>"/dev/tcp/$PHONEME_HOST/$PHONEME_PORT") 2>/dev/null
+}
+
+phoneme_service_healthy() {
+    python3 -c 'import json, sys, urllib.request
+try:
+    sys.exit(json.load(urllib.request.urlopen(sys.argv[1], timeout=2)).get("status") != "ok")
+except (OSError, ValueError):
+    sys.exit(1)' "http://$PHONEME_HOST:$PHONEME_PORT/health"
+}
+
+# Run "$@" (step 6) with the Phoneme service on PHONEME_HOST:PHONEME_PORT. A service that answers there is used
+# as it is and left running. Otherwise (the user keeps phoneme.service disabled since 2026-10-06) the command
+# of PHONEME_UNIT runs as this check's own child, in its own session, until "$@" ends: it is stopped then, also
+# when "$@" fails or the check is interrupted. Nothing is started, linked or enabled in the user's systemd
+# (user decision 2026-10-11, voice_input-9wl). A subshell: its traps end with it.
+with_phoneme_service() (
+    if phoneme_service_answers; then
+        echo "the Phoneme service already answers on $PHONEME_HOST:$PHONEME_PORT: using it"
+        "$@"
+        exit
+    fi
+    [ -f "$PHONEME_UNIT" ] || die "nothing answers on $PHONEME_HOST:$PHONEME_PORT and there is no $PHONEME_UNIT to start the Phoneme service from"
+    phoneme_log="$(mktemp -t votype-phoneme-service.XXXXXX)"
+    phoneme_pid=""
+    trap 'stop_phoneme_service' EXIT  # bash runs it on SIGINT and SIGTERM too
+    unit_command "$PHONEME_UNIT" > "$phoneme_log" || die "cannot read the command of $PHONEME_UNIT"
+    mapfile -d '' command < "$phoneme_log"
+    setsid "${command[@]}" < /dev/null > "$phoneme_log" 2>&1 &
+    phoneme_pid=$!
+    echo "nothing answered on $PHONEME_HOST:$PHONEME_PORT: started the Phoneme service of $PHONEME_UNIT for this step (pid $phoneme_pid): ${command[*]}"
+    started=$SECONDS
+    until phoneme_service_healthy; do
+        running "$phoneme_pid" || phoneme_service_failed "exited before it answered"
+        (( SECONDS - started < PHONEME_START_TIMEOUT_S )) \
+            || phoneme_service_failed "did not answer on http://$PHONEME_HOST:$PHONEME_PORT/health within $PHONEME_START_TIMEOUT_S s"
+        sleep 0.2
+    done
+    "$@"
+)
+
+phoneme_service_failed() {
+    die "the Phoneme service $1; command: ${command[*]}
+its output:
+$(cat "$phoneme_log")"
+}
+
+# Stop the Phoneme service with_phoneme_service started (its whole session), and wait until it is gone.
+stop_phoneme_service() {
+    if [ -n "$phoneme_pid" ] && running "$phoneme_pid"; then
+        kill -TERM -- "-$phoneme_pid" 2>/dev/null || true
+        for _ in $(seq 50); do
+            running "$phoneme_pid" || break
+            sleep 0.1
+        done
+        kill -KILL -- "-$phoneme_pid" 2>/dev/null || true
+        wait "$phoneme_pid" 2>/dev/null || true
+        echo "stopped the Phoneme service (pid $phoneme_pid)"
+    fi
+    rm -f "$phoneme_log"
 }
 
 # --- gate -----------------------------------------------------------------------------------------
