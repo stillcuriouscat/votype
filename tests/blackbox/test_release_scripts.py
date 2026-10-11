@@ -13,6 +13,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -466,6 +468,248 @@ def test_the_lifecycle_builds_its_debs_like_the_candidate(tmp_path, arch, option
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == options
+
+
+# --- step 6: the Phoneme service ------------------------------------------------------------------------
+# The user keeps phoneme.service disabled (2026-10-06). Step 6 starts the command of
+# ~/code/asr-services/phoneme.service itself when nothing answers on 127.0.0.1:8060, for the step only, and
+# never touches the user's systemd (user decision 2026-10-11, voice_input-9wl). Here HOME is a test
+# directory with a fake asr-services: a fake server program and a unit file shaped like the user's.
+
+PHONEME_PORT = 8060
+PHONEME_GROUP = pytest.mark.xdist_group("suggested-ports")  # 8060: the Setup scenarios use it too
+
+FAKE_PHONEME_SERVER = """
+import argparse, json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+parser = argparse.ArgumentParser()
+parser.add_argument("--model-dir", required=True)
+parser.add_argument("--host", required=True)
+parser.add_argument("--port", type=int, required=True)
+parser.add_argument("--record", required=True)
+args = parser.parse_args()
+if not os.path.isdir(args.model_dir):
+    sys.exit(f"no model in {args.model_dir}")
+with open(args.record, "w") as out:
+    json.dump({"pid": os.getpid(), "argv": sys.argv, "cwd": os.getcwd(), "mark": os.environ.get("FAKE_MARK"),
+               "unbuffered": os.environ.get("PYTHONUNBUFFERED")}, out)
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"status": "ok", "pid": os.getpid()}).encode()
+        self.send_response(200 if self.path == "/health" else 404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+HTTPServer((args.host, args.port), Handler).serve_forever()
+"""
+
+# What step 6 runs, in place of real_check (the real one needs the real services): it asks the Phoneme
+# service it was given for /health and records the answer, its own argv and both processes' cgroups.
+FAKE_STEP = """
+import json, os, sys, time, urllib.request
+given = sys.argv.index("--phoneme-service") + 1 if "--phoneme-service" in sys.argv else 0
+url = sys.argv[given] if given else "http://127.0.0.1:8060/v1"  # tests/real/phoneme_polish.py's default
+health = json.load(urllib.request.urlopen(url.removesuffix("/v1") + "/health", timeout=5))
+cgroup = lambda pid: open(f"/proc/{pid}/cgroup").read()
+record = os.environ["STEP_RECORD"]
+with open(record + ".tmp", "w") as out:
+    json.dump({"argv": sys.argv[1:], "health": health, "server_cgroup": cgroup(health["pid"]),
+               "step_cgroup": cgroup("self")}, out)
+os.replace(record + ".tmp", record)  # whole, for a test that waits for it
+time.sleep(float(os.environ.get("STEP_SLEEP", "0")))
+sys.exit(int(os.environ.get("STEP_EXIT", "0")))
+"""
+
+PHONEME_UNIT = """[Unit]
+Description=fake ZIPA phoneme recognition on 127.0.0.1:8060
+StartLimitIntervalSec=0
+
+[Service]
+# as the user's unit: one ExecStart over several lines, %h for the home directory
+ExecStart=/usr/bin/python3 %h/code/asr-services/phoneme/server.py \\
+    --model-dir %h/code/asr-services/models/{model} \\
+    --record %h/server-started.json \\
+    --host 127.0.0.1 --port 8060
+Environment=PYTHONUNBUFFERED=1 "FAKE_MARK=from the unit"
+{extra}Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"""
+
+
+@pytest.fixture
+def phoneme_home(tmp_path):
+    """A HOME with a fake ~/code/asr-services (server program, model directory, phoneme.service)."""
+    home = tmp_path / "home"
+    services_dir = home / "code" / "asr-services"
+    (services_dir / "phoneme").mkdir(parents=True)
+    (services_dir / "phoneme" / "server.py").write_text(FAKE_PHONEME_SERVER)
+    (services_dir / "models" / "zipa").mkdir(parents=True)
+    write_phoneme_unit(home)
+    (tmp_path / "step.py").write_text(FAKE_STEP)
+    (tmp_path / "fixture.wav").write_bytes(b"RIFF")
+    return home
+
+
+def write_phoneme_unit(home: Path, model: str = "zipa", extra: str = "") -> None:
+    (home / "code" / "asr-services" / "phoneme.service").write_text(PHONEME_UNIT.format(model=model, extra=extra))
+
+
+def step6_command(home: Path, **step_env: str) -> tuple[list[str], dict]:
+    """bash running step 6 (phoneme_polish of scripts/pre-release-check) with HOME=home and the fake step."""
+    script = 'source "$PRE_RELEASE_CHECK"; real_check() { /usr/bin/python3 "$FAKE_STEP" "$@"; }; phoneme_polish'
+    env = {**os.environ, "PRE_RELEASE_CHECK": str(PRE_RELEASE_CHECK), "HOME": str(home),
+           "VOTYPE_PHONEME_FIXTURE": str(home.parent / "fixture.wav"), "FAKE_STEP": str(home.parent / "step.py"),
+           "STEP_RECORD": str(home.parent / "step.json"), **step_env}
+    return ["bash", "-c", script], env
+
+
+def run_step6(home: Path, **step_env: str) -> subprocess.CompletedProcess:
+    argv, env = step6_command(home, **step_env)
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+
+
+def gone(pid: int) -> bool:
+    stat = blackbox_daemon.proc_stat(pid)
+    return stat is None or stat[1] == "Z"
+
+
+def port_refuses(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+    except ConnectionRefusedError:
+        return True
+    return False
+
+
+def read_json(path: Path) -> dict | None:
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+@PHONEME_GROUP
+@pytest.mark.parametrize("step_exit", [0, 3])
+def test_step6_starts_the_phoneme_service_of_the_unit_and_stops_it_after_the_step(phoneme_home, step_exit):
+    """Nothing answers on 8060: the unit's command runs (with its %h, Environment= and the home directory as
+    working directory), step 6 talks to it, and it is gone once the step ends, whether the step passed or
+    failed (the step's own exit status is kept)."""
+    assert port_refuses(PHONEME_PORT)
+
+    result = run_step6(phoneme_home, STEP_EXIT=str(step_exit))
+
+    started = read_json(phoneme_home / "server-started.json")
+    step = read_json(phoneme_home.parent / "step.json")
+    assert result.returncode == step_exit, result.stderr
+    assert started is not None, result.stdout + result.stderr
+    services_dir = phoneme_home / "code" / "asr-services"
+    assert started["argv"] == [f"{services_dir}/phoneme/server.py", "--model-dir", f"{services_dir}/models/zipa",
+                               "--record", f"{phoneme_home}/server-started.json", "--host", "127.0.0.1",
+                               "--port", "8060"]
+    assert (started["cwd"], started["mark"], started["unbuffered"]) == (str(phoneme_home), "from the unit", "1")
+    assert step["health"] == {"status": "ok", "pid": started["pid"]}
+    assert step["argv"] == ["tests.real.phoneme_polish", str(phoneme_home.parent / "fixture.wav"), "--key-term",
+                            "Xvfb", "--phoneme-service", "http://127.0.0.1:8060/v1"]
+    assert gone(started["pid"]) and port_refuses(PHONEME_PORT)
+
+
+@PHONEME_GROUP
+@pytest.mark.parametrize("interrupt", [signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_step6_stops_the_phoneme_service_it_started(phoneme_home, interrupt):
+    """Ctrl-C (SIGINT to the check's process group) or SIGTERM to all of it while the step runs: the server,
+    in a session of its own (the signal does not reach it), is stopped by the check."""
+    argv, env = step6_command(phoneme_home, STEP_SLEEP="60")
+    check = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    try:
+        step = blackbox_daemon.wait_until(lambda: read_json(phoneme_home.parent / "step.json"), 30, "step 6 runs")
+        server = step["health"]["pid"]
+        assert not gone(server)
+
+        os.killpg(check.pid, interrupt)
+
+        assert check.wait(timeout=30) != 0
+        blackbox_daemon.wait_until(lambda: gone(server), 10, "the Phoneme service is stopped")
+        assert port_refuses(PHONEME_PORT)
+    finally:
+        if check.poll() is None:
+            os.killpg(check.pid, signal.SIGKILL)
+            check.wait()
+
+
+@PHONEME_GROUP
+def test_step6_uses_a_phoneme_service_that_already_answers_and_leaves_it_running(phoneme_home, tmp_path):
+    other = tmp_path / "running"
+    other.mkdir()
+    server = phoneme_home / "code" / "asr-services" / "phoneme" / "server.py"
+    running = subprocess.Popen(["/usr/bin/python3", str(server), "--model-dir", str(other), "--record",
+                                str(other / "started.json"), "--host", "127.0.0.1", "--port", str(PHONEME_PORT)])
+    try:
+        blackbox_daemon.wait_until(lambda: not port_refuses(PHONEME_PORT), 10, "the running service listens")
+
+        result = run_step6(phoneme_home)
+
+        step = read_json(phoneme_home.parent / "step.json")
+        assert result.returncode == 0, result.stderr
+        assert not (phoneme_home / "server-started.json").exists()  # the unit's command never ran
+        assert step["health"] == {"status": "ok", "pid": running.pid}
+        assert running.poll() is None and not port_refuses(PHONEME_PORT)
+    finally:
+        running.kill()
+        running.wait()
+
+
+def systemd_user_state() -> tuple[str, str, list[str]]:
+    """What the test user's systemd manager has: its unit files, its units, and the files of its
+    configuration directory (~/.config/systemd of the real HOME)."""
+    def systemctl(*args: str) -> str:
+        return subprocess.run(["systemctl", "--user", *args, "--no-legend", "--no-pager"], capture_output=True,
+                              text=True, timeout=30, check=True).stdout
+    config = Path.home() / ".config" / "systemd"
+    files = sorted(str(path.relative_to(config)) for path in config.rglob("*")) if config.exists() else []
+    return systemctl("list-unit-files"), systemctl("list-units", "--all"), files
+
+
+def phoneme_lines(state: tuple[str, str, list[str]]) -> tuple[list[str], ...]:
+    unit_files, units, files = state
+    return ([line for line in unit_files.splitlines() if "phoneme" in line],
+            [line for line in units.splitlines() if "phoneme" in line], [f for f in files if "phoneme" in f])
+
+
+@PHONEME_GROUP
+def test_step6_leaves_the_users_systemd_configuration_alone(phoneme_home):
+    """The started server is a child of the check (the check's own cgroup, no unit of its own), and no
+    phoneme unit is linked, enabled, started or added to the user's systemd. Other tests may install
+    votype.service meanwhile: only what names "phoneme" is compared."""
+    before = phoneme_lines(systemd_user_state())
+
+    result = run_step6(phoneme_home)
+
+    step = read_json(phoneme_home.parent / "step.json")
+    assert result.returncode == 0, result.stderr
+    assert step["server_cgroup"] == step["step_cgroup"]
+    assert phoneme_lines(systemd_user_state()) == before == ([], [], [])
+
+
+@PHONEME_GROUP
+@pytest.mark.parametrize(("model", "extra", "message"), [
+    ("missing", "", "the Phoneme service exited before it answered"),
+    ("zipa", "WorkingDirectory=/srv\n", "'WorkingDirectory=/srv' is not supported here"),
+])
+def test_step6_fails_when_the_phoneme_service_cannot_start(phoneme_home, model, extra, message):
+    """A server that exits at once (its model is missing) fails step 6 with the command and its output; a
+    unit setting that would change how the command runs is refused. The step itself never runs."""
+    write_phoneme_unit(phoneme_home, model=model, extra=extra)
+
+    result = run_step6(phoneme_home)
+
+    assert result.returncode == 1 and message in result.stderr, result.stderr
+    if model == "missing":
+        assert f"{phoneme_home}/code/asr-services/phoneme/server.py" in result.stderr
+        assert f"no model in {phoneme_home}/code/asr-services/models/missing" in result.stderr
+    assert not (phoneme_home.parent / "step.json").exists() and port_refuses(PHONEME_PORT)
 
 
 def test_the_release_scripts_need_only_the_standard_library():
