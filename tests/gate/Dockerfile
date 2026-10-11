@@ -13,10 +13,11 @@
 #
 # Built by scripts/pre-release-check with the build context tests/ ; everything comes from the
 # Ubuntu archive except Google Chrome (Google's signed apt repository) and the Midscene packages
-# (the npm registry, official @midscene scope, versions pinned by tests/gui/bun.lock).
+# (the selected npm registry, official @midscene scope, versions pinned by tests/gui/bun.lock).
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60
 
 ARG BUN_VERSION=1.4.2
+ARG NPM_REGISTRY=https://registry.npmmirror.com
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
 # The container runs offline and `dpkg -i` resolves nothing, so every Depends of
@@ -36,7 +37,7 @@ RUN --mount=type=cache,id=votype-apt-ubuntu-archives,target=/var/cache/apt,shari
         python3 python3-pexpect python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libopencc1.1 libopencc-data \
         libglib2.0-bin init-system-helpers sudo lintian \
         nodejs npm socat curl ca-certificates \
-    && npm install -g "bun@${BUN_VERSION}" \
+    && npm install -g --registry="${NPM_REGISTRY}" "bun@${BUN_VERSION}" \
     && npm cache clean --force
 
 # Google Chrome, a typing target (dictation into Chrome failed on 2026-10-02), from Google's
@@ -81,7 +82,7 @@ RUN dconf update \
 # Midscene for the GUI checks, pinned by the lockfile.
 COPY gui/package.json gui/bun.lock /opt/gate-gui/
 RUN --mount=type=cache,id=votype-bun,target=/root/.bun/install/cache \
-    cd /opt/gate-gui && bun install --frozen-lockfile --production \
+    cd /opt/gate-gui && bun install --frozen-lockfile --production --registry="${NPM_REGISTRY}" \
     && test -f node_modules/@midscene/computer/package.json \
     && chmod -R a+rX /opt/gate-gui
 

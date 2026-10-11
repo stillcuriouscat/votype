@@ -128,6 +128,8 @@ It refuses a checkout with uncommitted changes in `votype/ packaging/ scripts/ t
 
 Logs, screenshots and Midscene reports go to `~/.local/share/votype-releases/gate/logs/`.
 
+The gate image uses `https://registry.npmmirror.com` for both the npm installation of Bun and Bun's locked GUI dependencies. Manual `docker build` commands can override both installers with `--build-arg NPM_REGISTRY=URL`. The host's npm configuration is unchanged.
+
 **Gate container** (`tests/gate/`): Ubuntu 24.04 with systemd as PID 1, Xvfb + `gnome-shell --x11` + the ubuntu-appindicators extension + `gsd-media-keys`, Kitty, Google Chrome and Midscene. The desktop series checks:
 
 - the packaged unit, status (`root=~/.config/voice-input`, the daemon reports that systemd runs it) and restart;
